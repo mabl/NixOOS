@@ -1,0 +1,32 @@
+# Checked by editorconfig-checker (`nix fmt`, checks.treefmt); shfmt takes its style from the [*.sh] section.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.py]
+indent_size = 4
+
+[*.sh]
+switch_case_indent = true
+space_redirects = true
+
+# U-Boot environment files and device trees, as in the U-Boot and Linux trees.
+[*.{env,dts,dtsi,dtso}]
+indent_style = tab
+indent_size = unset
+block_comment_start = /*
+block_comment = *
+block_comment_end = */
+
+# Patches are kept byte for byte as git format-patch wrote them.
+[*.patch]
+trim_trailing_whitespace = false
+insert_final_newline = unset
+indent_style = unset
+indent_size = unset

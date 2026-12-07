@@ -1,0 +1,11 @@
+0001-dt-bindings-arm-rockchip-add-the-Rigol-MHO900-main-b.patch
+0002-drm-panel-jadard-jd9365da-h3-add-the-Rigol-DHO900-pa.patch
+0003-net-phy-motorcomm-add-the-YT8512.patch
+0004-Input-edt-ft5x06-add-focaltech-ft5422-a-part-on-Foca.patch
+0005-PCI-rockchip-host-do-not-scan-or-access-a-link-that-.patch
+0006-media-verisilicon-rk3399-JPEG-encoder-accept-XBGR32-.patch
+0007-dt-bindings-soc-rockchip-add-boot-ROM-download-boot-.patch
+0008-clk-rockchip-pll-restore-the-old-parameters-only-onc.patch
+0009-clk-rockchip-pll-print-the-registers-of-a-pll-that-d.patch
+0010-clk-rockchip-pll-power-down-an-rk3399-type-pll-while.patch
+0011-drm-rockchip-vop-limit-the-RK3399-s-AXI-reads-in-fli.patch

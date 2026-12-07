@@ -1,0 +1,3282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 17:32:15 +0100
+Subject: [PATCH] MHO900: bringup takes the first acquisition without a
+ recording, CH4 at 50 mV/div and 200 us/div
+
+OOS's only acquisition on the MHO900 replays the unit's recording of the
+stock system (mho-start, oos-ui --hw), which the build no longer uses as
+an input. With the ADCs started from OOS's own source, the next step is
+a first frame from OOS's own words.
+
+hal::mho::first_frame composes the first acquisition for one setting:
+CH4 alone (mask 0x8, ADC channel mode 3), 1 MOhm, DC, 50 mV/div, full
+bandwidth (effective selector 14), 200 us/div, 10,000 points, Normal,
+an edge trigger on CH4, rising, noise rejection off, holdoff 8 ns,
+NORMAL sweep (AUTO on request), with the vertical offset and the trigger
+level the bench's choice (0 by default, the traced case). Every word
+comes from its formula with the setting and the unit's calibration
+files as inputs (the formulas the stock services apply for this
+setting), in the stock order of a start:
+
+- the driver layer's tail: the hardware-version word, the four AFE
+  offsets at midscale, the bit range again, 0x4008's three enables;
+- CH4's front end: the filter triplet of selector 14 at 1 MOhm, (3, 3,
+  11) from afe_init::filter_triplet, as stock writes its table's code
+  for the bandwidth class, the 17 range updates of the record's
+  selectors in a bracket of 0x1000 bit 8, gear code 0 on CH4's select
+  lines, the seven zero and bandwidth corrections of input 0 from
+  cal_afe_zero and cal_afe_bandwidth, the offset DAC in a bracket of its
+  own from the record's zero and cal_lsb's coefficient;
+- the edge trigger: CH4's level pairs from the level, the offset, the
+  noise width f32(0.3) and the saved effective gain, the peak-output
+  selection, the event clears, the bypass, engine A's route and pattern,
+  mode 0, the IIR word for DC, the holdoff, AUTO and its timers (as
+  the stock trigger service composes them, 24 writes);
+- the scope configuration: ADC channel mode 3 (adc_start::apply_mode3:
+  the mux words, then the start's corrections with cal_adc's mode-3
+  fields, adc_start::mode_fields), the acquisition words (0x1004's
+  fields, the channel delays and the preprocessing reset, the rate, the
+  Stray bypass, the delay code 13, the Average parameter, depth, pre and
+  post 5000, allocation 512), the horizontal words (windows, the FIR
+  bypassed, Sinc 1 off, linear interpolation and Intx2 off, Sinc selector
+  2 off, early control, the coarse and fine delays, compression off, the
+  transmit counts, the multiplier), the waveform gain and offset from the
+  record's gain, the mask unit off, zoom off, the fine-trigger enable;
+- one Single (status clear, stop sequence, a capture of one frame, the
+  poll of the readable-frame gate, stop, playback, one read of 20,016
+  bytes from /dev/xdma0_c2h_0), then continuous Run (captures of the
+  formula's 9 frames, the banks alternating at the frame cap) until the
+  frames asked for are read, then the stop sequence.
+
+Fields whose meaning is not known carry the value the stock system
+writes there, each a named constant with what is known of it: 0x1148 =
+0xc0 after the stored average count (AVERAGE_COMPANION), 0x131c bits
+31:16 = 0x0578 beside the early codes (EARLY_HIGH), bit 30 of the main
+view's delay words 0x1120 and 0x1128 (DELAY_OPTION), of the compression
+words 0x1170 and 0x1174 (COMPRESSION_FIXED) and of the mask unit's
+0x610c (MASK_COMPRESSION_FIXED). Only the bits the stock software takes
+from uninitialized memory have no stock value (0x10d0, 0x10dc, the Sinc
+controls, 0x610c bits 29:28): no bit of them is set in every stock
+write, so they are written 0. Read residue is never written back. K = 0
+in the processing window, as the stock system's starts write it; the
+disabled zoom view a copy of the main view, the stored average count 2
+and the channel and probe delays 0 are the services' defaults. Stock
+writers the setting does not use are left out (the logic analyzer,
+0x1428, CH1's start-up scale, the Sinc preload, CH1 to CH3, the mask
+reset, the generator, Bode, the DVM, utility and hot-plug).
+
+Every register and field is a named constant with what it is: the
+trigger's in first_frame::trig (the engine words' sources with their
+qualifiers and pattern codes with their polarity codes, built by
+trig::source and trig::pattern; the mode word's trigger mode and
+processing bypass; the IIR word, trig::iir; the holdoff's type and high
+time; the external hysteresis; AUTO's enable, auxiliary control,
+interval and timeout), the sample processing's in first_frame::spu
+(0x1004's fields, the channel delays, the rate path and dividers, the
+acquisition delay's code and enable, the Average, pre-sample
+compensation and anti-alias parameters, depth, pre, post and
+allocation, the processing windows, the FIR, the Sinc lengths and
+controls, spu::sinc_control, the shared interpolation bits, the linear
+words, the early control, spu::early, the delay words' fields, the
+compression, the transmit counts, the multipliers, spu::multipliers,
+the gain words, the mask unit), the SCU's beside the sequence. Where a
+field's meaning is not known its name says what it is for and the
+comment says so. adc_start's offset bypass and its wait are public for
+the bypass the configuration repeats.
+
+The SCU's 0x4020 is written 0x6000 with mask testing off
+(spu::SCU_MASK_OFF). The stock driver's shadow of the word is assigned
+in bits 15 to 12, 1 and 0 only: the mask enable, the mask unit's save on
+pass (14) and save on fail (13), its stop on pass or fail (12), the zone
+trigger (1) and the SCU's own auto trigger (0). The stock mask action
+setting sets both save bits for every action, so every later write of
+the word carries them, the first target's mask-off write too; the stop
+bit is set for one action only and reads 0 under stock; the SCU's auto
+trigger is never enabled on this board, whose sweep is the trigger
+unit's 0x226c (trig::AUTO). No stock write sets bits 7 or 11, which read
+back following the sweep under stock (0x6080 with AUTO, 0x6800 with
+NORMAL): status the board reports (inferred, not shown on a unit), named
+SWEEP_STATUS_AUTO and SWEEP_STATUS_NORMAL and never written.
+
+Where stock carries on or never stops, OOS stops with the reason: the
+inputs are checked before anything is switched on (the model's selector
+14, the record's key and path, a usable gain and coefficient, the mode-3
+fields in range); before the first write the ADC start's 0x1000 word
+must hold only its owner's bits, no front-end write may select an
+efuse read or a fuse type, and none may leave 0x2e bits 5:0 at 0 (no
+filter path); a capture whose frames are not readable
+within 2 s (the deadline checked before the gate is taken), a gate with
+indices outside the armed range, a read of another size (one read of
+the stream, no second read completing a short one), a Single without a
+two-level signal with edges or not at 1 kHz within 1 % and a Run frame
+that disagrees with the Single (frequency within 1 %, levels within 3 %
+of its swing) each stop the step. Nothing is written to clean up after
+a failure.
+
+oos-fpgad bringup --hw-code 3 --until first-frame runs it after
+adc-start (options --offset-mv, --level-mv, --auto-sweep, --frames,
+--model), saves the raw frames in a new folder only root can read
+(/tmp/oos-mho-frames-<seconds>-<pid>, refused if it exists; a failed
+save stops the step) and prints per frame its length, extremes,
+mean, levels, frequency and duty cycle in volts at CH4's input. It reads
+no recording. Tests: the formulas against worked examples, the
+waveform and trigger words against worked examples, the front end
+against the stock range application (CH4's triplet 3, 3, 11), a write
+without a filter path refused, the calibration checks, a synthetic
+square wave measured, a whole Single and Run on a fake board in the
+stock order with its words, the 0x4020 word with either sweep (the save
+bits, never a sweep bit, the SCU's auto trigger, the zone trigger, the
+stop bit or the mask enable), no trigger, a short read, a gate outside
+the armed range, unsafe entry state refused before any write, the
+stream read once.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --hw-code 3 --until
+first-frame --yes` starts the ADCs and takes the first acquisition, one
+Single and continuous Run, from OOS's own words (the stock value where
+a field's meaning is not known, CH4's filter triplet that of its
+bandwidth, 0x4020 the stock mask-off word) and the unit's calibration.
+Without `--until first-frame` the bring-up is unchanged; mho-start and
+oos-ui are unchanged. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-first-frame.md    |    7 +
+ docs/mho.md                       |    6 +-
+ docs/protocols/mho-acquisition.md |   78 +-
+ fpgad/src/mho/bringup.rs          |  465 ++++++-
+ fpgad/src/mho/mod.rs              |   20 +-
+ hal/src/mho/adc_start.rs          |  141 +-
+ hal/src/mho/first_frame.rs        | 2122 +++++++++++++++++++++++++++++
+ hal/src/mho/mod.rs                |    1 +
+ 8 files changed, 2784 insertions(+), 56 deletions(-)
+ create mode 100644 changelog.d/mho-first-frame.md
+ create mode 100644 hal/src/mho/first_frame.rs
+
+diff --git a/changelog.d/mho-first-frame.md b/changelog.d/mho-first-frame.md
+new file mode 100644
+index 00000000..01cc9dd6
+--- /dev/null
++++ b/changelog.d/mho-first-frame.md
+@@ -0,0 +1,7 @@
++Added:
++
++- MHO900 bring-up: `--until first-frame` takes the first acquisition without a recording of the stock system: CH4 at
++  50 mV/div and 200 µs/div with an edge trigger, one Single and continuous Run, every register word from OOS's
++  formulas and the unit's calibration, the stock value in the fields whose meaning is not known, CH4's filter triplet
++  that of its bandwidth selector, the mask-off word 0x4020 the stock word 0x6000 (the bits that follow the sweep are
++  never written); the frames are saved and measured ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 2f46557c..387e698b 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -207,13 +207,15 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+ | `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
++| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, default 0), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, default 0; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single. The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+-`--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census` ends after that step (`adc` without it: `cycle` and
++`--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census` ends after that step (`adc` without it: `cycle` and
+ `census` go beyond the stock start and run only when named, `afe` runs only as `--until afe`, which leaves `adc` out, or
+ with `--until adc-start`, which runs `afe`, `adc` and `adc-start`; `--census-twice` only with `--until census`,
+-`--values` only with `--until afe` or `adc-start`; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
++`--values` only with `--until afe`, `adc-start` or `first-frame`; `--offset-mv`, `--level-mv`, `--auto-sweep` and
++`--frames` only with `--until first-frame`; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
+ start N restarts, each the `cycle` step's supply cycle, `afe`, `adc` and `adc-start` again, then the starts compared
+ (SYNC codes, taps, selections, narrowest runs at the applied taps, QADC's time) and the line `S4 criteria: ...` naming
+ each criterion of the stage met or unmet, with exit code 1 when one is unmet, and the margin (the narrowest run at
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 807bd54d..59ba5d0c 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -339,10 +339,86 @@ at the reference's centre, left or right tap, so a narrower line is a thin margi
+ census 3 with the stock system's own
+ `:CALibration:ADC:REG?` is the owner's, under stock, and named as not checked, so the line ends "S4 passes once the
+ owner's stock comparison agrees" at best. A start that misses a criterion of its own stops the run before any later
+-hardware step (a restart). **Verified on the unit** (an MHO984, hardware code 3, warm): a start
++hardware step (a restart, the first acquisition). **Verified on the unit** (an MHO984, hardware code 3, warm): a start
+ and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid; ADC 1's narrowest
+ run 9 taps.
+ 
++### 1.4 The first acquisition without a recording (hardware code 3)
++
++After the ADC start the stock driver layer finishes its start-up and its services configure the first acquisition;
++OOS composes the first one for one setting from the formulas and the unit's calibration, with no recording of the stock
++system (`hal/src/mho/first_frame.rs`; the formulas and words are the stock services' for this setting): **CH4
++alone** (mask 0x8, lane mode 1, ADC channel
++mode 3), 1 MOhm, DC, probe 1, **50 mV/div**, full bandwidth (effective selector 14: MHO954, MHO984, MHO98), **200
++us/div, 10,000 points** (5 MSa/s), Normal, zoom, logic analyzer, mask and band limit off, an **edge trigger on CH4**,
++rising, noise rejection off, holdoff 8 ns, NORMAL sweep (AUTO on request). The vertical offset and the trigger level
++are the bench's choice (0 and 0 by default, the traced case). In order:
++
++1. **the driver layer's tail**: the hardware-version word 0x401c read; the four AFE offsets 0x1418 to 0x1424 at
++   midscale 0x8000; the bit-range programming of 0x1014 again; 0x4008 three times (LA acquisition off, LA processing
++   off, analog processing on);
++2. **CH4's front end** (the range application at 50 mV/div), from CH4's shadows after section 1.2's set-up: the
++   filter triplet of selector 14 at high impedance, (3, 3, 11) in 0x2e bits 7:6, 10:9 and 5:0
++   (`afe_init::filter_triplet` gives every selector's), 0x1000 bit 8 set, the 17 range updates of the record's selectors (low impedance released, high impedance selected,
++   input gain 0, VGA, ATT, SGA, SGAR, MUX, MUXR, buffer), gear code 0 on CH4's three select lines, the seven zero and
++   bandwidth corrections of input 0 (`cal_afe_zero` 0x1fc..., `cal_afe_bandwidth` 0x138, 0x13c), bit 8 cleared; then
++   in a bracket of its own the offset DAC 0x28 (the record's zero with the offset over `cal_lsb`'s coefficient,
++   clamped);
++3. **the edge trigger** (24 writes, as the stock trigger service makes them for CH4): CH4's level pairs (banks A
++   and B from the
++   level plus the offset, the noise width f32(0.3) x 50 mV/div and the saved effective gain), 0x1004 bit 14 (the
++   peak-output selection for a rising edge), the event clears of engines A and B, the processing bypass off, engine A's
++   route (CH4's codes 6 and 7) and pattern (2, 1, 2, 1) with a read of 0x201c that is only diagnostic, mode 0, the IIR
++   word for DC, holdoff type 4 and 8 ns, 0x2264 bit 16 cleared, AUTO's enable and its timers (5 ms, 200 ms);
++4. **the scope configuration**: ADC channel mode 3 (`adc_start::apply_mode3`: the mux words 0x1084 and 0x0002 per ADC,
++   then section 1.3's corrections with `cal_adc`'s mode-3 fields, the offset bypass branch); the acquisition (0x1004:
++   ADC ordering, the Average/Sinc rate selection, inversion, filter flags, mode 0; 0x4008 analog processing; the channel
++   delays 0x1080/0x1084 with the preprocessing reset; the rate 0x10d0, 0x10d8 = 50, 0x10d4; the Stray bypass again;
++   0x1328 delay code 13; 0x10b0, 0x1148, 0x404c = 5; 0x10dc; depth 10,000, pre and post 5000 each, allocation 512); the
++   horizontal words (the windows 10721 and 10593, the FIR bypassed for four channels, Sinc factor 1 off for zoom and
++   main, linear interpolation off, Intx2 off, Sinc selector 2 off, early control 8 and 8, 0x10a0 = 64, the main coarse
++   and fine delays with CH4's fine code 7, compression off, the transmit counts 1000, 10000, 10000, the multiplier
++   word); the waveform gain (0x105c and the main and zoom gains and offsets from the record's gain); the mask unit off
++   (0x610c, the reset time 0x4068, 0x4020, 0x611c); zoom off, AUTO again, the fine-trigger enable (0x4080 bit 28,
++   0x1154 bit 10);
++5. **Single**: the status clear, the stop sequence, a capture of one frame from frame 0 (record sequence), the poll
++   of the readable-frame gate every 10 ms, the stop sequence, the playback and **one read of 20,016 bytes** from
++   `/dev/xdma0_c2h_0`;
++6. **Run**: captures of the formula's 9 frames, the banks alternating at the frame cap 30720, each polled, stopped,
++   played back and read, until the frames asked for are read.
++
++A frame is a 16-byte prefix (kept, not decoded) and 10,000 unsigned words; volts at the input are `(code - ground) x
++increment` with the ground `32768 + offset x 7500 / scale` and the binary32 increment of 50 mV/div, 0x36dfb23b
++(the calibration took effect through the front end's and the waveform gain's words; no second gain on the host).
++
++**Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
++after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
++words (the delay option, 1), bit 30 of the compression words 0x1170/0x1174 and of the mask unit's 0x610c (set in every
++write). Only bits the stock system takes from uninitialized memory have no stock value (0x10d0 [31:16] and [14:8],
++0x10dc [31:16], the Sinc controls' [30:24], 0x610c [29:28]): no bit of them is set in every stock write, so they are
++written 0 (G-ACQ-4); read residue is never written back (0x226c bit 1, 0x4080's read bits). K = 0 in the processing
++window, as the stock system's starts write it; the disabled zoom view a copy of the main view, the stored average count
++2, channel and probe delays 0 (the services' defaults). **Left out** (the setting does not use them; each an unqualified
++omission): the logic analyzer's writes (0x7034, 0x1280), 0x1428, CH1's start-up scale, the Sinc preload, the
++high-impedance selects of CH1 to CH4, the vertical reset and set-up of CH1 to CH3, the mask reset and configuration,
++the generator, Bode, the DVM, utility and hot-plug, the status-decoder reads before the range.
++
++**What OOS adds**: the inputs are checked before anything is switched on (the model's selector must be 14, the record's
++key the grid's and its path input 0 with VGA 1, its gain finite and positive, the coefficient nonzero, the mode-3 fields
++in range); a capture whose frames do not become readable within 2 s stops the step (the stock Single waits forever);
++a poll whose gate comes with indices outside the armed range stops it; the frames come in one read of the stream, and
++a read that returns another size (no second read completes a short one) stops it; the Single must hold a two-level signal with
++edges at 1 kHz within 1 % (the probe compensation output), and every Run frame must agree with it (frequency within 1
++%, levels within 3 % of its swing). Before the first write the 0x1000 word the ADC start left must hold only the bits
++its owner sets, and no front-end write may select an efuse read or a fuse type (0x2a bit 9, 0x2b bit 12 and bits 9:8).
++
++`oos-fpgad bringup --hw-code 3 --until first-frame` runs it after `adc-start` (docs/mho.md), saves the raw frames to
++a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (readable by root alone; `single.bin`, `run.bin`), then runs the stop
++sequence after the last read, and prints each frame's length, extremes, mean,
++levels, frequency and duty cycle. **Verified on the unit** (an MHO984, hardware code 3, warm): the Single at
++1000.00 Hz, 10 of 10 Run frames consistent, levels 0.0004 V and 0.3113 V at CH4's input with the offset at -150 mV,
++with 0x4020 written 0 (its stock word 0x6000 has not run on a unit).
++
+ ## 2. Register window and read-out stream
+ 
+ The same devices as on the DHO800/DHO900 (acquisition-start.md, section "read rules"):
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 08b2447c..fcaa87fa 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -23,7 +23,7 @@
+ //! compared and the S4 criteria printed, met or not.
+ 
+ use oos_hal::dho::gpio::Line;
+-use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles};
++use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
+ use std::time::{Duration, Instant};
+ 
+ /// A named step of the bring-up, for a list run in order.
+@@ -37,18 +37,26 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ /// `adc` (the read-only reads of both ADCs and the clock meter), and writes the ADCs (OOS's own bootstrap, the mode-0
+ /// corrections from the unit's `cal_adc.hex`, the training, the core alignment, QADC), then reads every ADC register but
+ /// the OTP group twice (census 3). It arms no acquisition.
+-const STEPS: [&str; 9] = ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "cycle", "census"];
++///
++/// `first-frame` runs only when named, after `adc-start` (and so `afe` and `adc`): the first acquisition
++/// (`first_frame`): CH4's front end, the edge trigger and the scope configuration from OOS's formulas and the unit's
++/// calibration, one Single and then continuous Run, each frame read from the card-to-host stream.
++const STEPS: [&str; 10] = ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "first-frame", "cycle", "census"];
+ const DEFAULT_UNTIL: &str = "adc";
+ 
+ /// The steps `--until until` runs, in order: those up to the named one, but `census` runs its own supply cycles, so
+-/// with it the `cycle` step is left out; `afe` runs only with `--until afe` or `--until adc-start`, and `adc-start` only
+-/// as the last step. None for a name that is no step.
++/// with it the `cycle` step is left out; `afe` runs only with `--until afe`, `adc-start` or `first-frame`, `adc-start`
++/// only with `--until adc-start` or `first-frame`, and `first-frame` only as the last step. None for a name that is no
++/// step.
+ fn steps_for(until: &str) -> Option<Vec<&'static str>> {
+     let last = STEPS.iter().position(|s| *s == until)?;
++    let acquires = until == "first-frame";
+     let keep = |s: &&str| {
+         !(until == "census" && *s == "cycle")
+-            && (*s != "afe" || until == "afe" || until == "adc-start")
+-            && (*s != "adc-start" || until == "adc-start")
++            && (*s != "afe" || until == "afe" || until == "adc-start" || acquires)
++            && (*s != "adc-start" || until == "adc-start" || acquires)
++            && (*s != "first-frame" || acquires)
++            && !(acquires && (*s == "cycle" || *s == "census"))
+     };
+     Some(STEPS[..=last].iter().copied().filter(keep).collect())
+ }
+@@ -60,6 +68,7 @@ struct Opts<'a> {
+     plan: Vec<&'static str>,
+     twice: bool,
+     values: bool,
++    settings: Option<(ff::Settings, usize)>,
+     repeat: usize,
+ }
+ 
+@@ -78,9 +87,10 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
+     let plan = steps_for(until).ok_or_else(|| fail(format!("--until takes one of {:?}", STEPS)))?;
+     let twice = args.iter().any(|a| a == "--census-twice");
+     let values = args.iter().any(|a| a == "--values");
+-    if values && until != "afe" && until != "adc-start" {
+-        return Err(fail("--values needs --until afe or --until adc-start".into()));
++    if values && !["afe", "adc-start", "first-frame"].contains(&until) {
++        return Err(fail("--values needs --until afe, adc-start or first-frame".into()));
+     }
++    let settings = first_frame_settings(args, until == "first-frame").map_err(fail)?;
+     if twice && until != "census" {
+         return Err(fail("--census-twice needs --until census".into()));
+     }
+@@ -91,22 +101,27 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
+             return Err(fail(format!("--repeat N takes 1 to {} restarts and needs --until adc-start", MAX_REPEAT)))
+         }
+     };
+-    Ok(Opts { code, until, plan, twice, values, repeat })
++    Ok(Opts { code, until, plan, twice, values, settings, repeat })
+ }
+ 
+ /// What the dry run says the steps beyond `pcie` would do.
+-fn beyond(cycles: bool, starts_adcs: bool, front_ends: bool) -> &'static str {
++fn beyond(cycles: bool, acquires: bool, starts_adcs: bool, front_ends: bool) -> &'static str {
+     if cycles {
+         ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode does, \
+          and writes the clock chip again (twice with --census-twice)"
++    } else if acquires {
++        ", then sets the four front ends up and starts the ADCs as `--until adc-start` does, then takes the first \
++         acquisition: CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, an edge trigger on CH4 (sets CH4's front end \
++         and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's calibration), one \
++         Single, then continuous Run, each frame read over the card-to-host stream and saved under /tmp"
+     } else if starts_adcs {
+         ", then sets the four front ends up as the stock start does (each chip's efuse read twice), reads both ADCs, and \
+          starts the ADCs as the stock start does: OOS's own bootstrap (the OTP control group exactly as stock writes \
+          it), the processing bootstrap and the DDR readiness test, the mode-0 corrections from cal_adc.hex, the \
+          SYNC-delay scan, the data-line training, OOS's check of every line at its tap, the core alignment twice and \
+-         QADC; then reads every ADC register but the OTP group; no acquisition is armed. With --repeat N it then restarts N times, each restart switching the ADCs' and front \
+-         ends' supplies off for 1 s and on again as the stock low-power mode does, writing the clock chip again and \
+-         repeating the front ends' set-up and the ADC start"
++         QADC; then reads every ADC register but the OTP group; no acquisition is armed. With --repeat N it then \
++         restarts N times, each restart switching the ADCs' and front ends' supplies off for 1 s and on again as the \
++         stock low-power mode does, writing the clock chip again and repeating the front ends' set-up and the ADC start"
+     } else if front_ends {
+         ", then sets the four front ends up as the stock start does, from OOS's own image, each chip's efuse read twice \
+          through its register 0 (the stock start's read, which writes no efuse) and its correction words; nothing of the \
+@@ -131,7 +146,7 @@ fn report_starts(starts: &[adc_start::Summary], repeat: usize) -> i32 {
+ }
+ 
+ pub(super) fn run(args: &[String]) -> i32 {
+-    let Opts { code, until, plan, twice, values, repeat } = match options(args) {
++    let Opts { code, until, plan, twice, values, settings, repeat } = match options(args) {
+         Ok(o) => o,
+         Err(c) => return c,
+     };
+@@ -163,6 +178,21 @@ pub(super) fn run(args: &[String]) -> i32 {
+         }
+     }
+     let starts_adcs = plan.contains(&"adc-start");
++    let acquires = plan.contains(&"first-frame");
++    let inputs = if acquires {
++        match first_frame_inputs(super::opt(args, "--model"), &[calfiles::DATA_DIR, calfiles::DEFAULT_DIR]) {
++            Ok((c, from)) => {
++                println!("bringup: the first acquisition's calibration: {}", from);
++                Some(c)
++            }
++            Err(e) => {
++                println!("bringup: the first acquisition is refused: {}; nothing switched on or written", e);
++                return 2;
++            }
++        }
++    } else {
++        None
++    };
+     let cal = if starts_adcs {
+         match cal_adc(&[calfiles::DATA_DIR, calfiles::DEFAULT_DIR]) {
+             Ok((m, from)) => {
+@@ -182,24 +212,38 @@ pub(super) fn run(args: &[String]) -> i32 {
+         println!(
+             "bringup: this switches on the acquisition board's supplies and writes its clock chip and FPGA (volatile: \
+              all of it is gone at power-off){}. Run again with --yes to go on.",
+-            beyond(cycles, starts_adcs, front_ends)
++            beyond(cycles, acquires, starts_adcs, front_ends)
+         );
+         return 0;
+     }
+     let starts = std::cell::RefCell::new(Vec::new());
++    let started = std::cell::RefCell::new(None);
++    let chips = std::cell::RefCell::new(Vec::new());
+     let start_adcs = || {
+         let m = cal.as_ref().ok_or("no cal_adc.hex was read")?;
+         let mut io = AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+-        adc_start_step(&mut io, m, values, &mut starts.borrow_mut())
++        adc_start_step(&mut io, m, values, &mut starts.borrow_mut(), &mut started.borrow_mut())
++    };
++    let set_up_afe = || {
++        *chips.borrow_mut() = afe(&mut afe_init::GpioBus::open()?, values)?;
++        Ok(())
++    };
++    let acquire = || {
++        let c = inputs.as_ref().ok_or("no calibration was read")?;
++        let s = settings.as_ref().ok_or("no settings")?;
++        let ch4 = chips.borrow().get(ff::CHANNEL).map(|c: &afe_init::Chip| c.words).ok_or("CH4 was not set up")?;
++        let mut state = started.borrow_mut().take().ok_or("the ADC start left no state")?;
++        first_frame_step(c, s, &mut state, &ch4, values)
+     };
+-    let steps: [Stage; 9] = [
++    let steps: [Stage; 10] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+         ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+-        ("afe", &|| afe(&mut afe_init::GpioBus::open()?, values)),
++        ("afe", &set_up_afe),
+         ("adc", &|| adc(code, starts_adcs)),
+         ("adc-start", &start_adcs),
++        ("first-frame", &acquire),
+         ("cycle", &|| cycle(&mut Hw::open(&words, &source)?, code).map(|_| ())),
+         ("census", &|| census(&mut Hw::open(&words, &source)?, twice, code)),
+     ];
+@@ -225,7 +269,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         };
+         failed = restarts(repeat, restart);
+     }
+-    let criteria = if starts_adcs { report_starts(&starts.borrow(), repeat) } else { 0 };
++    let criteria = if starts_adcs && !acquires { report_starts(&starts.borrow(), repeat) } else { 0 };
+     if failed.is_some() || criteria != 0 {
+         return 1;
+     }
+@@ -596,7 +640,7 @@ fn read_reg(bar: &mut impl oos_hal::dho::bus::Bus, adc: u32, reg: u32) -> Result
+ /// compared and the correction words written, a line per chip that passed (counts; the efuse words only with
+ /// `values`); then register 0 of each chip again, reported. The first chip that fails ends the step, before its
+ /// correction words, with no set-up write to the chips after it; every failed access ends with `bringup::POWER_OFF`.
+-fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<(), String> {
++fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<Vec<afe_init::Chip>, String> {
+     let before = statuses(bus).map_err(|e| format!("{}, before any set-up write; {}", e, b::POWER_OFF))?;
+     println!("bringup: front ends' register 0 before: {}", afe_init::status_line(&before, values));
+     println!(
+@@ -607,7 +651,7 @@ fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<(), String> {
+         count(afe_init::Class::Stock),
+         count(afe_init::Class::Efuse)
+     );
+-    afe_init::set_up_all(bus, |chip| println!("bringup: {}", afe_init::chip_line(chip, values))).map_err(|(c, e)| {
++    let chips = afe_init::set_up_all(bus, |chip| println!("bringup: {}", afe_init::chip_line(chip, values))).map_err(|(c, e)| {
+         let rest = if c + 1 < afe_init::CHIPS {
+             format!("; no set-up write to CH{} to CH{}", c + 2, afe_init::CHIPS)
+         } else {
+@@ -626,7 +670,7 @@ fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<(), String> {
+     let after = statuses(bus).map_err(|e| format!("{}, after the four set-ups; {}", e, b::POWER_OFF))?;
+     println!("bringup: front ends' register 0 after: {}", afe_init::status_line(&after, values));
+     println!("bringup: {} of {} front ends set up", afe_init::CHIPS, afe_init::CHIPS);
+-    Ok(())
++    Ok(chips)
+ }
+ 
+ /// Register 0 of each front end, CH1 first.
+@@ -700,6 +744,7 @@ fn adc_start_step(
+     m: &adc_start::Mode0,
+     values: bool,
+     starts: &mut Vec<adc_start::Summary>,
++    started: &mut Option<(adc_start::Shadows, adc_start::Fpga)>,
+ ) -> Result<(), String> {
+     let [named, stock, zero, otp] = adc_start::counts();
+     println!(
+@@ -735,6 +780,289 @@ fn adc_start_step(
+     if let Some(s) = starts.last() {
+         adc_start::start_ok(s).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     }
++    *started = Some((report.shadows.clone(), report.fpga));
++    Ok(())
++}
++
++/// The first acquisition's settings from `--offset-mv`, `--level-mv` (the vertical offset and the trigger level at
++/// CH4's input, mV, default 0: the traced case), `--auto-sweep` (AUTO instead of NORMAL) and `--frames` (the Run's
++/// frames, 1 to 100, default 10), None without `--until first-frame` (where the options are refused).
++fn first_frame_settings(args: &[String], acquires: bool) -> Result<Option<(ff::Settings, usize)>, String> {
++    let given = ["--offset-mv", "--level-mv", "--frames", "--auto-sweep"].iter().any(|o| args.iter().any(|a| a == o));
++    if !acquires {
++        return if given { Err("--offset-mv, --level-mv, --frames and --auto-sweep need --until first-frame".into()) } else { Ok(None) };
++    }
++    let mv = |k: &str| -> Result<i64, String> {
++        super::opt(args, k).map_or(Ok(0), |v| v.parse::<i64>().map_err(|_| format!("{} takes whole millivolts", k)))
++    };
++    let frames = match super::opt(args, "--frames").map(|v| v.parse::<usize>()) {
++        None => FIRST_RUN_FRAMES,
++        Some(Ok(n)) if (1..=100).contains(&n) => n,
++        Some(_) => return Err("--frames takes 1 to 100".into()),
++    };
++    let (offset, level) = (mv("--offset-mv")?, mv("--level-mv")?);
++    let limit = ff::OFFSET_LIMIT_NV / 1_000_000;
++    if !(-limit..=limit).contains(&offset) || !(-2000..=2000).contains(&level) {
++        return Err("--offset-mv takes -1000 to 1000, --level-mv -2000 to 2000".into());
++    }
++    let sweep = if args.iter().any(|a| a == "--auto-sweep") { ff::Sweep::Auto } else { ff::Sweep::Normal };
++    Ok(Some((ff::Settings { offset_nv: offset * 1_000_000, level_nv: level * 1_000_000, sweep }, frames)))
++}
++
++/// The Run's frames by default.
++const FIRST_RUN_FRAMES: usize = 10;
++/// Where the first acquisition leaves its raw frames (as read: prefix and words), for the owner.
++/// Each run makes a new folder `FRAMES_DIR-<seconds>-<pid>` (refused if it exists, readable by root alone) with the
++/// files `single.bin` and `run.bin`.
++const FRAMES_DIR: &str = "/tmp/oos-mho-frames";
++
++/// Saves the frames as read (prefix and words) in a new private folder: its path. Err when it cannot be made or a file
++/// not written whole.
++fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<String, String> {
++    use std::io::Write;
++    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
++    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
++    let dir = format!("{}-{}-{}", base, secs, std::process::id());
++    std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {}", dir, e))?;
++    for (name, f) in [("single.bin", single), ("run.bin", run)] {
++        let path = format!("{}/{}", dir, name);
++        let raw: Vec<u8> = f
++            .iter()
++            .flat_map(|x| x.prefix.iter().copied().chain(x.codes.iter().flat_map(|c| c.to_le_bytes())))
++            .collect();
++        std::fs::OpenOptions::new()
++            .write(true)
++            .create_new(true)
++            .mode(0o600)
++            .open(&path)
++            .and_then(|mut h| h.write_all(&raw))
++            .map_err(|e| format!("{}: {}", path, e))?;
++    }
++    Ok(dir)
++}
++
++/// A reader that passes on one `read()` and then reports the end of the stream: the frames of one capture come in one
++/// C2H read, and a short one is not completed by a second read (the stock reader judges the count it returns).
++struct OneRead<R> {
++    inner: R,
++    done: bool,
++}
++
++impl<R: std::io::Read> std::io::Read for OneRead<R> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        if std::mem::replace(&mut self.done, true) {
++            return Ok(0);
++        }
++        self.inner.read(buf)
++    }
++}
++
++/// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
++/// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
++/// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
++fn first_frame_inputs(model: Option<&str>, dirs: &[&str]) -> Result<(ff::Cal, String), String> {
++    let (name, mhz) = match model {
++        Some(m) => oos_hal::mho::target::MODEL_TABLE
++            .iter()
++            .find(|e| e.0.eq_ignore_ascii_case(m))
++            .map(|e| (e.0.to_string(), e.1))
++            .ok_or("--model takes one of MHO934, MHO954, MHO984, MHO98")?,
++        None => {
++            let p = oos_hal::model::platform();
++            if matches!(p.source, oos_hal::model::Source::Assumed) {
++                return Err("the model is only assumed (no readable vendor.bin): give it with --model".into());
++            }
++            (p.caps.name.clone(), p.caps.rated_bw_mhz)
++        }
++    };
++    let selector = calfiles::model_selector(mhz).ok_or_else(|| format!("no bandwidth selector for {}", name))?;
++    let mut from = Vec::new();
++    let mut load = |file: &str| -> Result<Vec<u8>, String> {
++        let f = calfiles::FILES.iter().find(|f| f.name == file).ok_or_else(|| format!("{}: not a known file", file))?;
++        let mut why = Vec::new();
++        for d in dirs {
++            let path = format!("{}/{}", d, f.name);
++            match std::fs::read(&path) {
++                Ok(bytes) => match calfiles::check(f, &bytes) {
++                    Ok(c) => {
++                        from.push(path);
++                        return Ok(c.payload.to_vec());
++                    }
++                    Err(e) => why.push(format!("{}: {}", path, e)),
++                },
++                Err(e) => why.push(format!("{}: {}", path, e)),
++            }
++        }
++        Err(format!("no {} passed ({})", file, why.join("; ")))
++    };
++    let v = load("cal_vertical.hex")?;
++    let l = load("cal_lsb.hex")?;
++    let z = load("cal_afe_zero.hex")?;
++    let b = load("cal_afe_bandwidth.hex")?;
++    let a = load("cal_adc.hex")?;
++    let c = ff::cal(&v, &l, &z, &b, &a, selector)?;
++    let what = format!(
++        "model {}, {} (CH4 50 mV/div: bank {} record {})",
++        name,
++        from.join(", "),
++        c.selection.bank,
++        c.selection.slot
++    );
++    Ok((c, what))
++}
++
++/// The first acquisition's access to the board: the ADC start's (register window, waits, clock), the front ends' bus,
++/// CH4's three gear lines (held for the step), the card-to-host stream.
++struct FirstIo {
++    adc: AdcIo,
++    afe: afe_init::GpioBus,
++    gear: Option<[Line; 3]>,
++}
++
++impl oos_hal::dho::bus::Bus for FirstIo {
++    fn wr(&mut self, off: u32, v: u32) {
++        self.adc.wr(off, v)
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.adc.rd(off)
++    }
++}
++
++impl adc_start::Io for FirstIo {
++    fn sleep_us(&mut self, us: u64) {
++        self.adc.sleep_us(us)
++    }
++    fn now_us(&mut self) -> u64 {
++        self.adc.now_us()
++    }
++}
++
++impl ff::Io for FirstIo {
++    fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
++        afe_init::Bus::write(&mut self.afe, chip, reg, value)
++    }
++    /// The gear byte's outputs of channel `chip`: code bit 0 on its select line a, bit 1 on b, bit 2 on c (the gear
++    /// byte's bits 4, 5, 6; CH4: GPIO122, 123, 124).
++    fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
++        use acq::afe::{select_name, SELECT_A, SELECT_B, SELECT_C};
++        let lines = [SELECT_A[chip], SELECT_B[chip], SELECT_C[chip]];
++        let names: Vec<String> = lines.iter().map(|&g| select_name(g).unwrap_or_default()).collect();
++        let level = |k: usize| code >> k & 1 != 0;
++        match &self.gear {
++            Some(held) => {
++                for (k, l) in held.iter().enumerate() {
++                    l.set(level(k)).map_err(|e| format!("{}: {}", names[k], e))?;
++                }
++            }
++            None => {
++                let mut v = Vec::new();
++                for (k, n) in names.iter().enumerate() {
++                    v.push(Line::output(n, level(k)).map_err(|e| format!("{}: {}", n, e))?);
++                }
++                self.gear = v.try_into().ok();
++            }
++        }
++        Ok(())
++    }
++    fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
++        let f = std::fs::File::open(acq::C2H_DEVICE).map_err(|e| format!("{}: {}", acq::C2H_DEVICE, e))?;
++        one_read(f, bytes).map_err(|e| format!("{}: {}", acq::C2H_DEVICE, e))
++    }
++}
++
++/// One read of `bytes` from `c2h` into a page-aligned buffer (`DmaBuf`); Err when it returns fewer (no second read).
++fn one_read(c2h: impl std::io::Read, bytes: usize) -> Result<Vec<u8>, String> {
++    if bytes > 4 << 20 {
++        return Err(format!("{} bytes do not fit one read", bytes));
++    }
++    let mut r = OneRead { inner: c2h, done: false };
++    oos_hal::mho::bus::read_dma(&mut r, bytes, |_, _| {}).map_err(|e| format!("{} ({} bytes asked, one read)", e, bytes))
++}
++
++/// The first acquisition (`first_frame::run`) from the ADC start's state `state` and CH4's efuse words `ch4`, its
++/// report printed (`first_frame::report_lines`; calibration-derived words only with `values`); the Single's frame and
++/// the Run's frames saved in a new private folder (`save_frames`), converted to volts at CH4's input and measured
++/// (`first_frame::analyze`: the values of the measured signal, not of the unit). Err (with `bringup::POWER_OFF`) when the
++/// acquisition failed, the frames could not be saved, the Single holds no two-level signal with edges or its frequency
++/// is not within 1 % of the probe compensation output's 1 kHz, or a Run frame disagrees with the Single
++/// (`first_frame::consistent`).
++fn first_frame_step(
++    cal: &ff::Cal,
++    settings: &(ff::Settings, usize),
++    state: &mut (adc_start::Shadows, adc_start::Fpga),
++    ch4: &[u16; 6],
++    values: bool,
++) -> Result<(), String> {
++    let (s, frames) = settings;
++    println!(
++        "bringup: CH4 alone, 1 MOhm, DC, 50 mV/div, offset {} mV, 200 us/div, 10000 points, Normal; edge trigger on CH4, \
++         rising, level {} mV, sweep {}; one Single, then Run for {} frames (volts at CH4's input: with a 10:1 probe the \
++         tip sees ten times as much)",
++        s.offset_nv / 1_000_000,
++        s.level_nv / 1_000_000,
++        if s.sweep == ff::Sweep::Auto { "AUTO" } else { "NORMAL" },
++        frames
++    );
++    let mut io = FirstIo {
++        adc: AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?,
++        afe: afe_init::GpioBus::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?,
++        gear: None,
++    };
++    let (shadows, fpga) = state;
++    let (report, res) = ff::run(&mut io, cal, s, shadows, fpga, &ff::afe_shadows(ch4), *frames);
++    for l in ff::report_lines(&report, values) {
++        println!("bringup: {}", l);
++    }
++    let got = res.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    let dir = save_frames(FRAMES_DIR, &got.single, &got.run).map_err(|e| format!("frames not saved: {}; {}", e, b::POWER_OFF))?;
++    println!(
++        "bringup: frames saved in {}: single.bin ({} frame), run.bin ({} frames), {} bytes a frame",
++        dir,
++        got.single.len(),
++        got.run.len(),
++        ff::frame_bytes(10_000, 1)
++    );
++    let (g, inc) = (ff::ground(s.offset_nv, ff::SCALE_NV), ff::increment(ff::SCALE_NV));
++    let dt = 1e-15 * ff::dt_fs(ff::rate(ff::DEPTH, ff::TIMEBASE_FS)) as f64;
++    let measure = |f: &ff::Frame| ff::analyze(&ff::volts(&f.codes, g, inc), dt);
++    let single = got.single.first().map(measure).ok_or("the Single returned no frame")?;
++    println!("bringup: Single: {}", ff::analysis_line(&single));
++    let (Some(freq), Some(_)) = (single.freq_hz, single.duty) else {
++        return Err(format!("the Single's frame holds no two-level signal with edges (is the probe compensation output on CH4?); {}", b::POWER_OFF));
++    };
++    let near = (freq - 1000.0).abs() <= 10.0;
++    println!(
++        "bringup: the probe compensation output is 1 kHz: the Single's {:.2} Hz is {} 1 %",
++        freq,
++        if near { "within" } else { "NOT within" }
++    );
++    let mut agree = 0;
++    for (k, f) in got.run.iter().enumerate() {
++        let a = measure(f);
++        let ok = ff::consistent(&a, &single);
++        agree += ok as usize;
++        println!(
++            "bringup: Run frame {}: {}, levels {:.4} V and {:.4} V, duty {}{}",
++            k + 1,
++            a.freq_hz.map_or("no frequency".into(), |x| format!("{:.2} Hz", x)),
++            a.low,
++            a.high,
++            a.duty.map_or("-".into(), |d| format!("{:.1} %", 100.0 * d)),
++            if ok { "" } else { "; NOT consistent with the Single" }
++        );
++    }
++    println!(
++        "bringup: Run: {} of {} frames consistent with the Single (frequency within 1 %, levels within 3 % of its swing)",
++        agree,
++        got.run.len()
++    );
++    if agree != got.run.len() {
++        return Err(format!("{} Run frame(s) disagree with the Single; {}", got.run.len() - agree, b::POWER_OFF));
++    }
++    if !near {
++        return Err(format!("the Single's frequency is not within 1 % of 1 kHz; {}", b::POWER_OFF));
++    }
++    println!("bringup: first acquisition done; the stop sequence followed the last read (no check that the board is idle)");
+     Ok(())
+ }
+ 
+@@ -1343,6 +1671,99 @@ mod tests {
+         }
+     }
+ 
++    // Break it catches: `first-frame` in a run that does not name it, without the steps it continues from, with a
++    // supply cycle or census in its run.
++    #[test]
++    fn the_first_acquisition_runs_only_when_named_after_the_adc_start() {
++        assert_eq!(
++            steps_for("first-frame").unwrap(),
++            ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "first-frame"]
++        );
++        for until in ["adc-start", "afe", "adc", "cycle", "census"] {
++            assert!(!steps_for(until).unwrap().contains(&"first-frame"), "{}", until);
++        }
++        assert_eq!(steps_for("cycle").unwrap(), ["power", "clock", "fpga", "pcie", "adc", "cycle"]);
++    }
++
++    // Break it catches: the traced defaults lost (offset and level 0, NORMAL, 10 frames), an option taken without
++    // `--until first-frame`, millivolts beyond the offset limit taken, a fraction taken as a whole.
++    #[test]
++    fn the_first_acquisitions_options_are_checked() {
++        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        let (s, n) = first_frame_settings(&a(&[]), true).unwrap().unwrap();
++        assert_eq!((s.offset_nv, s.level_nv, s.sweep, n), (0, 0, ff::Sweep::Normal, 10));
++        let (s, n) = first_frame_settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--auto-sweep", "--frames", "3"]), true)
++            .unwrap()
++            .unwrap();
++        assert_eq!((s.offset_nv, s.level_nv, s.sweep, n), (-150_000_000, 150_000_000, ff::Sweep::Auto, 3));
++        assert!(first_frame_settings(&a(&["--offset-mv", "-150"]), false).is_err());
++        assert_eq!(first_frame_settings(&a(&[]), false), Ok(None));
++        assert!(first_frame_settings(&a(&["--offset-mv", "1001"]), true).is_err());
++        assert!(first_frame_settings(&a(&["--level-mv", "1.5"]), true).is_err());
++        assert!(first_frame_settings(&a(&["--frames", "0"]), true).is_err());
++    }
++
++    // Break it catches: a calibration file that fails its checks taken, the default directory not tried, the model
++    // only assumed taken, another model's record, a value in the message.
++    #[test]
++    fn the_first_acquisitions_calibration_is_read_and_checked() {
++        let dir = std::env::temp_dir().join(format!("oos-first-frame-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let d = dir.to_string_lossy().into_owned();
++        let size = |n: &str| calfiles::FILES.iter().find(|f| f.name == n).unwrap().payload;
++        let write = |n: &str, p: &[u8]| {
++            std::fs::write(format!("{}/{}", d, n), oos_hal::dho::calfile::build(p, (2026, 12, 6, 0, 0, 0))).unwrap()
++        };
++        let mut v = vec![0u8; size("cal_vertical.hex")];
++        let sel = calfiles::select(17, false, 3, 50_000_000).unwrap();
++        let o = calfiles::vertical_offset(sel.bank, sel.channel, sel.slot).unwrap();
++        v[o..o + 8].copy_from_slice(&50_000_000i64.to_le_bytes());
++        v[o + 12..o + 16].copy_from_slice(&1i32.to_le_bytes());
++        v[o + 40..o + 48].copy_from_slice(&1.25f64.to_le_bytes());
++        write("cal_vertical.hex", &v);
++        let mut l = vec![0u8; size("cal_lsb.hex")];
++        l[96..104].copy_from_slice(&1e-4f64.to_le_bytes());
++        write("cal_lsb.hex", &l);
++        for n in ["cal_afe_zero.hex", "cal_afe_bandwidth.hex", "cal_adc.hex"] {
++            write(n, &vec![0u8; size(n)]);
++        }
++        let (c, what) = first_frame_inputs(Some("MHO984"), &["/nonexistent", &d]).unwrap();
++        assert_eq!((c.selection.slot, c.record.gain), (430, 1.25));
++        assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
++        let e = first_frame_inputs(Some("MHO934"), &[&d]).unwrap_err();
++        assert!(e.contains("selector at 50 mV/div is 12"), "{}", e);
++        assert!(first_frame_inputs(Some("XYZ"), &[&d]).is_err());
++        std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
++        let e = first_frame_inputs(Some("MHO984"), &[&d]).unwrap_err();
++        assert!(e.starts_with("no cal_lsb.hex passed"), "{}", e);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    // Break it catches: a short C2H read completed by a second read (it would hide a short batch), a whole read refused.
++    #[test]
++    fn the_stream_is_read_once_and_a_short_read_fails() {
++        struct Chunks(Vec<Vec<u8>>);
++        impl std::io::Read for Chunks {
++            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++                let c = if self.0.is_empty() { Vec::new() } else { self.0.remove(0) };
++                buf[..c.len()].copy_from_slice(&c);
++                Ok(c.len())
++            }
++        }
++        let frame = vec![5u8; 20_016];
++        assert_eq!(one_read(Chunks(vec![[frame.clone(), frame.clone()].concat()]), 40_032).unwrap().len(), 40_032);
++        let e = one_read(Chunks(vec![frame.clone(), frame.clone()]), 40_032).unwrap_err();
++        assert!(e.contains("one read"), "{}", e);
++        let base = std::env::temp_dir().join("oos-frames-test").to_string_lossy().into_owned();
++        let saved = save_frames(&base, &[], &[]).unwrap();
++        assert!(std::path::Path::new(&format!("{}/single.bin", saved)).exists());
++        // a folder that exists is refused (here: the same second and process)
++        let again = save_frames(&base, &[], &[]);
++        assert!(again.is_err() || again.as_deref() != Ok(saved.as_str()));
++        let _ = std::fs::remove_dir_all(&saved);
++    }
++
+     // Break it catches: a restart after one that failed, a restart left out, the restarts counted from 0.
+     #[test]
+     fn the_restarts_run_in_order_and_stop_at_the_first_failure() {
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 6bc1d9ee..ce06536e 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -4,8 +4,9 @@
+ //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+ //! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+-//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census]
+-//!                     [--census-twice] [--repeat N] [--values] [--clock-table FILE] [--yes]
++//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
++//!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
++//!                     [--model NAME] [--values] [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+@@ -19,7 +20,11 @@
+ //!       (hardware code 3) then the ADCs started from OOS's own bootstrap, the unit's cal_adc.hex, the training, the
+ //!       core alignment and QADC as the stock start does, and every ADC register but the OTP group read after it; no
+ //!       acquisition is armed (`--repeat N`: then N restarts, each a supply cycle, the front ends' set-up and the ADC
+-//!       start again, compared with each other, and the S4 criteria met or not). Run on an MHO984 (hardware code 3).
++//!       start again, compared with each other, and the S4 criteria met or not); with `--until first-frame` then the
++//!       first acquisition without a recording: CH4 at 1 MOhm, DC, 50 mV/div (offset `--offset-mv`), 200 us/div, 10k
++//!       points, an edge trigger on CH4 (level `--level-mv`, NORMAL or `--auto-sweep`), one Single and continuous Run
++//!       (`--frames`), from OOS's formulas and the unit's calibration (`--model` when vendor.bin cannot be read); the
++//!       frames saved under /tmp and measured. Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -57,9 +62,12 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+ }
+ 
+ /// The options of the commands here that take a value.
+-const VALUED: [&str; 12] = [
++const VALUED: [&str; 15] = [
+     "--hw-code",
+     "--repeat",
++    "--offset-mv",
++    "--level-mv",
++    "--frames",
+     "--until",
+     "--clock-table",
+     "--compare",
+@@ -92,8 +100,8 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+     match cmd {
+         "help" | "--help" | "-h" => {
+             println!(
+-                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census] [--census-twice] \
+-                 [--repeat N] [--values] [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
++                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
++                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                  only. Nothing else drives {} hardware.",
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index 705e98ee..eff7c7dd 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -569,26 +569,42 @@ pub struct Mode0 {
+     pub fine_gain: [u32; 16],
+ }
+ 
++/// The payload offsets of a channel mode's fields in `cal_adc.hex`: offsets, gains, sample clocks, references (not
++/// banked: both modes read 0x050),
++/// clock delays, fine gains. Modes 0 (the start's) and 3 (CH4 alone) only.
++pub const MODE_FIELDS: [(u8, [usize; 6]); 2] =
++    [(0, [0x000, 0x020, 0x040, 0x050, 0x200, 0x4d0]), (3, [0x150, 0x170, 0x190, 0x050, 0x350, 0x590])];
++
+ /// The mode-0 fields of a checked `cal_adc.hex` payload (`calfiles::check`), each within its setter's range: offsets
+ /// -1024 to 1023 and gains -64 to 63 (stock's setters skip a write outside it), sample clocks 0 to 255, references 0 to
+ /// 63, fine delays 0 to 1023, coarse delays 0 to 7, fine-gain codes 0 to 3 (the fields' widths). Err names the field
+ /// and its index, never a value.
+ pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {
++    mode_fields(payload, 0)
++}
++
++/// `mode0` for channel mode `mode` (`MODE_FIELDS`); Err for another mode.
++pub fn mode_fields(payload: &[u8], mode: u8) -> Result<Mode0, String> {
+     let file = calfiles::FILES.iter().find(|x| x.name == "cal_adc.hex").map_or(0, |x| x.payload);
+     if payload.len() != file {
+         return Err(format!("cal_adc.hex: a payload of {} bytes, not {}", payload.len(), file));
+     }
++    let [o, g, c, r, d, f] = MODE_FIELDS
++        .iter()
++        .find(|x| x.0 == mode)
++        .map(|x| x.1)
++        .ok_or_else(|| format!("cal_adc.hex: no fields of channel mode {} known", mode))?;
+     let s16 = |o: usize, i: usize| i16::from_le_bytes([payload[o + 2 * i], payload[o + 2 * i + 1]]);
+     let u32_at = |o: usize, i: usize| {
+         u32::from_le_bytes([payload[o + 4 * i], payload[o + 4 * i + 1], payload[o + 4 * i + 2], payload[o + 4 * i + 3]])
+     };
+     let m = Mode0 {
+-        offsets: std::array::from_fn(|i| s16(0x000, i)),
+-        gains: std::array::from_fn(|i| s16(0x020, i)),
+-        clocks: std::array::from_fn(|i| s16(0x040, i)),
+-        refs: std::array::from_fn(|i| s16(0x050, i)),
+-        delay: std::array::from_fn(|i| s16(0x200, i)),
+-        fine_gain: std::array::from_fn(|i| u32_at(0x4d0, i)),
++        offsets: std::array::from_fn(|i| s16(o, i)),
++        gains: std::array::from_fn(|i| s16(g, i)),
++        clocks: std::array::from_fn(|i| s16(c, i)),
++        refs: std::array::from_fn(|i| s16(r, i)),
++        delay: std::array::from_fn(|i| s16(d, i)),
++        fine_gain: std::array::from_fn(|i| u32_at(f, i)),
+     };
+     let check = |name: &str, v: &[i64], lo: i64, hi: i64| -> Result<(), String> {
+         match v.iter().position(|x| !(lo..=hi).contains(x)) {
+@@ -607,6 +623,76 @@ pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {
+     Ok(m)
+ }
+ 
++/// The input mux of ADC channel mode 3 (CH4 alone), logical words of registers 0x54 and 0x55, the same on both units
++/// (the input mux code of channel mode 3 as the stock acquisition writes it: a code role, not a pin map).
++pub const MUX_MODE3: [(u8, u16); 2] = [(0x54, 0x1084), (0x55, 0x0002)];
++
++/// What the mode-3 application did: its bridge writes and reads, its FPGA writes, and the clock-delay read-back per
++/// unit (diagnostic only, as in the start).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Mode3 {
++    pub adc_writes: usize,
++    pub adc_reads: usize,
++    pub fpga_writes: usize,
++    pub clock_delay: [Option<u16>; UNITS],
++}
++
++/// The change to ADC channel mode 3 as the stock acquisition configuration makes it for CH4 alone: per unit, unit 0
++/// first, the mux words `MUX_MODE3`, then the start's sequence of
++/// corrections with the mode-3 fields `m` (`mode_fields(payload, 3)`), at a prepared rate at or below 500 MSa/s (the
++/// offset bypass branch; the first acquisition's 5 MSa/s). It continues from the shadows and FPGA words the start left
++/// (`Report::shadows`, `Report::fpga`) and leaves them updated, with the start's checks (every bridge transfer through
++/// `check_write` and `check_read`; a read not valid stops at once). The two units' kept core bits must be equal (both
++/// units share stock's core shadows), checked before any write.
++pub fn apply_mode3(io: &mut impl Io, shadows: &mut Shadows, fpga: &mut Fpga, m: &Mode0) -> Result<Mode3, String> {
++    for c in 0..CORES {
++        let (g, o) = (0x15 + 8 * c, 0x14 + 8 * c);
++        if (shadows.logical[0][g] ^ shadows.logical[1][g]) & 0xff80 != 0
++            || (shadows.logical[0][o] ^ shadows.logical[1][o]) & 0xf800 != 0
++        {
++            return Err(format!("ADC channel mode 3: the two ADCs' kept bits of core {} differ; nothing written", c));
++        }
++    }
++    let mut st = Start {
++        io,
++        s: shadows.clone(),
++        select: fpga.select,
++        align: fpga.align,
++        adjust: fpga.adjust,
++        s1000: fpga.s1000,
++        s1010: fpga.s1010,
++        s105c: fpga.s105c,
++        s4004: fpga.s4004,
++        r: blank_report(),
++    };
++    let mut res = Ok(());
++    for u in 0..UNITS {
++        for (reg, word) in MUX_MODE3 {
++            if res.is_ok() {
++                res = st.logical(u, reg, word);
++            }
++        }
++    }
++    let res = res.and_then(|_| st.mode0(m));
++    *shadows = st.s.clone();
++    *fpga = Fpga {
++        s1000: st.s1000,
++        s1010: st.s1010,
++        select: st.select,
++        align: st.align,
++        s105c: st.s105c,
++        adjust: st.adjust,
++        s4004: st.s4004,
++    };
++    res.map(|_| Mode3 {
++        adc_writes: st.r.adc_writes,
++        adc_reads: st.r.adc_reads,
++        fpga_writes: st.r.fpga_writes,
++        clock_delay: st.r.clock_delay,
++    })
++    .map_err(|e| format!("ADC channel mode 3: {}", e))
++}
++
+ /// What the start drives: the FPGA's registers (the ADC bridge among them, `Bus`), waits and a monotonic clock.
+ pub trait Io: Bus {
+     fn sleep_us(&mut self, us: u64);
+@@ -631,8 +717,8 @@ const SYNC_WAIT_US: u64 = 200;
+ pub const SELECT_START: u32 = BIT_RANGE;
+ /// 0x1574 bit 0: the offset bypass the mode-0 corrections set below 500 MSa/s (the start's prepared rate is 0), then
+ /// 20 ms.
+-const OFFSET_BYPASS: u32 = 1;
+-const BYPASS_WAIT_US: u64 = 20_000;
++pub const OFFSET_BYPASS: u32 = 1;
++pub const BYPASS_WAIT_US: u64 = 20_000;
+ 
+ /// 0x1018 (`datalines::DELAY`): bits 31:30 and 11:9 carry no known field: stock builds them from an uninitialized
+ /// variable. OOS writes them as every stock write seen of the same phase has them (the owner's rule for the one place
+@@ -1269,7 +1355,26 @@ impl<'a, I: Io> Start<'a, I> {
+ /// message adds `bringup::POWER_OFF`). The stock start's board notification and generator MCU reset request, between
+ /// the processing bootstrap and the DDR test, are not made: nothing establishes that the acquisition needs them.
+ pub fn run(io: &mut impl Io, m: &Mode0) -> (Report, Result<(), String>) {
+-    let r = Report {
++    let r = blank_report();
++    let mut st =
++        Start { io, s: r.shadows.clone(), select: 0, align: 0, adjust: 0, s1000: 0, s1010: 0, s105c: 0, s4004: 0, r };
++    let res = steps(&mut st, m);
++    st.r.shadows = st.s.clone();
++    st.r.fpga = Fpga {
++        s1000: st.s1000,
++        s1010: st.s1010,
++        select: st.select,
++        align: st.align,
++        s105c: st.s105c,
++        adjust: st.adjust,
++        s4004: st.s4004,
++    };
++    (st.r, res)
++}
++
++/// A report of nothing done yet, every shadow 0.
++fn blank_report() -> Report {
++    Report {
+         adc_writes: 0,
+         adc_reads: 0,
+         fpga_writes: 0,
+@@ -1287,21 +1392,7 @@ pub fn run(io: &mut impl Io, m: &Mode0) -> (Report, Result<(), String>) {
+         skip_codes: None,
+         ddr: None,
+         fpga: Fpga::default(),
+-    };
+-    let mut st =
+-        Start { io, s: r.shadows.clone(), select: 0, align: 0, adjust: 0, s1000: 0, s1010: 0, s105c: 0, s4004: 0, r };
+-    let res = steps(&mut st, m);
+-    st.r.shadows = st.s.clone();
+-    st.r.fpga = Fpga {
+-        s1000: st.s1000,
+-        s1010: st.s1010,
+-        select: st.select,
+-        align: st.align,
+-        s105c: st.s105c,
+-        adjust: st.adjust,
+-        s4004: st.s4004,
+-    };
+-    (st.r, res)
++    }
+ }
+ 
+ fn steps<I: Io>(st: &mut Start<I>, m: &Mode0) -> Result<(), String> {
+@@ -1587,7 +1678,7 @@ const CHECKS: [Check; 4] = [
+ ];
+ 
+ /// Whether start `s` meets every criterion of a single start; Err names those it does not meet. The bring-up checks it
+-/// before any later hardware step (a restart).
++/// before any later hardware step (a restart, the first acquisition).
+ pub fn start_ok(s: &Summary) -> Result<(), String> {
+     let unmet: Vec<&str> = CHECKS.iter().filter(|(_, ok)| !ok(s)).map(|(n, _)| *n).collect();
+     if unmet.is_empty() {
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+new file mode 100644
+index 00000000..76f3b874
+--- /dev/null
++++ b/hal/src/mho/first_frame.rs
+@@ -0,0 +1,2122 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): after the ADC start
++//! (`adc_start`), CH4 alone at 1 MOhm, DC, 50 mV/div, full bandwidth, 200 µs/div, 10,000 points, Normal acquisition,
++//! an edge trigger on CH4; one Single, then continuous Run. Every word is composed in OOS's source from its formula and
++//! the unit's calibration (the formulas the stock services apply for this setting), in the stock order of a start: the
++//! driver layer's tail (the AFE offsets, the bit range, the
++//! processing enables), CH4's front end (`afe_ch4`), the edge trigger (`trigger`), the scope configuration (ADC channel
++//! mode 3, acquisition, horizontal, waveform gain, mask unit, system), then the capture cycle and one read of the
++//! card-to-host stream. Nothing here reads a recording of the stock system.
++//!
++//! **Every word with its meaning.** A named field is written with its name's value; the formula's inputs are the
++//! setting and the unit's files. The registers and fields are named constants: the trigger's in `trig`, the sample
++//! processing's in `spu`, the SCU's beside the sequence. Where a field's meaning is not known the word carries the
++//! value the stock system writes there (`AVERAGE_COMPANION`, `EARLY_HIGH`, `DELAY_OPTION`, `COMPRESSION_FIXED`,
++//! `MASK_COMPRESSION_FIXED`; gap G-ACQ-9). Only bits the stock system takes from uninitialized memory have no stock
++//! value (0x10d0, 0x10dc, the Sinc controls, 0x610c bits 29:28): no bit of them is set in every stock write, so they
++//! are 0 (G-ACQ-4); read residue is never written back (0x226c bit 1, 0x4080's read bits). K = 0 in the processing
++//! window, as the stock system's starts write it (where its value comes from is not established); the inactive zoom
++//! view a copy of the main view, a stored average count of 2 and channel and probe delays of 0 (the services'
++//! defaults). Stock writers this setting does not use are left out (G-ACQ-10): the logic analyzer, the mask reset and
++//! configuration, the generator, Bode, the DVM, the Sinc preload, CH1 to CH3.
++//!
++//! **What OOS adds** (stop where stock carries on): the inputs are checked before the first write (the record's key
++//! and selectors, the
++//! gain, the coefficient, the mode-3 fields); a trigger that does not come within the limit stops the step, and so does
++//! a read that returns another size than the frames asked for. Nothing writes to clean up after a failure.
++//!
++//! **Verified on the unit** (an MHO984, hardware code 3, warm), with 0x4020 written 0: its stock word
++//! (`spu::SCU_MASK_OFF`) has not run.
++
++use super::adc_start::{self as start, Fpga, Mode0, Shadows};
++use super::{acq, afe_init, calfiles};
++use crate::dho::afe::Rec;
++
++/// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
++/// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
++/// depth of 10,000 points, Normal, zoom, logic analyzer, mask, Peak, Average and band limit off.
++pub const CHANNEL: usize = 3;
++pub const MASK: u32 = 1 << CHANNEL;
++pub const SCALE_NV: i64 = 50_000_000;
++pub const TIMEBASE_FS: i64 = 200_000_000_000;
++pub const DEPTH: u32 = 10_000;
++pub const SELECTOR: u32 = 14;
++/// Lane mode 1's maximum rate and lane count in the stock board tables of series 900.
++pub const LANE_MAX_RATE: u64 = 4_000_000_000;
++pub const LANES: u32 = 1;
++/// The board's ADC-delay value and channel-delay point time of the series-900 tables, fs (both the same value).
++pub const BOARD_DELAY_FS: i64 = 250_000;
++/// The FPGA clock cycle of the stock tables, fs: the divisor of the trigger's and the SCU's timers.
++pub const CLOCK_CYCLE_FS: i64 = 4_000_000;
++/// The DDR burst-point count and memory budget of the stock tables.
++pub const BURST_POINTS: u32 = 32;
++pub const MEMORY_BUDGET: u32 = 0x0200_0000;
++/// The offset limit at 50 mV/div with input-gain selector 0 (the stock scale and offset limits), nV.
++pub const OFFSET_LIMIT_NV: i64 = 1_000_000_000;
++/// The stored noise-rejection width with noise rejection off (the services' 0.3 divisions, as binary32).
++pub const NOISE_OFF_DIV: f32 = 0.3;
++/// The holdoff the services start with (8 ns), its type (4, the only one the driver writes) and the stored average
++/// count (2) that the Average parameter takes even in Normal.
++pub const HOLDOFF_FS: i64 = 8_000_000;
++pub const HOLDOFF_TYPE: u32 = 4;
++pub const AVERAGE_COUNT: u32 = 2;
++/// The reset time the mask configuration requests with mask testing off (15 s... in fs: 15 * 10^12).
++pub const MASK_OFF_RESET_FS: i64 = 15_000_000_000_000;
++/// The limit on one capture: the poll for readable frames gives up after it.
++pub const TRIGGER_LIMIT_US: u64 = 2_000_000;
++/// The wait between two polls (the stock Single loop's 10 ms).
++pub const POLL_WAIT_US: u64 = 10_000;
++
++/// The word written to 0x1148 after the stored average count, as the stock system writes it: no field of it is known
++/// (gap G-ACQ-9).
++pub const AVERAGE_COMPANION: u32 = 0xc0;
++/// The early-control word 0x131c's bits 31:16, as the stock system writes them beside the two early codes in bits 7:0:
++/// meaning unknown (G-ACQ-9).
++pub const EARLY_HIGH: u32 = 0x0578 << 16;
++/// Bit 30 of the delay words 0x1120 to 0x112c, the delay option: 1 in the main view's coarse and fine delays, as the
++/// stock system sets it; what it selects is not known (G-ACQ-9).
++pub const DELAY_OPTION: u32 = 1 << 30;
++/// Bit 30 of the compression words 0x1170 and 0x1174: set in every write, as the stock system sets it; meaning unknown
++/// (G-ACQ-9).
++pub const COMPRESSION_FIXED: u32 = 1 << 30;
++/// Bit 30 of the mask unit's compression word 0x610c: set in every write, as the stock system sets it; meaning unknown
++/// (G-ACQ-9).
++pub const MASK_COMPRESSION_FIXED: u32 = 1 << 30;
++
++/// The sweep: AUTO (code 0) triggers by itself after its timeout; NORMAL (code 1) only on the edge.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Sweep {
++    Auto,
++    Normal,
++}
++
++/// The settings a bench run chooses within the setting: the vertical offset and the trigger level (both at the input,
++/// nV), the sweep.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Settings {
++    pub offset_nv: i64,
++    pub level_nv: i64,
++    pub sweep: Sweep,
++}
++
++// ---- the formulas of the setting (the stock timing formulas)
++
++/// The prepared rate for an explicit depth: `min(lane maximum, trunc(trunc(D * 10^15 / S) / 10))` (no substitution
++/// applies at the first target's rate).
++pub fn rate(depth: u32, timebase_fs: i64) -> u64 {
++    let r = (depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10;
++    (r as u64).min(LANE_MAX_RATE)
++}
++
++/// The sample period, fs.
++pub fn dt_fs(rate: u64) -> i64 {
++    (1_000_000_000_000_000 / rate) as i64
++}
++
++/// The allocation per frame in burst quanta (Normal mode).
++pub fn allocation(depth: u32, lanes: u32) -> u32 {
++    let aggregate = depth.wrapping_mul(lanes);
++    let quanta = (aggregate.wrapping_add(6 * BURST_POINTS + 64) / BURST_POINTS).max(32);
++    let q = if aggregate < 25_000_000 { quanta.next_power_of_two() } else { (quanta / 2048 + 1) * 2048 };
++    q.min(0x00f8_0000)
++}
++
++/// The frame cap of a capture bank, the first frame index of bank 1 (`MEMORY_BUDGET / 2 - 0x100000` quanta over `q`;
++/// 1 when none fits, as stock substitutes).
++pub fn frame_cap(q: u32) -> u32 {
++    let frames = (MEMORY_BUDGET / 2).wrapping_sub(0x10_0000).checked_div(q).unwrap_or(0);
++    if (frames as i32) > 0 {
++        frames
++    } else {
++        1
++    }
++}
++
++/// Frames of one continuous capture (the ordinary frame-count limits: a nonlimiting configured maximum, no mask, sweep
++/// not SINGLE, zoom off): the workload budget, the bank cap, the screen-points limit, halved for series
++/// 900, at least 1.
++pub fn run_frames(dt: i64, timebase_fs: i64, depth: u32, lanes: u32, cap: u32) -> u32 {
++    let first = dt.wrapping_mul(depth as i64).wrapping_mul(lanes as i64);
++    let second = (timebase_fs.wrapping_mul(lanes as i64).wrapping_mul(40_000_000)) / dt;
++    let budget = ((40_000_000_000_000i64 / first.wrapping_add(second)) as i32).max(1) as u32;
++    let mut n = budget.min(cap);
++    let screen = (10 * timebase_fs as i128 / dt as i128) as u64;
++    if n as u64 * screen * lanes as u64 * 30 > 60_000_000 {
++        n = (60_000_000 / screen / lanes as u64 / 30) as u32;
++    }
++    (n / 2).max(1)
++}
++
++/// The view: the frame and the screen span `-5 * S` to `+5 * S` at zero horizontal offset; ten points per pixel, so
++/// the selected memory range is the whole depth from 0, compression 1, Sinc 1, linear 1:1, transfer length P = the
++/// depth.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct View {
++    pub rate: u64,
++    pub dt: i64,
++    pub memory_start: u32,
++    pub memory_length: u32,
++    pub points: u32,
++    pub pre: u32,
++    pub post: u32,
++    pub post_fine: i64,
++    pub q: u32,
++    pub cap: u32,
++    pub run_frames: u32,
++}
++
++/// The view of the setting, Err where the formulas leave the case this module covers (a full screen of whole points
++/// per pixel, 1 to 1000 of them).
++pub fn view() -> Result<View, String> {
++    let rate = rate(DEPTH, TIMEBASE_FS);
++    let dt = dt_fs(rate);
++    let pixel = TIMEBASE_FS / 100;
++    if !(pixel as u64).is_multiple_of(dt as u64) || !(1..=1000).contains(&(pixel / dt)) {
++        return Err("the time base gives no whole number of points per pixel".into());
++    }
++    let memory_length = (1000 * (pixel / dt)) as u32;
++    if memory_length > DEPTH || !(DEPTH - memory_length).is_multiple_of(2) {
++        return Err("the screen is not a centred part of the record".into());
++    }
++    // pre and post: the frame starts at T0 = -D * dt / 2 (zero horizontal offset, no external trigger)
++    let span = DEPTH as i64 * dt;
++    let t0 = -span / 2;
++    let v = span + t0;
++    let post = (v + dt - 1) / dt;
++    let pre = (DEPTH as i64 - post).max(0);
++    let q = allocation(DEPTH, LANES);
++    let cap = frame_cap(q);
++    Ok(View {
++        rate,
++        dt,
++        memory_start: (DEPTH - memory_length) / 2,
++        memory_length,
++        points: memory_length,
++        pre: pre as u32,
++        post: post as u32,
++        post_fine: v - post * dt,
++        q,
++        cap,
++        run_frames: run_frames(dt, TIMEBASE_FS, DEPTH, LANES, cap),
++    })
++}
++
++/// The transmit count of `points`: rounded up to a multiple of eight.
++pub fn tx8(points: u32) -> u32 {
++    points.wrapping_add(7) & !7
++}
++
++/// The acquisition-delay code by lane mode 1 and rate (Normal column; 13 for rates not in the stock table).
++pub fn delay_code(rate: u64) -> u32 {
++    match rate {
++        4_000_000_000 => 5,
++        2_000_000_000 | 1_000_000_000 | 500_000_000 => 6,
++        250_000_000 => 8,
++        _ => 13,
++    }
++}
++
++/// The channel coarse delays and residuals for master source CH4, lane count 1,
++/// channel and probe delays 0: the coarse time and the residual per channel, fs.
++pub fn residuals() -> ([i64; 4], [i64; 4]) {
++    let a = BOARD_DELAY_FS;
++    let j = CHANNEL;
++    let start = [0, -2 * a, -a, -3 * a];
++    let board: [i64; 4] = std::array::from_fn(|i| start[i] - start[j]);
++    let g = 4 * BOARD_DELAY_FS;
++    let coarse: [i64; 4] = std::array::from_fn(|i| board[i] / g * g);
++    let r: [i64; 4] = std::array::from_fn(|i| board[i] - coarse[i]);
++    (coarse, std::array::from_fn(|i| r[i] - r[j]))
++}
++
++/// The channel-delay code of lane mode 1: the coarse time over the point time, plus 480, low 16 bits.
++pub fn channel_delay_code(coarse_fs: i64) -> u32 {
++    ((coarse_fs / BOARD_DELAY_FS + 480) as u32) & 0xffff
++}
++
++/// The main fine-delay code of CH4 (ordinary configuration: Normal, FIR off, Sinc 1, linear 1:1, fractional start 0):
++/// `(7 * dt + post_fine + residual) / dt`.
++pub fn fine_code(v: &View, residual: i64) -> u32 {
++    let numerator = 7 * v.dt + v.post_fine + residual;
++    (numerator / v.dt) as u32
++}
++
++/// The AUTO interval and timeout in timer ticks.
++pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
++    let span = timebase_fs.wrapping_mul(20).min(1_000_000_000_000_000);
++    let timeout = span.max(200_000_000_000_000);
++    let interval = (span / 2).max(5_000_000_000_000).max(holdoff_fs);
++    ((interval / CLOCK_CYCLE_FS) as u32, (timeout / CLOCK_CYCLE_FS) as u32)
++}
++
++// ---- the unit's calibration (S1's reader)
++
++/// The checked calibration inputs of the setting.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Cal {
++    pub selection: calfiles::Selection,
++    pub record: Rec,
++    /// The offset DAC's volts per count for CH4 at the record's input-gain selector (`cal_lsb.hex`).
++    pub lsb: f64,
++    /// The zero corrections of input 0 with VGA 1 (`cal_afe_zero.hex`, seven words from 0x1fc) and the bandwidth
++    /// corrections of input 0 (`cal_afe_bandwidth.hex`, 0x138 and 0x13c).
++    pub zero: [u32; 7],
++    pub bandwidth: [u32; 2],
++    pub mode3: Mode0,
++}
++
++/// Where the zero and bandwidth corrections of CH4's input 0 (with VGA 1) are in their payloads.
++pub const ZERO_AT: usize = 3 * 0x8c + 0x58;
++pub const BANDWIDTH_AT: usize = 3 * 0x50 + 0x48;
++
++/// The checked inputs from the payloads (`calfiles::check`) of `cal_vertical`, `cal_lsb`, `cal_afe_zero`,
++/// `cal_afe_bandwidth` and `cal_adc`, for a model of full-bandwidth selector `model`. Refused, naming the reason and no
++/// value: a model whose effective selector is not 14 (the filter triplet and record known for this setting), a record
++/// whose key is not the grid's, a record off the path this module covers (input-gain selector 0, VGA 1: the zero
++/// corrections' group read here), a selector out of its field, a gain that is not finite and positive or whose
++/// effective gain overflows binary32, an offset-DAC coefficient that is 0 or not finite, a mode-3 field out of its
++/// setter's range.
++pub fn cal(vertical: &[u8], lsb: &[u8], zero: &[u8], bandwidth: &[u8], adc: &[u8], model: u32) -> Result<Cal, String> {
++    let selection = calfiles::select(model, false, CHANNEL, SCALE_NV).ok_or("no record for CH4 at 50 mV/div")?;
++    if selection.selector != SELECTOR {
++        return Err(format!(
++            "the model's effective bandwidth selector at 50 mV/div is {}, not {}: the setting is known for {} only",
++            selection.selector, SELECTOR, SELECTOR
++        ));
++    }
++    let record = calfiles::record(vertical, &selection).ok_or("cal_vertical.hex: the record is outside the payload")?;
++    if record.key != selection.key_nv {
++        return Err(format!(
++            "cal_vertical.hex: bank {} record {} holds another key than the grid's",
++            selection.bank, selection.slot
++        ));
++    }
++    let [input, vga, att, sga, sgar, mux, muxr, _] = record.g;
++    if input != 0 || vga != 1 {
++        return Err("cal_vertical.hex: the record is not on input 0 with VGA 1, the path this step covers".into());
++    }
++    if [att, sga, sgar, muxr].iter().any(|v| !(0..=3).contains(v)) || !(0..=7).contains(&mux) {
++        return Err("cal_vertical.hex: a range selector of the record is outside its field".into());
++    }
++    let g = record.gain;
++    if !g.is_finite() || g <= 0.0 || !((if g < 2.0 { g } else { g / 2.0 }) as f32).is_finite() {
++        return Err("cal_vertical.hex: the record's gain is not usable (not finite and positive)".into());
++    }
++    let lsb = calfiles::lsb(lsb, false, CHANNEL, input as usize).ok_or("cal_lsb.hex: no coefficient")?;
++    if !lsb.is_finite() || lsb == 0.0 {
++        return Err("cal_lsb.hex: the offset-DAC coefficient is 0 or not finite".into());
++    }
++    let word = |b: &[u8], o: usize| crate::try_bytes_at(b, o).map(u32::from_le_bytes);
++    let zero: [u32; 7] = (0..7)
++        .map(|k| word(zero, ZERO_AT + 4 * k))
++        .collect::<Option<Vec<u32>>>()
++        .and_then(|v| v.try_into().ok())
++        .ok_or("cal_afe_zero.hex: the payload is too short")?;
++    let bandwidth: [u32; 2] = [word(bandwidth, BANDWIDTH_AT), word(bandwidth, BANDWIDTH_AT + 4)]
++        .into_iter()
++        .collect::<Option<Vec<u32>>>()
++        .and_then(|v| v.try_into().ok())
++        .ok_or("cal_afe_bandwidth.hex: the payload is too short")?;
++    let mode3 = start::mode_fields(adc, 3)?;
++    Ok(Cal { selection, record, lsb, zero, bandwidth, mode3 })
++}
++
++// ---- vertical arithmetic (sample conversion)
++
++/// The waveform gain stage of a ready acquisition from the record's gain: the ADC gain code (1 below 2, else 2 with
++/// half the gain), the saved effective gain (binary64), the binary32 gain capped at 508, the Q10 gain word and the
++/// offset word.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Wpu {
++    pub code: u8,
++    pub effective: f64,
++    pub gain_word: u32,
++    pub offset_word: u32,
++}
++
++pub fn wpu(gamma: f64) -> Wpu {
++    let (code, effective) = if gamma < 2.0 { (1, gamma) } else { (2, gamma / 2.0) };
++    let g = (effective as f32).min(508.0);
++    let gain_word = (g * 1024.0) as i32 as u32;
++    let product = g * 32768.0;
++    let offset_word = (32768.0 - product) as i32 as u32;
++    Wpu { code, effective, gain_word, offset_word }
++}
++
++/// 0x105c for code 1 or 2 in lane mode 1 (the sample packer: the byte 85 * code in all four bytes).
++pub fn coarse_gain_word(code: u8) -> u32 {
++    (85 * (code as u32 % 4)) * 0x0101_0101
++}
++
++/// The offset-DAC code, not inverted, position 0.
++pub fn offset_dac(key: i64, scale: i64, offset_nv: i64, zero_code: i32, volts_per_count: f64) -> u16 {
++    let mut code = zero_code;
++    if volts_per_count != 0.0 {
++        let s = scale as f64;
++        let ratio = (key as f64 - s) / s + 1.0;
++        let scaled_nv = (offset_nv as f64 * ratio) as i64;
++        let volts = scaled_nv.wrapping_neg() as f64 / 1e9;
++        code = (f64::from(zero_code) + volts / volts_per_count) as i32;
++    }
++    code.clamp(0, 65535) as u16
++}
++
++/// The ground code of the ordinary waveform: `32768 + O * 7500 / S`.
++pub fn ground(offset_nv: i64, scale: i64) -> i64 {
++    32768 + offset_nv.wrapping_mul(7500) / scale
++}
++
++/// The waveform increment, V per code, binary32 (probe 1: the base 10^-9; `S / 7500` reduced to M/N).
++pub fn increment(scale: i64) -> f32 {
++    let gcd = |mut a: i64, mut b: i64| {
++        while b != 0 {
++            (a, b) = (b, a % b);
++        }
++        a
++    };
++    let k = gcd(scale, 7500);
++    let (m, n) = (scale / k, 7500 / k);
++    let base = 1e-9f64 as f32;
++    (base * m as f32) / n as f32
++}
++
++/// The trigger comparator's code of `nv`.
++pub fn level_code(nv: i64, scale: i64, gain: f64) -> u32 {
++    let x = 32768.0 + ((nv as f64 * 7500.0) / scale as f64) / gain;
++    (x as u32).clamp(1, 65534)
++}
++
++/// The level words of bank A and bank B of an edge (types other than 2 and 8: bank A direction 1, bank B direction
++/// 0) at centre `centre` with the noise width `delta`.
++pub fn level_words(centre: i64, delta: i64, scale: i64, gain: f64) -> (u32, u32) {
++    let c = |nv: i64| level_code(nv, scale, gain);
++    (c(centre) | c(centre.wrapping_sub(delta)) << 16, c(centre.wrapping_add(delta)) | c(centre) << 16)
++}
++
++/// The noise width in nV: `FCVTZS64(f32(scale) * width)`.
++pub fn noise_delta(scale: i64, width: f32) -> i64 {
++    (scale as f32 * width) as i64
++}
++
++// ---- CH4's front end (the range application at 50 mV/div)
++
++/// One operation of the front-end application: a whole-register write to CH4's chip, the bracket of 0x1000 bit 8, a
++/// gear code for CH4.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum AfeOp {
++    Write(u8, u16),
++    Bracket(bool),
++    Gear(u8),
++}
++
++/// The path of the setting's filter triplet: effective bandwidth selector 14 on the high-impedance path, (3, 3, 11) in
++/// 0x2e bits 7:6, 10:9 and 5:0 (`afe_init::filter_triplet`).
++pub const HIGH_IMPEDANCE: bool = true;
++/// The gear codes of the high-impedance path by the stock gear table's index (the input-gain selector plus 1).
++pub const GEAR_HIZ: [u8; 5] = [2, 0, 4, 0, 1];
++
++/// The register-7 input mode (`S[7] & 0x6000`) the high-impedance range steps write: input 0, VGA 0 and 1, SGA 0 and 1
++/// give 0x4000; VGA 2, SGA 2 and 3 give 0.
++fn hiz_mode(low: bool) -> u16 {
++    if low {
++        0x4000
++    } else {
++        0
++    }
++}
++
++/// The operations of the application from CH4's shadows `s` (indexed by register, from the front ends' set-up:
++/// `afe_init::shadows_after`), updated as it goes: the filter triplet; the bracket; the range of the record (low
++/// impedance released, high impedance selected for the mode register 7 holds, input gain 0, VGA, ATT, SGA, SGAR, MUX,
++/// MUXR, buffer); the gear code; the seven zero and bandwidth corrections; the bracket closed; then the offset DAC in a
++/// bracket of its own. Err when register 7's shadow has bit 13 set (the branch that reads register 0) or bit 8 of
++/// 0x1000 would not be clear at the start (the caller checks that).
++pub fn afe_ch4(s: &mut [u16; 0x40], cal: &Cal, dac: u16) -> Result<Vec<AfeOp>, String> {
++    if s[7] & 1 << 13 != 0 {
++        return Err("CH4's register 7 shadow has bit 13 set: the range would read register 0 (not covered)".into());
++    }
++    let mut ops = Vec::new();
++    fn upd(ops: &mut Vec<AfeOp>, s: &mut [u16; 0x40], reg: u8, clear: u16, set: u16) {
++        s[reg as usize] = (s[reg as usize] & !clear) | set;
++        ops.push(AfeOp::Write(reg, s[reg as usize]));
++    }
++    let tr = afe_init::filter_triplet(SELECTOR, HIGH_IMPEDANCE).ok_or("no filter triplet for the selector")?;
++    upd(&mut ops, s, afe_init::FILTER_REG, afe_init::FILTER_MASK, tr.bits());
++    let [_, vga, att, sga, sgar, mux, muxr, _] = cal.record.g.map(|v| v as u16);
++    ops.push(AfeOp::Bracket(true));
++    // low impedance released: 0x2f bit 0 clear, 0x2c bits 15:14 and 11:10 set, 0x2d bits 15:14 set
++    upd(&mut ops, s, 0x2f, 0x0001, 0);
++    upd(&mut ops, s, 0x2c, 0, 0xcc00);
++    upd(&mut ops, s, 0x2d, 0, 0xc000);
++    // high impedance selected for the input mode register 7 holds (0: field codes 2; 0x4000: 5, 0, 0)
++    let m = s[7] & 0x4000;
++    let (f23, f29, f2a) = if m == 0 { (2, 2, 2) } else { (5, 0, 0) };
++    upd(&mut ops, s, 0x23, 0x3800, f23 << 11);
++    upd(&mut ops, s, 0x29, 0x0300, f29 << 8);
++    upd(&mut ops, s, 0x2a, 0xf000, f2a << 12);
++    // input gain 0: register 7's mode for input 0, then 0x23 bits 13:11 = 5
++    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(true));
++    upd(&mut ops, s, 0x23, 0x3800, 5 << 11);
++    // VGA: register 7's mode (no write for VGA 3), then 0x29 bits 9:8
++    if vga < 3 {
++        upd(&mut ops, s, 0x07, 0x6000, hiz_mode(vga < 2));
++    }
++    upd(&mut ops, s, 0x29, 0x0300, (vga & 3) << 8);
++    // ATT: 0x29 bits 7:6
++    upd(&mut ops, s, 0x29, 0x00c0, (att & 3) << 6);
++    // SGA: register 7's mode, then 0x2a bits 13:12; SGAR: 0x2a bits 15:14
++    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(sga < 2));
++    upd(&mut ops, s, 0x2a, 0x3000, (sga & 3) << 12);
++    upd(&mut ops, s, 0x2a, 0xc000, (sgar & 3) << 14);
++    // MUX, MUXR: 0x2e bits 13:11, 15:14
++    upd(&mut ops, s, 0x2e, 0x3800, (mux & 7) << 11);
++    upd(&mut ops, s, 0x2e, 0xc000, (muxr & 3) << 14);
++    // buffer on: 0x2b bits 14, 11, 10
++    upd(&mut ops, s, 0x2b, 0, 0x4c00);
++    ops.push(AfeOp::Gear(GEAR_HIZ[1]));
++    let z = cal.zero.map(|w| w as u16);
++    let b = cal.bandwidth.map(|w| w as u16);
++    upd(&mut ops, s, 0x23, 0x07ff, (z[0] & 1) << 10 | (z[1] & 0x3ff));
++    upd(&mut ops, s, 0x29, 0xfc00, ((z[2] >> 3) & 63) << 10);
++    upd(&mut ops, s, 0x35, 0x0e00, (z[2] & 7) << 9);
++    upd(&mut ops, s, 0x27, 0x7f7f, (z[3] & 0x7f) << 8 | (z[4] & 0x7f));
++    upd(&mut ops, s, 0x06, 0x7f7f, (z[5] & 0x7f) | (z[6] & 0x7f) << 8);
++    upd(&mut ops, s, 0x24, 0x03ff, b[0] & 0x3ff);
++    upd(&mut ops, s, 0x25, 0x03ff, b[1] & 0x3ff);
++    ops.push(AfeOp::Bracket(false));
++    ops.push(AfeOp::Bracket(true));
++    upd(&mut ops, s, 0x28, 0xffff, dac);
++    ops.push(AfeOp::Bracket(false));
++    Ok(ops)
++}
++
++// ---- the frames (the analog frame format, from the setting to the samples)
++
++/// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
++pub fn frame_bytes(points: u32, lanes: u32) -> usize {
++    16 + 2 * points as usize * lanes as usize
++}
++
++/// One frame: its opaque prefix (kept, not decoded) and its unsigned words.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Frame {
++    pub prefix: [u8; 16],
++    pub codes: Vec<u16>,
++}
++
++/// The `n` frames of a read of exactly `n * frame_bytes(points, 1)` bytes; Err for another length.
++pub fn decode(bytes: &[u8], n: usize, points: u32) -> Result<Vec<Frame>, String> {
++    let size = frame_bytes(points, 1);
++    if bytes.len() != n * size {
++        return Err(format!("the read returned {} bytes, not the {} of {} frame(s)", bytes.len(), n * size, n));
++    }
++    Ok(bytes
++        .chunks(size)
++        .map(|f| Frame {
++            prefix: f[..16].try_into().unwrap_or([0; 16]),
++            codes: f[16..].chunks(2).map(|w| u16::from_le_bytes([w[0], w[1]])).collect(),
++        })
++        .collect())
++}
++
++/// Volts of the codes: `f32(code - ground) * increment` (no second gain, probe or offset).
++pub fn volts(codes: &[u16], ground: i64, increment: f32) -> Vec<f32> {
++    codes.iter().map(|&c| (c as i64 - ground) as f32 * increment).collect()
++}
++
++/// What a frame of a two-level signal shows: extremes and mean; the two levels (the means of the points clear of the
++/// threshold on either side); the frequency and duty cycle from the crossings of the threshold (half way between the
++/// 5th and 95th percentile, with a hysteresis of a tenth of their distance), None without enough edges.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Analysis {
++    pub points: usize,
++    pub min: f64,
++    pub max: f64,
++    pub mean: f64,
++    pub low: f64,
++    pub high: f64,
++    pub rising: usize,
++    pub falling: usize,
++    pub freq_hz: Option<f64>,
++    pub duty: Option<f64>,
++}
++
++pub fn analyze(v: &[f32], dt_s: f64) -> Analysis {
++    let n = v.len();
++    let x: Vec<f64> = v.iter().map(|&a| a as f64).collect();
++    let mut sorted = x.clone();
++    sorted.sort_by(f64::total_cmp);
++    let pct = |p: f64| if n == 0 { 0.0 } else { sorted[((n - 1) as f64 * p) as usize] };
++    let (p05, p95) = (pct(0.05), pct(0.95));
++    let mid = (p05 + p95) / 2.0;
++    let h = (p95 - p05) / 10.0;
++    let mean_of = |f: &dyn Fn(f64) -> bool| {
++        let s: Vec<f64> = x.iter().copied().filter(|&a| f(a)).collect();
++        if s.is_empty() {
++            mid
++        } else {
++            s.iter().sum::<f64>() / s.len() as f64
++        }
++    };
++    let (mut rising, mut falling) = (Vec::new(), Vec::new());
++    if h > 0.0 {
++        let mut state: Option<bool> = None;
++        let mut last = 0usize;
++        for (i, &a) in x.iter().enumerate() {
++            let now = if a > mid + h {
++                Some(true)
++            } else if a < mid - h {
++                Some(false)
++            } else {
++                None
++            };
++            if let (Some(s), Some(t)) = (state, now) {
++                if s != t {
++                    // the crossing of `mid` between the last point on the old side and this one, interpolated
++                    let k = (last..i).rev().find(|&k| (x[k] > mid) != t).unwrap_or(last);
++                    let at = k as f64 + (mid - x[k]) / (x[k + 1] - x[k]);
++                    if t {
++                        rising.push(at)
++                    } else {
++                        falling.push(at)
++                    }
++                }
++            }
++            if now.is_some() {
++                state = now;
++                last = i;
++            }
++        }
++    }
++    let periods: Vec<f64> = rising.windows(2).chain(falling.windows(2)).map(|w| w[1] - w[0]).collect();
++    let freq_hz = (!periods.is_empty()).then(|| 1.0 / (periods.iter().sum::<f64>() / periods.len() as f64 * dt_s));
++    let mut duties = Vec::new();
++    for w in rising.windows(2) {
++        if let Some(f) = falling.iter().find(|&&f| f > w[0] && f < w[1]) {
++            duties.push((f - w[0]) / (w[1] - w[0]));
++        }
++    }
++    for w in falling.windows(2) {
++        if let Some(r) = rising.iter().find(|&&r| r > w[0] && r < w[1]) {
++            duties.push((w[1] - r) / (w[1] - w[0]));
++        }
++    }
++    Analysis {
++        points: n,
++        min: sorted.first().copied().unwrap_or(0.0),
++        max: sorted.last().copied().unwrap_or(0.0),
++        mean: if n == 0 { 0.0 } else { x.iter().sum::<f64>() / n as f64 },
++        low: mean_of(&|a| a < mid - h),
++        high: mean_of(&|a| a > mid + h),
++        rising: rising.len(),
++        falling: falling.len(),
++        freq_hz,
++        duty: (!duties.is_empty()).then(|| duties.iter().sum::<f64>() / duties.len() as f64),
++    }
++}
++
++/// Whether `a` agrees with the reference `r`: the frequency within 1 % and both levels within 3 % of the reference's
++/// swing.
++pub fn consistent(a: &Analysis, r: &Analysis) -> bool {
++    let swing = (r.high - r.low).abs();
++    let f = match (a.freq_hz, r.freq_hz) {
++        (Some(x), Some(y)) => (x - y).abs() <= 0.01 * y,
++        _ => false,
++    };
++    f && (a.low - r.low).abs() <= 0.03 * swing && (a.high - r.high).abs() <= 0.03 * swing
++}
++
++/// One line of an analysis for the log (values of the measured signal, not of the unit).
++pub fn analysis_line(a: &Analysis) -> String {
++    format!(
++        "{} points, min {:.4} V, max {:.4} V, mean {:.4} V, levels {:.4} V and {:.4} V, {} rising and {} falling edges, \
++         frequency {}, duty cycle {}",
++        a.points,
++        a.min,
++        a.max,
++        a.mean,
++        a.low,
++        a.high,
++        a.rising,
++        a.falling,
++        a.freq_hz.map_or("not measured".to_string(), |f| format!("{:.2} Hz", f)),
++        a.duty.map_or("not measured".to_string(), |d| format!("{:.1} %", 100.0 * d)),
++    )
++}
++
++// ---- the sequence
++
++/// What the first acquisition drives besides the FPGA's registers: CH4's front end and gear lines, the card-to-host
++/// stream.
++pub trait Io: start::Io {
++    fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String>;
++    /// The gear code `code` for CPU channel `chip` (the stock gear byte's three outputs, bits 4 to 6 of the code).
++    fn gear(&mut self, chip: usize, code: u8) -> Result<(), String>;
++    /// One read of `bytes` from the card-to-host stream.
++    fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String>;
++}
++
++/// 0x1000 bit 8, the preprocessing-valid reset control the front end's range and offset are bracketed with.
++pub const BRACKET: u32 = 1 << 8;
++/// 0x1000 bit 5, the preprocessing reset of the acquisition configuration (1, then 0).
++pub const PREPROCESSING_RESET: u32 = 1 << 5;
++/// The SCU's channel-mask and enables word 0x4008: Roll, Scan, analog and LA processing, zoom, LA acquisition.
++const ROLL: u32 = 1 << 17;
++const SCAN: u32 = 1 << 22;
++const ANALOG_PROCESSING: u32 = 1 << 23;
++const LA_PROCESSING: u32 = 1 << 24;
++const ZOOM: u32 = 1 << 25;
++const LA_ACQUISITION: u32 = 1 << 26;
++/// The readable-frame gate (0x4080 bit 30, read), the fine-trigger enable (bit 28) and the playback-information clear
++/// request (bit 31).
++const GATE: u32 = 1 << 30;
++const FINE_TRIGGER: u32 = 1 << 28;
++const PLAYINFO_CLEAR: u32 = 1 << 31;
++/// 0x4034 bit 13, the stop status the stop sequence polls; bits 31 and 30 the status clear.
++const STOP_STATUS: u32 = 1 << 13;
++const STATUS_CLEAR: u32 = 3 << 30;
++/// 0x400c: range being written (28), its selection (29), record sequence (25), bit 26, playback (30).
++const RANGE_WRITE: u32 = 1 << 28;
++const RANGE_SELECT: u32 = 1 << 29;
++const RECORD_SEQUENCE: u32 = 1 << 25;
++const BIT26: u32 = 1 << 26;
++const PLAYBACK: u32 = 1 << 30;
++/// The hardware-version word whose value 0xf complements the lane inversion flags.
++pub const HW_VERSION: u32 = 0x401c;
++/// 0x4008's channel mask, bits 3:0 (`MASK` for CH4).
++const CHANNEL_MASK: u32 = 0xf;
++/// 0x4080: the playback and fine-trigger control (`GATE`, `FINE_TRIGGER`, `PLAYINFO_CLEAR`).
++const PLAY_CONTROL: u32 = 0x4080;
++/// 0x4068: the record sequence's interval and the mask unit's reset time (one register); 0x406c: the record
++/// sequence's timeout.
++const SCU_INTERVAL: u32 = acq::scu::RECORD_EXTRA[0];
++const SCU_TIMEOUT: u32 = acq::scu::RECORD_EXTRA[1];
++
++/// The edge trigger's registers and fields, as the stock trigger service writes them for an edge on CH4.
++pub mod trig {
++    /// CH4's comparator-level pairs, banks A and B (`level_words`).
++    pub const LEVEL_A_CH4: u32 = 0x20c0;
++    pub const LEVEL_B_CH4: u32 = 0x20c4;
++    /// Engine A's source, pattern and event word, then its three event-time words; engine B's the same.
++    pub const ENGINE_A: u32 = 0x201c;
++    pub const ENGINE_A_TIMES: [u32; 3] = [0x2020, 0x2024, 0x2028];
++    pub const ENGINE_B: u32 = 0x2034;
++    pub const ENGINE_B_TIMES: [u32; 3] = [0x2038, 0x203c, 0x2040];
++    /// An engine word's fields: the two sources, each with its qualifier (bits 5:0, 7:6, 13:8, 15:14), the two
++    /// pattern codes, each with its polarity code (bits 18:16, 19, 22:20, 23), the event selector (bits 26:24); bits
++    /// 31:27 are kept. The names say what the fields are for; what each code selects in the FPGA is not known.
++    pub const SOURCE: u32 = 0x0000_ffff;
++    pub const PATTERN: u32 = 0x00ff_0000;
++    pub const EVENT: u32 = 0x0700_0000;
++    /// The source field from source 0 and its qualifier, source 1 and its qualifier.
++    pub const fn source(s0: u32, q0: u32, s1: u32, q1: u32) -> u32 {
++        (s0 & 0x3f) | (q0 & 3) << 6 | (s1 & 0x3f) << 8 | (q1 & 3) << 14
++    }
++    /// The pattern field from pattern 0 and its polarity code, pattern 1 and its polarity code.
++    pub const fn pattern(p0: u32, pol0: u32, p1: u32, pol1: u32) -> u32 {
++        (p0 & 7) << 16 | (pol0 & 1) << 19 | (p1 & 7) << 20 | (pol1 & 1) << 23
++    }
++    /// The edge's route on engine A: CH4's bank A code (twice the channel index) with qualifier 0, its bank B code
++    /// (the next code) with qualifier 1; and the pattern codes 2 and 2 with polarity codes 1 and 1, as the stock
++    /// service writes them for a rising edge.
++    pub const BANK_A_QUALIFIER: u32 = 0;
++    pub const BANK_B_QUALIFIER: u32 = 1;
++    pub const EDGE_PATTERN: u32 = pattern(2, 1, 2, 1);
++    /// The shared mode word: the trigger mode (bits 4:0; 0 for an edge) and the trigger processing bypass (bit 12;
++    /// cleared for an analog source with DC coupling).
++    pub const MODE: u32 = 0x205c;
++    pub const TRIGGER_MODE: u32 = 0x1f;
++    pub const PROCESSING_BYPASS: u32 = 1 << 12;
++    /// The trigger's IIR filter word: the selector (bits 1:0; 0 for DC), the source (bits 3:2), the coefficient code
++    /// (bits 17:4; 0x800, the code the stock coupling setting writes); bits 31:18 kept.
++    pub const IIR: u32 = 0x208c;
++    pub const IIR_KEEP: u32 = 0xfffc_0000;
++    pub const IIR_DC: u32 = 0;
++    pub const IIR_COEFFICIENT: u32 = 0x800;
++    /// The IIR word's fields from the selector, the source (CPU channel index) and the coefficient code.
++    pub const fn iir(selector: u32, source: u32, coefficient: u32) -> u32 {
++        (selector & 3) | (source & 3) << 2 | (coefficient & 0x3fff) << 4
++    }
++    /// The holdoff: the time's low word, then the type (bits 18:16) and the time's bits 47:32 (bits 15:0) in one word.
++    pub const HOLDOFF_LOW: u32 = 0x2084;
++    pub const HOLDOFF: u32 = 0x2088;
++    pub const HOLDOFF_TYPE_SHIFT: u32 = 16;
++    pub const HOLDOFF_TYPE_FIELD: u32 = 0x7 << HOLDOFF_TYPE_SHIFT;
++    pub const HOLDOFF_HIGH: u32 = 0x0000_ffff;
++    /// The external trigger's word and its hysteresis bit (16), cleared.
++    pub const EXTERNAL: u32 = 0x2264;
++    pub const EXTERNAL_HYSTERESIS: u32 = 1 << 16;
++    /// AUTO's enable word (bit 0 the enable, bit 4 an auxiliary control written 0, bit 1 a status read back, never
++    /// written back), its interval and its timeout in timer ticks.
++    pub const AUTO: u32 = 0x226c;
++    pub const AUTO_ENABLE: u32 = 1 << 0;
++    pub const AUTO_AUXILIARY: u32 = 1 << 4;
++    pub const AUTO_INTERVAL: u32 = 0x2274;
++    pub const AUTO_TIMEOUT: u32 = 0x2270;
++}
++
++/// The acquisition's and the horizontal configuration's registers and fields (the sample processing), as the stock
++/// services write them for this setting.
++pub mod spu {
++    /// 0x1004, acquisition processing and ADC selection: Peak (bit 1), the Average/Sinc rate selection (bit 2),
++    /// Average (bit 3), a mode control without a name (bit 12, cleared with the mode), the trigger's peak-output
++    /// selection (bit 14, 1 for a rising edge), the lane inversion flags (bits 19:16), the lane filter flags (bits
++    /// 23:20), the ADC ordering control (bit 26, 1).
++    pub const ACQUISITION: u32 = 0x1004;
++    pub const PEAK: u32 = 1 << 1;
++    pub const AVERAGE_SINC_RATE: u32 = 1 << 2;
++    pub const AVERAGE: u32 = 1 << 3;
++    pub const MODE_UNNAMED: u32 = 1 << 12;
++    pub const TRIGGER_PEAK_RISING: u32 = 1 << 14;
++    pub const INVERSION_SHIFT: u32 = 16;
++    pub const INVERSION: u32 = 0xf << INVERSION_SHIFT;
++    /// The hardware-version word's value (`HW_VERSION`) with which all four lanes' inversion flags are set.
++    pub const INVERTING_VERSION: u32 = 0xf;
++    pub const FILTER_FLAGS: u32 = 0xf << 20;
++    pub const ADC_ORDERING: u32 = 1 << 26;
++    /// The four AFE offset words and their midscale.
++    pub const AFE_OFFSETS: u32 = 0x1418;
++    pub const AFE_OFFSET_MIDSCALE: u32 = 0x8000;
++    /// The channel sample-delay codes, two 16-bit entries a word; for mask 0x8 the stock services replace 0x1080's
++    /// bits 31:16 and write 0x1084 as it is.
++    pub const CHANNEL_DELAY: [u32; 2] = [0x1080, 0x1084];
++    pub const CHANNEL_DELAY_HIGH_SHIFT: u32 = 16;
++    pub const CHANNEL_DELAY_LOW: u32 = 0x0000_ffff;
++    /// The sample rate: 0x10d0 the path (bit 15, the high-rate path above `LOW_RATE_BASE`) and the high-rate divider
++    /// (bits 7:0), 0x10d8 the low-rate divider (`LOW_RATE_BASE` over the rate; 1 on the high-rate path), 0x10d4 a
++    /// companion word written 0, in that order.
++    pub const RATE: u32 = 0x10d0;
++    pub const RATE_LOW: u32 = 0x10d8;
++    pub const RATE_COMPANION: u32 = 0x10d4;
++    pub const HIGH_RATE_PATH: u32 = 1 << 15;
++    pub const HIGH_RATE_DIVIDER: u32 = 0xff;
++    pub const LOW_RATE_BASE: u64 = 250_000_000;
++    /// The acquisition delay: the code (bits 15:4) and its enable (bit 16, set for a code other than 0); bits 31:17
++    /// and 3:0 kept.
++    pub const ACQUISITION_DELAY: u32 = 0x1328;
++    pub const ACQUISITION_DELAY_KEEP: u32 = 0xfffe_000f;
++    pub const ACQUISITION_DELAY_ENABLE: u32 = 1 << 16;
++    pub const ACQUISITION_DELAY_CODE: u32 = 0xfff;
++    pub const ACQUISITION_DELAY_SHIFT: u32 = 4;
++    /// The Average parameter (the stored count less 1, at least 1) and the word after it (`AVERAGE_COMPANION`).
++    pub const AVERAGE_PARAMETER: u32 = 0x10b0;
++    pub const AVERAGE_COMPANION_WORD: u32 = 0x1148;
++    /// The pre-sample compensation parameter: 5, as the stock configuration requests it outside Average.
++    pub const PRE_SAMPLE_COMPENSATION: u32 = 0x404c;
++    pub const PRE_SAMPLE_COMPENSATION_NORMAL: u32 = 5;
++    /// The anti-alias parameter (bits 15:0): 1 with anti-alias off, as the stock configuration writes it.
++    pub const ANTI_ALIAS: u32 = 0x10dc;
++    pub const ANTI_ALIAS_OFF: u32 = 1;
++    /// The record depth, the pre- and post-trigger points, the allocation per frame.
++    pub const DEPTH: u32 = 0x10e4;
++    pub const PRE: u32 = 0x4050;
++    pub const POST: u32 = 0x4054;
++    pub const ALLOCATION: u32 = 0x10e0;
++    /// The processing windows: main's and the zoom view's lengths (the memory length + 1 + `MAIN_WINDOW_EXTRA` or
++    /// `ZOOM_WINDOW_EXTRA`, K = 0) and starts.
++    pub const MAIN_WINDOW_LENGTH: u32 = 0x1100;
++    pub const ZOOM_WINDOW_LENGTH: u32 = 0x1104;
++    pub const MAIN_WINDOW_START: u32 = 0x1108;
++    pub const ZOOM_WINDOW_START: u32 = 0x110c;
++    pub const MAIN_WINDOW_EXTRA: u32 = 720;
++    pub const ZOOM_WINDOW_EXTRA: u32 = 592;
++    /// The FIR control (bit 0 the bypass, bit 1 the coefficient load; bits 31:2 kept) and its output count, written
++    /// 64 after every control write and after the early control.
++    pub const FIR: u32 = 0x1098;
++    pub const FIR_BYPASS: u32 = 1 << 0;
++    pub const FIR_LOAD: u32 = 1 << 1;
++    pub const FIR_OUTPUT: u32 = 0x10a0;
++    pub const FIR_OUTPUT_COUNT: u32 = 64;
++    /// The Sinc input lengths of main and zoom (the memory length + `SINC_INPUT_EXTRA`), their controls, and the
++    /// control of selectors 2 and 3.
++    pub const SINC_LENGTH_MAIN: u32 = 0x1118;
++    pub const SINC_LENGTH_ZOOM: u32 = 0x111c;
++    pub const SINC_MAIN: u32 = 0x1130;
++    pub const SINC_ZOOM: u32 = 0x1134;
++    pub const SINC_23: u32 = 0x1138;
++    pub const SINC_INPUT_EXTRA: u32 = 56;
++    /// A Sinc control word: the enable (bit 31) and the factor in each of the three low bytes; bits 30:24 0 (G-ACQ-4).
++    pub const fn sinc_control(enable: bool, factor: u32) -> u32 {
++        ((enable as u32) << 31) | ((factor & 0xff) * 0x0001_0101)
++    }
++    /// The factor selectors 2 and 3 are written with while off (200).
++    pub const SINC_23_FACTOR: u32 = 200;
++    /// The shared interpolation word: the main and zoom linear bypasses (bits 0, 1), the shared Sinc enable (bit 2),
++    /// the main and zoom Intx2 enables (bits 8, 9), the fine-trigger enable (bit 10).
++    pub const INTERPOLATION: u32 = 0x1154;
++    pub const MAIN_LINEAR_BYPASS: u32 = 1 << 0;
++    pub const ZOOM_LINEAR_BYPASS: u32 = 1 << 1;
++    pub const SINC_ENABLE: u32 = 1 << 2;
++    pub const INTX2: u32 = 3 << 8;
++    pub const FINE_TRIGGER_ENABLE: u32 = 1 << 10;
++    /// The linear interpolation's word pairs of main and zoom: an auxiliary word (0) and the ratio (all ones when off).
++    pub const LINEAR_MAIN: [u32; 2] = [0x1158, 0x115c];
++    pub const LINEAR_ZOOM: [u32; 2] = [0x1160, 0x1164];
++    pub const LINEAR_OFF_RATIO: u32 = 0xffff_ffff;
++    /// The early waveform control: the first code (bits 3:0) and the second (bits 11:4), both 8 as the stock
++    /// horizontal configuration passes them, beside `EARLY_HIGH`.
++    pub const EARLY: u32 = 0x131c;
++    pub const EARLY_CODE: u32 = 8;
++    /// The early control's two code fields.
++    pub const fn early(first: u32, second: u32) -> u32 {
++        (first & 0xf) | (second & 0xff) << 4
++    }
++    /// The main view's coarse and fine lane delays: the code (bits 15:0), the lane selector (bits 19:16; all lanes,
++    /// 0xf, in the coarse prefix), bits 29:20 kept, the option (bit 30, `DELAY_OPTION`), the enable and prefix level
++    /// (bit 31).
++    pub const COARSE_DELAY_MAIN: u32 = 0x1120;
++    pub const FINE_DELAY_MAIN: u32 = 0x1128;
++    pub const DELAY_KEEP: u32 = 0x3ff0_0000;
++    pub const DELAY_ENABLE: u32 = 1 << 31;
++    pub const DELAY_SELECTOR_SHIFT: u32 = 16;
++    pub const DELAY_SELECTOR: u32 = 0xf << DELAY_SELECTOR_SHIFT;
++    pub const DELAY_CODE: u32 = 0xffff;
++    pub const ALL_LANES: u32 = 0xf;
++    /// The fine delay's lane selector for CH4 in lane mode 1 (the coarse delay's is the channel mask).
++    pub const FINE_LANE: u32 = 1;
++    /// The compression words of main and zoom: the factor (bits 27:0; 1 is off) and the enable (bit 31, 0) beside
++    /// `COMPRESSION_FIXED`.
++    pub const COMPRESSION_MAIN: u32 = 0x1170;
++    pub const COMPRESSION_ZOOM: u32 = 0x1174;
++    pub const COMPRESSION_OFF: u32 = 1;
++    /// The transmit counts: the auxiliary analog count (1000, as the stock services write it for this setting), main
++    /// and zoom (the points rounded up to eight).
++    pub const TRANSMIT_AUX: u32 = 0x11fc;
++    pub const TRANSMIT_AUX_COUNT: u32 = 1000;
++    pub const TRANSMIT_MAIN: u32 = 0x11f0;
++    pub const TRANSMIT_ZOOM: u32 = 0x11f4;
++    /// The interpolation multipliers: main (bits 7:0), zoom (bits 15:8), the enable (bit 16).
++    pub const MULTIPLIER: u32 = 0x1168;
++    pub const fn multipliers(enable: bool, zoom: u32, main: u32) -> u32 {
++        (enable as u32) << 16 | (zoom & 0xff) << 8 | (main & 0xff)
++    }
++    /// The waveform gain words of the four lanes: main gains, main offsets, zoom gains, zoom offsets.
++    pub const MAIN_GAINS: [u32; 4] = [0x14c8, 0x14d4, 0x14e0, 0x14ec];
++    pub const MAIN_OFFSETS: [u32; 4] = [0x14d0, 0x14dc, 0x14e8, 0x14f4];
++    pub const ZOOM_GAINS: [u32; 4] = [0x1508, 0x150c, 0x1510, 0x1514];
++    pub const ZOOM_OFFSETS: [u32; 4] = [0x14f8, 0x14fc, 0x1500, 0x1504];
++    /// The mask unit: its compression word (factor 1 beside `MASK_COMPRESSION_FIXED`), the SCU's mask enable (0x4020
++    /// bit 15) and the output selection (0x611c bit 29), both cleared with mask testing off.
++    pub const MASK_COMPRESSION: u32 = 0x610c;
++    pub const MASK_COMPRESSION_OFF: u32 = 1;
++    pub const SCU_MASK: u32 = 0x4020;
++    pub const SCU_MASK_ENABLE: u32 = 1 << 15;
++    /// 0x4020's other fields as the stock driver's shadow of the word assigns them: the mask unit's save on pass
++    /// (bit 14) and save on fail (bit 13), which the stock mask action setting sets for every action, so that every
++    /// later write of the word carries them; its stop on pass or fail (bit 12), set for one action only and 0 in every
++    /// stock read of the word; the zone trigger (bit 1); the SCU's own auto trigger (bit 0), which the stock driver of
++    /// this board never enables (its sweep is the trigger unit's, `trig::AUTO`). No other bit is assigned by a stock
++    /// write: the word's bits 7 and 11, which read back set with the sweep AUTO and NORMAL respectively under stock
++    /// (`SWEEP_STATUS_AUTO`, `SWEEP_STATUS_NORMAL`), are never written; that they are the board's status is inferred
++    /// from that, not shown on a unit.
++    pub const MASK_SAVE_PASS: u32 = 1 << 14;
++    pub const MASK_SAVE_FAIL: u32 = 1 << 13;
++    pub const MASK_STOP: u32 = 1 << 12;
++    pub const ZONE_TRIGGER: u32 = 1 << 1;
++    pub const SCU_AUTO: u32 = 1 << 0;
++    pub const SWEEP_STATUS_AUTO: u32 = 1 << 7;
++    pub const SWEEP_STATUS_NORMAL: u32 = 1 << 11;
++    /// The word with mask testing off as the stock system writes it at the first target: the save bits its shadow
++    /// carries, nothing else.
++    pub const SCU_MASK_OFF: u32 = MASK_SAVE_PASS | MASK_SAVE_FAIL;
++    pub const MASK_OUTPUT: u32 = 0x611c;
++    pub const MASK_OUTPUT_SELECT: u32 = 1 << 29;
++}
++
++/// What the first acquisition did and saw.
++#[derive(Clone, Debug, Default)]
++pub struct Report {
++    pub fpga_writes: usize,
++    pub fpga_reads: usize,
++    pub afe_writes: usize,
++    pub hw_version: u32,
++    pub mode3: Option<start::Mode3>,
++    pub wpu: Option<Wpu>,
++    pub dac: u16,
++    pub levels: (u32, u32),
++    /// Per capture: the frames asked for, the frames readable at the poll, the time to it (µs).
++    pub captures: Vec<(u32, u32, u64)>,
++}
++
++/// The sequence over an `Io`, with every shadow it owns (whole words; the bits no operation assigns stay 0).
++struct Seq<'a, I: Io> {
++    io: &'a mut I,
++    r: Report,
++    fpga: Fpga,
++    s1004: u32,
++    s1080: u32,
++    s1084: u32,
++    s1098: u32,
++    s1154: u32,
++    s1328: u32,
++    s201c: u32,
++    s2034: u32,
++    s205c: u32,
++    s2088: u32,
++    s208c: u32,
++    s2264: u32,
++    s226c: u32,
++    s4008: u32,
++    s400c: u32,
++    s4020: u32,
++    s4034: u32,
++    s4080: u32,
++    s611c: u32,
++    delay: u32,
++}
++
++impl<I: Io> Seq<'_, I> {
++    fn w(&mut self, off: u32, v: u32) {
++        self.io.wr(off, v);
++        self.r.fpga_writes += 1;
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.r.fpga_reads += 1;
++        self.io.rd(off)
++    }
++    fn w1000(&mut self, v: u32) {
++        self.fpga.s1000 = v;
++        self.w(start::SYNC, v);
++    }
++    fn w1004(&mut self, v: u32) {
++        self.s1004 = v;
++        self.w(spu::ACQUISITION, v);
++    }
++    fn w4008(&mut self, v: u32) {
++        self.s4008 = v;
++        self.w(acq::scu::MODE, v);
++    }
++    fn w400c(&mut self, v: u32) {
++        self.s400c = v;
++        self.w(acq::scu::RECORD, v);
++    }
++    fn w4004(&mut self, v: u32) {
++        self.fpga.s4004 = v;
++        self.w(acq::scu::CTRL, v);
++    }
++    fn w1154(&mut self, v: u32) {
++        self.s1154 = v;
++        self.w(spu::INTERPOLATION, v);
++    }
++    fn w1574(&mut self, v: u32) {
++        self.fpga.adjust = v;
++        self.w(start::ADJUST, v);
++    }
++
++    /// The driver layer's tail after the ADC start (three steps of the stock driver layer's initialization):
++    /// the hardware-version word read; the four AFE offsets 0x1418 to 0x1424 at midscale 0x8000; the bit-range
++    /// programming of 0x1014 again; 0x4008 written three times: LA acquisition off, LA processing off, analog
++    /// processing on.
++    fn tail(&mut self) {
++        self.r.hw_version = self.rd(HW_VERSION);
++        for k in 0..4 {
++            self.w(spu::AFE_OFFSETS + 4 * k, spu::AFE_OFFSET_MIDSCALE);
++        }
++        self.fpga.select = (self.fpga.select & start::BIT_RANGE_KEEP) | start::BIT_RANGE;
++        self.w(super::datalines::SELECT, self.fpga.select);
++        self.w4008(self.s4008 & !LA_ACQUISITION);
++        self.w4008(self.s4008 & !LA_PROCESSING);
++        self.w4008(self.s4008 | ANALOG_PROCESSING);
++    }
++
++    /// CH4's front end: the operations of `afe_ch4`, the brackets on the one 0x1000 shadow.
++    fn front_end(&mut self, ops: &[AfeOp]) -> Result<(), String> {
++        if self.fpga.s1000 & BRACKET != 0 {
++            return Err("0x1000 bit 8 is set before the front end's bracket".into());
++        }
++        for op in ops {
++            match *op {
++                AfeOp::Write(reg, v) => {
++                    self.io.afe_write(CHANNEL, reg, v).map_err(|e| format!("CH4 register {:#04x}: {}", reg, e))?;
++                    self.r.afe_writes += 1;
++                }
++                AfeOp::Bracket(on) => {
++                    let v = if on { self.fpga.s1000 | BRACKET } else { self.fpga.s1000 & !BRACKET };
++                    self.w1000(v);
++                }
++                AfeOp::Gear(code) => self.io.gear(CHANNEL, code).map_err(|e| format!("CH4 gear: {}", e))?,
++            }
++        }
++        Ok(())
++    }
++
++    /// The edge trigger on CH4, rising, noise rejection off, DC, holdoff 8 ns (as the stock trigger service composes
++    /// it, 24 writes and one read): the level pairs of CH4's banks A and B, the peak-output selection (0x1004
++    /// bit 14 = rising); the event clears of engines A and B; the processing bypass cleared (an analog source with DC);
++    /// engine A's route (CH4's bank A code 6, qualifier 0; bank B code 7, qualifier 1) and pattern (2, 1, 2, 1), a read of
++    /// 0x201c that is only diagnostic; mode 0 twice; the IIR word (selector 0 for DC, source CH4, coefficient 0x800);
++    /// holdoff type 4 and time; the external hysteresis bit cleared; AUTO's enable for the sweep; its interval and
++    /// timeout.
++    fn trigger(&mut self, a: u32, b: u32, sweep: Sweep) {
++        self.w(trig::LEVEL_A_CH4, a);
++        self.w(trig::LEVEL_B_CH4, b);
++        self.w1004(self.s1004 | spu::TRIGGER_PEAK_RISING);
++        self.s201c &= !trig::EVENT;
++        self.w(trig::ENGINE_A, self.s201c);
++        for o in trig::ENGINE_A_TIMES {
++            self.w(o, 0);
++        }
++        self.s2034 &= !trig::EVENT;
++        self.w(trig::ENGINE_B, self.s2034);
++        for o in trig::ENGINE_B_TIMES {
++            self.w(o, 0);
++        }
++        self.s205c &= !trig::PROCESSING_BYPASS;
++        self.w(trig::MODE, self.s205c);
++        let (ca, cb) = (2 * CHANNEL as u32, 2 * CHANNEL as u32 + 1);
++        let route = trig::source(ca, trig::BANK_A_QUALIFIER, cb, trig::BANK_B_QUALIFIER);
++        self.s201c = (self.s201c & !trig::SOURCE) | route;
++        self.w(trig::ENGINE_A, self.s201c);
++        self.s201c = (self.s201c & !trig::PATTERN) | trig::EDGE_PATTERN;
++        self.w(trig::ENGINE_A, self.s201c);
++        let _ = self.rd(trig::ENGINE_A);
++        self.s205c &= !trig::TRIGGER_MODE;
++        self.w(trig::MODE, self.s205c);
++        self.w(trig::MODE, self.s205c);
++        self.s208c = (self.s208c & trig::IIR_KEEP) | trig::iir(trig::IIR_DC, CHANNEL as u32, trig::IIR_COEFFICIENT);
++        self.w(trig::IIR, self.s208c);
++        self.s2088 = (self.s2088 & !trig::HOLDOFF_TYPE_FIELD) | HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
++        self.w(trig::HOLDOFF, self.s2088);
++        let q = HOLDOFF_FS / CLOCK_CYCLE_FS;
++        self.s2088 = (self.s2088 & !trig::HOLDOFF_HIGH) | ((q >> 32) as u32 & trig::HOLDOFF_HIGH);
++        self.w(trig::HOLDOFF_LOW, q as u32);
++        self.w(trig::HOLDOFF, self.s2088);
++        self.s2264 &= !trig::EXTERNAL_HYSTERESIS;
++        self.w(trig::EXTERNAL, self.s2264);
++        self.auto(sweep);
++    }
++
++    /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout.
++    fn auto(&mut self, sweep: Sweep) {
++        let enable = if sweep == Sweep::Auto { trig::AUTO_ENABLE } else { 0 };
++        self.s226c = (self.s226c & !(trig::AUTO_ENABLE | trig::AUTO_AUXILIARY)) | enable;
++        self.w(trig::AUTO, self.s226c);
++        let (interval, timeout) = auto_ticks(TIMEBASE_FS, HOLDOFF_FS);
++        self.w(trig::AUTO_INTERVAL, interval);
++        self.w(trig::AUTO_TIMEOUT, timeout);
++    }
++
++    /// The scope configuration: ADC channel mode 3 (`adc_start::apply_mode3`), the acquisition, the horizontal words,
++    /// the waveform gain, the mask unit off and the system words, in the stock order (timing preparation, acquisition
++    /// control, sample processing).
++    fn configure(&mut self, v: &View, w: &Wpu, s: &mut Shadows, m3: &Mode0) -> Result<(), String> {
++        // the ADC configuration: the mask from 0 to 0x8: ADC channel mode 3 at the prepared rate (bypass branch)
++        let mut fpga = self.fpga;
++        let done = start::apply_mode3(&mut *self.io, s, &mut fpga, m3)?;
++        self.fpga = fpga;
++        self.r.fpga_writes += done.fpga_writes;
++        self.r.mode3 = Some(done);
++        // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
++        // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
++        // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
++        // off, depth, pre and post, allocation
++        self.w1004(self.s1004 | spu::ADC_ORDERING);
++        self.w4008(self.s4008 | ANALOG_PROCESSING);
++        self.w4008(self.s4008 & !LA_PROCESSING);
++        let average_sinc = if v.rate < LANE_MAX_RATE / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
++        self.w1004((self.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
++        let (coarse, _) = residuals();
++        let delay_code_ch4 = channel_delay_code(coarse[CHANNEL]) << spu::CHANNEL_DELAY_HIGH_SHIFT;
++        self.s1080 = (self.s1080 & spu::CHANNEL_DELAY_LOW) | delay_code_ch4;
++        self.w(spu::CHANNEL_DELAY[0], self.s1080);
++        self.w(spu::CHANNEL_DELAY[1], self.s1084);
++        self.w1000(self.fpga.s1000 | PREPROCESSING_RESET);
++        self.w1000(self.fpga.s1000 & !PREPROCESSING_RESET);
++        let inversion = if self.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
++        self.w1004((self.s1004 & !spu::INVERSION) | inversion << spu::INVERSION_SHIFT);
++        self.w1004(self.s1004 & !spu::FILTER_FLAGS);
++        let (control, low) = if v.rate > spu::LOW_RATE_BASE {
++            (spu::HIGH_RATE_PATH | (LANE_MAX_RATE / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
++        } else {
++            (0, (spu::LOW_RATE_BASE / v.rate) as u32)
++        };
++        self.w(spu::RATE, control);
++        self.w(spu::RATE_LOW, low);
++        self.w(spu::RATE_COMPANION, 0);
++        self.w1574(self.fpga.adjust | start::OFFSET_BYPASS);
++        self.io.sleep_us(start::BYPASS_WAIT_US);
++        let code = delay_code(v.rate);
++        let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
++        let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
++        self.s1328 = (self.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
++        self.w(spu::ACQUISITION_DELAY, self.s1328);
++        self.w1004(self.s1004 & !(spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE));
++        self.w(spu::AVERAGE_PARAMETER, AVERAGE_COUNT.wrapping_sub(1).max(1));
++        self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
++        self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
++        self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
++        self.w(spu::DEPTH, DEPTH);
++        self.w(spu::PRE, v.pre);
++        self.w(spu::POST, v.post);
++        self.w(spu::ALLOCATION, v.q);
++        // the horizontal words, first part: the windows of main and of the zoom view (a copy of main), K = 0
++        let main_len = v.memory_length + 1 + spu::MAIN_WINDOW_EXTRA;
++        let zoom_len = v.memory_length + 1 + spu::ZOOM_WINDOW_EXTRA;
++        self.w(spu::MAIN_WINDOW_LENGTH, main_len);
++        self.w(spu::MAIN_WINDOW_START, v.memory_start);
++        self.w(spu::ZOOM_WINDOW_LENGTH, zoom_len);
++        self.w(spu::ZOOM_WINDOW_START, v.memory_start);
++        // 2: the FIR bypassed for the four channels (each request off), each control write followed by its output
++        // count
++        for _ in 0..4 {
++            self.s1098 = (self.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | spu::FIR_BYPASS;
++            self.w(spu::FIR, self.s1098);
++            self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
++        }
++        // 3: the Sinc input length and control of zoom, then main: factor 1, off, no coefficients
++        for (len, ctl) in [(spu::SINC_LENGTH_ZOOM, spu::SINC_ZOOM), (spu::SINC_LENGTH_MAIN, spu::SINC_MAIN)] {
++            self.w(len, v.memory_length + spu::SINC_INPUT_EXTRA);
++            self.w1154(self.s1154 & !spu::SINC_ENABLE);
++            self.w(ctl, spu::sinc_control(false, 1));
++        }
++        // 4: linear interpolation of main, then zoom: off (bypass = 1), the ratio all ones
++        for (bypass, [a, b]) in
++            [(spu::MAIN_LINEAR_BYPASS, spu::LINEAR_MAIN), (spu::ZOOM_LINEAR_BYPASS, spu::LINEAR_ZOOM)]
++        {
++            self.w1154(self.s1154 | bypass);
++            self.w(a, 0);
++            self.w(b, spu::LINEAR_OFF_RATIO);
++        }
++        // 5: Intx2 off for both views; 6: Sinc selector 2 at factor 200, off, no load
++        self.w1154(self.s1154 & !spu::INTX2);
++        self.w1154(self.s1154 & !spu::SINC_ENABLE);
++        self.w(spu::SINC_23, spu::sinc_control(false, spu::SINC_23_FACTOR));
++        // 7: early control (both codes 8), the FIR output count, the main coarse and fine delays
++        self.w(spu::EARLY, EARLY_HIGH | spu::early(spu::EARLY_CODE, spu::EARLY_CODE));
++        self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
++        let all_lanes = spu::ALL_LANES << spu::DELAY_SELECTOR_SHIFT;
++        self.delay = (self.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION | all_lanes;
++        self.w(spu::COARSE_DELAY_MAIN, self.delay);
++        self.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
++        self.w(spu::COARSE_DELAY_MAIN, self.delay);
++        self.delay = (self.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | MASK << spu::DELAY_SELECTOR_SHIFT;
++        self.w(spu::COARSE_DELAY_MAIN, self.delay);
++        let (_, residual) = residuals();
++        self.delay = (self.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
++        self.w(spu::FINE_DELAY_MAIN, self.delay);
++        let fine = spu::FINE_LANE << spu::DELAY_SELECTOR_SHIFT | (fine_code(v, residual[CHANNEL]) & spu::DELAY_CODE);
++        self.delay = (self.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | fine;
++        self.w(spu::FINE_DELAY_MAIN, self.delay);
++        // 8: compression off (factor 1) for main and zoom, the transmit counts, the multiplier word
++        self.w(spu::COMPRESSION_MAIN, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
++        self.w(spu::COMPRESSION_ZOOM, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
++        self.w(spu::TRANSMIT_AUX, spu::TRANSMIT_AUX_COUNT);
++        self.w(spu::TRANSMIT_MAIN, tx8(v.points));
++        self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
++        self.w(spu::MULTIPLIER, spu::multipliers(false, 1, 1));
++        // the waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes
++        self.fpga.s105c = coarse_gain_word(w.code);
++        self.w(start::COARSE_GAIN, self.fpga.s105c);
++        for (regs, word) in [
++            (spu::MAIN_GAINS, w.gain_word),
++            (spu::MAIN_OFFSETS, w.offset_word),
++            (spu::ZOOM_GAINS, w.gain_word),
++            (spu::ZOOM_OFFSETS, w.offset_word),
++        ] {
++            for r in regs {
++                self.w(r, word);
++            }
++        }
++        // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
++        self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
++        self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
++        self.s4020 = (self.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
++        self.w(spu::SCU_MASK, self.s4020);
++        self.s611c &= !spu::MASK_OUTPUT_SELECT;
++        self.w(spu::MASK_OUTPUT, self.s611c);
++        // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
++        self.w4008(self.s4008 & !ZOOM);
++        Ok(())
++    }
++
++    fn scu(&mut self, sweep: Sweep) {
++        self.auto(sweep);
++        self.s4080 |= FINE_TRIGGER;
++        self.w(PLAY_CONTROL, self.s4080);
++        self.w1154(self.s1154 | spu::FINE_TRIGGER_ENABLE);
++    }
++
++    /// The stop operation: bits 31 and 0 cleared, bit 31 to `level`, bits 31 and 2 cleared; a write each.
++    fn stop_op(&mut self, level: bool) {
++        self.w4004(self.fpga.s4004 & !(start::SCU_INIT | 1));
++        self.w4004(self.fpga.s4004 | if level { start::SCU_INIT } else { 0 });
++        self.w4004(self.fpga.s4004 & !(start::SCU_INIT | start::PLAY_LAST));
++    }
++
++    /// The full stop sequence.
++    fn stop(&mut self) {
++        for _ in 0..10 {
++            if self.rd(acq::scu::STATUS) & STOP_STATUS != 0 {
++                break;
++            }
++            self.io.sleep_us(1000);
++        }
++        self.stop_op(false);
++        self.io.sleep_us(1);
++        self.stop_op(true);
++        self.io.sleep_us(1);
++        for v in [self.s4080 & !PLAYINFO_CLEAR, self.s4080 | PLAYINFO_CLEAR, self.s4080 & !PLAYINFO_CLEAR] {
++            self.s4080 = v;
++            self.w(PLAY_CONTROL, v);
++        }
++        self.w1000(self.fpga.s1000 | start::RESET);
++        self.w1000(self.fpga.s1000 & !start::RESET);
++        self.io.sleep_us(1);
++        self.w1000(self.fpga.s1000 & !start::TX_RESET);
++        self.w1000(self.fpga.s1000 | start::TX_RESET);
++        self.w1000(self.fpga.s1000 & !start::TX_RESET);
++        self.io.sleep_us(1);
++        self.stop_op(false);
++        self.io.sleep_us(1);
++    }
++
++    /// The range programming of 0x400c and the frame indices, with `last` the final selection's bits set and `clear`
++    /// cleared.
++    fn range(&mut self, current: u32, base: u32, upper: u32, set: u32, clear: u32) {
++        self.w400c((self.s400c | RANGE_WRITE | RANGE_SELECT) & !(RECORD_SEQUENCE | BIT26 | PLAYBACK));
++        self.w(acq::scu::WINDOW[0], current);
++        self.w(acq::scu::WINDOW[1], base);
++        self.w(acq::scu::WINDOW[2], upper);
++        self.w400c(self.s400c & !RANGE_WRITE);
++        self.w400c((self.s400c | set) & !clear);
++    }
++
++    /// The dispatcher around a capture or a playback: Roll and Scan off (a write each), the operation, the mask, run.
++    fn dispatch(&mut self, op: impl FnOnce(&mut Self)) {
++        self.w4008(self.s4008 & !ROLL);
++        self.w4008(self.s4008 & !SCAN);
++        op(self);
++        self.w4008((self.s4008 & !CHANNEL_MASK) | MASK);
++        self.w4004(self.fpga.s4004 | 1);
++    }
++
++    /// A capture of `frames` from frame index `base` (run code 2 or 3: record sequence, timeout 0, interval 0), after
++    /// the status clear and the full stop.
++    fn capture(&mut self, base: u32, frames: u32) {
++        self.w(acq::scu::STATUS, self.s4034 | STATUS_CLEAR);
++        self.w(acq::scu::STATUS, self.s4034);
++        self.stop();
++        self.dispatch(|s| {
++            s.w(SCU_TIMEOUT, 0);
++            s.w(SCU_INTERVAL, 0);
++            s.range(base, base, base.wrapping_add(frames - 1), RECORD_SEQUENCE | RANGE_SELECT, 0);
++        });
++    }
++
++    /// Polls the readable-frame gate and the current and base indices every `POLL_WAIT_US` until the gate is set,
++    /// for the capture armed at `base` with `frames` frames: the frames readable (at most `frames`); Err after
++    /// `TRIGGER_LIMIT_US` (checked before the gate is taken), or when the base read is not `base` or the current index
++    /// lies outside the armed range (a gate of another capture).
++    fn poll(&mut self, base: u32, frames: u32) -> Result<(u32, u64), String> {
++        let t0 = self.io.now_us();
++        loop {
++            let gate = self.rd(PLAY_CONTROL) & GATE != 0;
++            let current = self.rd(acq::scu::WINDOW[0]);
++            let seen = self.rd(acq::scu::WINDOW[1]);
++            let us = self.io.now_us().saturating_sub(t0);
++            if gate && us <= TRIGGER_LIMIT_US {
++                let upper = base.wrapping_add(frames - 1);
++                if seen != base || current < base || current > upper {
++                    return Err(format!(
++                        "the readable-frame gate is set with indices outside the armed range (base {:#x}, current \
++                         {:#x}; armed {:#x} to {:#x})",
++                        seen, current, base, upper
++                    ));
++                }
++                return Ok((current - base + 1, us));
++            }
++            if us > TRIGGER_LIMIT_US {
++                return Err(format!(
++                    "no frame readable within {} s of the arm (no trigger: is the signal on CH4, and the level within \
++                     it?); the acquisition stays armed",
++                    TRIGGER_LIMIT_US / 1_000_000
++                ));
++            }
++            self.io.sleep_us(POLL_WAIT_US);
++        }
++    }
++
++    /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
++    /// one read of the n frames.
++    fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
++        self.stop();
++        self.dispatch(|s| {
++            s.w(SCU_INTERVAL, 0);
++            s.w(SCU_TIMEOUT, 0);
++            s.range(base, base, base.wrapping_add(n - 1), RANGE_SELECT | PLAYBACK, BIT26);
++        });
++        let bytes = n as usize * frame_bytes(points, 1);
++        let data = self.io.c2h(bytes)?;
++        decode(&data, n as usize, points)
++    }
++}
++
++/// What a whole first acquisition hands back: the report, and the Single's frame with the Run's frames.
++#[derive(Clone, Debug, Default)]
++pub struct Acquired {
++    pub single: Vec<Frame>,
++    pub run: Vec<Frame>,
++}
++
++/// The first acquisition after the ADC start, from the shadows and FPGA words the start left (`shadows`, `fpga`,
++/// updated as it goes) and CH4's front-end shadows `afe` (`afe_init::shadows_after` of its efuse words): the driver
++/// layer's tail, CH4's front end, the edge trigger, the scope configuration, one Single (one frame from frame 0), then
++/// continuous Run until `run_frames` frames are read (each capture `View::run_frames` frames, the banks alternating at
++/// the frame cap). The report so far and the frames, or Err with the reason after a failure.
++pub fn run(
++    io: &mut impl Io,
++    cal: &Cal,
++    settings: &Settings,
++    shadows: &mut Shadows,
++    fpga: &mut Fpga,
++    afe: &[(u8, u16)],
++    run_frames: usize,
++) -> (Report, Result<Acquired, String>) {
++    let mut seq = Seq {
++        io,
++        r: Report::default(),
++        fpga: *fpga,
++        s1004: 0,
++        s1080: 0,
++        s1084: 0,
++        s1098: 0,
++        s1154: 0,
++        s1328: 0,
++        s201c: 0,
++        s2034: 0,
++        s205c: 0,
++        s2088: 0,
++        s208c: 0,
++        s2264: 0,
++        s226c: 0,
++        s4008: 0,
++        s400c: 0,
++        s4020: 0,
++        s4034: 0,
++        s4080: 0,
++        s611c: 0,
++        delay: 0,
++    };
++    let res = acquire(&mut seq, cal, settings, shadows, afe, run_frames);
++    *fpga = seq.fpga;
++    (seq.r, res)
++}
++
++fn acquire<I: Io>(
++    seq: &mut Seq<I>,
++    cal: &Cal,
++    settings: &Settings,
++    shadows: &mut Shadows,
++    afe: &[(u8, u16)],
++    run_frames: usize,
++) -> Result<Acquired, String> {
++    let v = view()?;
++    if settings.offset_nv.abs() > OFFSET_LIMIT_NV {
++        return Err(format!("the offset is beyond ±{} mV at 50 mV/div", OFFSET_LIMIT_NV / 1_000_000));
++    }
++    let w = wpu(cal.record.gain);
++    let dac = offset_dac(cal.record.key, SCALE_NV, settings.offset_nv, cal.record.zero, cal.lsb);
++    let centre = settings.level_nv.wrapping_add(settings.offset_nv);
++    let levels = level_words(centre, noise_delta(SCALE_NV, NOISE_OFF_DIV), SCALE_NV, w.effective);
++    seq.r.wpu = Some(w);
++    seq.r.dac = dac;
++    seq.r.levels = levels;
++    let mut s = [0u16; 0x40];
++    for &(reg, word) in afe {
++        if let Some(x) = s.get_mut(reg as usize) {
++            *x = word;
++        }
++    }
++    let ops = afe_ch4(&mut s, cal, dac)?;
++    check_before(&seq.fpga, &ops)?;
++    seq.tail();
++    seq.front_end(&ops)?;
++    seq.trigger(levels.0, levels.1, settings.sweep);
++    seq.configure(&v, &w, shadows, &cal.mode3)?;
++    seq.scu(settings.sweep);
++    // Single: one frame from frame 0
++    seq.capture(0, 1);
++    let (n, us) = seq.poll(0, 1)?;
++    seq.r.captures.push((1, n, us));
++    let single = seq.read(0, n, v.points)?;
++    // Run: captures of `run_frames` frames, the banks alternating
++    let mut run = Vec::new();
++    let mut bank = 0;
++    while run.len() < run_frames {
++        let base = if bank == 0 { 0 } else { v.cap };
++        seq.capture(base, v.run_frames);
++        let (n, us) = seq.poll(base, v.run_frames)?;
++        seq.r.captures.push((v.run_frames, n, us));
++        run.extend(seq.read(base, n, v.points)?);
++        bank ^= 1;
++    }
++    run.truncate(run_frames);
++    seq.stop();
++    Ok(Acquired { single, run })
++}
++
++/// The bits of 0x1000 the start's owner may have set (`adc_start`: resets, synchronization, memory resets,
++/// preprocessing reset, the preprocessing-valid control).
++pub const OWNED_1000: u32 = 0x0000_013f;
++
++/// The checks before the first write: the 0x1000 shadow the start left holds only owned bits and bit 8 clear; every
++/// front-end write is to a register of the image or registers 6 and 7, none selects an efuse read or a fuse type
++/// (0x2a bit 9, 0x2b bit 12 and bits 9:8: the efuse is permanent), and none leaves 0x2e's filter code [5:0] at 0 (no
++/// filter path: the input does not reach the ADC, `afe_init::Triplet`).
++pub fn check_before(fpga: &Fpga, ops: &[AfeOp]) -> Result<(), String> {
++    if fpga.s1000 & !OWNED_1000 != 0 || fpga.s1000 & BRACKET != 0 {
++        return Err(format!(
++            "the 0x1000 shadow {:#x} holds bits the start does not own or bit 8; nothing written",
++            fpga.s1000
++        ));
++    }
++    for op in ops {
++        if let AfeOp::Write(reg, v) = *op {
++            let bad = match reg {
++                0x2a => v & afe_init::A_READ_CLEAR != 0,
++                0x2b => v & (afe_init::B_READ_CLEAR | afe_init::FUSE_TYPE) != 0,
++                0x06 | 0x07 | 0x20..=0x37 => false,
++                _ => true,
++            };
++            if bad {
++                return Err(format!(
++                    "CH4's write of register {:#04x} would select an efuse read or reach a register outside the image; \
++                     nothing written",
++                    reg
++                ));
++            }
++            if reg == afe_init::FILTER_REG && v & afe_init::FILTER_PATH == 0 {
++                return Err(
++                    "CH4's write of register 0x2e would select no filter path (bits 5:0 at 0: the input would not reach \
++                     the ADC); nothing written"
++                        .into(),
++                );
++            }
++        }
++    }
++    Ok(())
++}
++
++/// The report's lines for the log: counts, and with `values` the words derived from the unit's calibration (the
++/// waveform gain and offset words, the DAC code, the trigger's level words).
++pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
++    let mut out = vec![format!(
++        "{} FPGA writes and {} FPGA reads, {} writes to CH4's front end; hardware-version word {:#x}",
++        r.fpga_writes, r.fpga_reads, r.afe_writes, r.hw_version
++    )];
++    if let Some(m) = &r.mode3 {
++        out.push(format!(
++            "ADC channel mode 3: {} ADC writes and {} reads through the bridge; clock delay read back {}",
++            m.adc_writes,
++            m.adc_reads,
++            if m.clock_delay.iter().all(Option::is_some) { "on both ADCs" } else { "not on both" }
++        ));
++    }
++    if let Some(w) = r.wpu {
++        out.push(if values {
++            format!(
++                "waveform gain applied: ADC gain code {}, gain word {:#010x}, offset word {:#010x}, effective gain {}",
++                w.code, w.gain_word, w.offset_word, w.effective
++            )
++        } else {
++            "waveform gain applied (its words only with --values)".into()
++        });
++    }
++    if values {
++        out.push(format!(
++            "offset DAC code {:#06x}; trigger level words {:#010x} (bank A) {:#010x} (bank B)",
++            r.dac, r.levels.0, r.levels.1
++        ));
++    }
++    for (k, (asked, got, us)) in r.captures.iter().enumerate() {
++        out.push(format!("capture {}: {} of {} frame(s) readable {} ms after the arm", k + 1, got, asked, us / 1000));
++    }
++    out
++}
++
++/// The CH4 front-end shadows after the set-up with efuse words `words` (`afe_init::shadows_after`), as `run` takes them.
++pub fn afe_shadows(words: &[u16; 6]) -> Vec<(u8, u16)> {
++    afe_init::shadows_after(words)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dho::bus::Bus;
++
++    // Break it catches: a formula of the setting changed (rate, depth, allocation, bank cap, frame budget, pre and
++    // post, the windows' operands), the transmit count rounded down, the delay table's default lost.
++    #[test]
++    fn the_view_of_the_first_target_is_the_formulas() {
++        let v = view().unwrap();
++        assert_eq!((v.rate, v.dt), (5_000_000, 200_000_000));
++        assert_eq!((v.memory_start, v.memory_length, v.points), (0, 10_000, 10_000));
++        assert_eq!((v.pre, v.post, v.post_fine), (5000, 5000, 0));
++        assert_eq!((v.q, v.cap, v.run_frames), (512, 30_720, 9));
++        assert_eq!(frame_bytes(v.points, LANES), 20_016);
++        assert_eq!((tx8(10_000), tx8(10_001)), (10_000, 10_008));
++        assert_eq!(delay_code(v.rate), 13);
++        assert_eq!(250_000_000 / v.rate, 50, "0x10d8");
++        assert_eq!(auto_ticks(TIMEBASE_FS, HOLDOFF_FS), (0x1312d0, 0x2faf080), "5 ms and 200 ms");
++        // other worked examples of the same formulas
++        assert_eq!(allocation(1000, 1), 64);
++        assert_eq!(allocation(1000, 2), 128);
++        assert_eq!(allocation(50_000_000, 1), 1_562_624);
++        assert_eq!(frame_cap(0x00f0_0000), 1);
++        assert_eq!(frame_cap(0x00f8_0000), 1);
++        assert_eq!(run_frames(2_000_000, 2_000_000_000, 10_000, 1, 30_720), 100, "CH4 at 2 µs/div");
++        assert_eq!(rate(10_000, 2_000_000_000), 500_000_000);
++    }
++
++    // Break it catches: the residuals rebased on another channel than the master source, the coarse quantum, the
++    // channel-delay base, the fine code's 7 dt term.
++    #[test]
++    fn the_delays_of_ch4_are_the_formulas() {
++        let (coarse, residual) = residuals();
++        assert_eq!(coarse, [0; 4]);
++        assert_eq!(residual, [750_000, 250_000, 500_000, 0]);
++        assert_eq!(channel_delay_code(coarse[CHANNEL]), 480);
++        assert_eq!(fine_code(&view().unwrap(), residual[CHANNEL]), 7);
++    }
++
++    // Break it catches: the gain code's threshold, the effective gain halved at code 1, the offset word from the capped
++    // gain's truncation, the packer's byte (worked examples).
++    #[test]
++    fn the_waveform_words_are_the_formulas() {
++        let w = wpu(1.5);
++        assert_eq!((w.code, w.gain_word, w.offset_word), (1, 0x600, 0xffff_c000));
++        let w = wpu(1.25);
++        assert_eq!((w.gain_word, w.offset_word), (0x500, 0xffff_e000));
++        let w = wpu(3.0);
++        assert_eq!((w.code, w.effective), (2, 1.5));
++        assert_eq!(wpu(2000.0).gain_word, 508 * 1024, "capped at 508");
++        assert_eq!((coarse_gain_word(1), coarse_gain_word(2)), (0x5555_5555, 0xaaaa_aaaa));
++        assert_eq!(increment(50_000_000).to_bits(), 0x36df_b23b);
++        assert_eq!(increment(100_000_000).to_bits(), 0x375f_b23b);
++        assert_eq!(ground(0, SCALE_NV), 32768);
++        assert_eq!(ground(-150_000_000, SCALE_NV), 32768 - 22_500);
++        let v = volts(&[40268, 32768], 32768, increment(100_000_000));
++        assert_eq!(v, [0.1f32, 0.0]);
++    }
++
++    // Break it catches: the DAC's zero not clamped as a signed value, the offset's sign, the key ratio dropped.
++    #[test]
++    fn the_offset_dac_code_is_the_formulas() {
++        assert_eq!(offset_dac(SCALE_NV, SCALE_NV, 0, 50_000, 1e-4), 50_000);
++        assert_eq!(offset_dac(SCALE_NV, SCALE_NV, 0, -5, 1e-4), 0);
++        assert_eq!(offset_dac(SCALE_NV, SCALE_NV, 0, 70_000, 1e-4), 65_535);
++        assert_eq!(offset_dac(SCALE_NV, SCALE_NV, -150_000_000, 30_000, 1e-4), 31_500);
++        assert_eq!(offset_dac(SCALE_NV, SCALE_NV, -150_000_000, 30_000, -1e-4), 28_500, "a negative coefficient");
++        assert_eq!(offset_dac(2 * SCALE_NV, SCALE_NV, -100_000_000, 30_000, 1e-4), 32_000, "the key ratio");
++    }
++
++    // Break it catches: the noise width in binary64 (15000000), the banks' directions swapped, the gain not divided,
++    // a negative code wrapped instead of saturated (worked examples).
++    #[test]
++    fn the_trigger_levels_are_the_formulas() {
++        let d = noise_delta(SCALE_NV, NOISE_OFF_DIV);
++        assert_eq!(d, 15_000_001);
++        assert_eq!(level_words(0, d, SCALE_NV, 1.0), (0x7735_8000, 0x8000_88ca));
++        assert_eq!(level_words(0, d, SCALE_NV, 1.01816), (0x775e_8000, 0x8000_88a1));
++        assert_eq!(level_code(-1_000_000_000, SCALE_NV, 1.0), 1, "saturated at 0, then 1");
++        assert_eq!(level_code(1_000_000_000, SCALE_NV, 1.0), 65_534);
++    }
++
++    /// OOS's front-end image after a set-up with made-up efuse words, as the bring-up leaves CH4.
++    fn shadows() -> [u16; 0x40] {
++        let mut s = [0u16; 0x40];
++        for (r, w) in afe_shadows(&[1, 2, 3, 4, 5, 6]) {
++            s[r as usize] = w;
++        }
++        s
++    }
++
++    fn rec(g: [i32; 8]) -> Rec {
++        Rec { key: SCALE_NV, g, gain: 1.25, zero: 30_000, last: 0 }
++    }
++
++    fn test_cal() -> Cal {
++        Cal {
++            selection: calfiles::select(17, false, CHANNEL, SCALE_NV).unwrap(),
++            record: rec([0, 1, 1, 1, 0, 3, 0, 0]),
++            lsb: 1e-4,
++            zero: [1, 0x155, 0x2a, 0x11, 0x22, 0x33, 0x44],
++            bandwidth: [0x123, 0x0ff],
++            mode3: Mode0 {
++                offsets: [5; 16],
++                gains: [-3; 16],
++                clocks: [90; 8],
++                refs: [20, 21],
++                delay: [400, 2, 0, 0],
++                fine_gain: [2; 16],
++            },
++        }
++    }
++
++    // Break it catches: the triplet inside the bracket, a range update in another order or with other fields (the
++    // stock range application for input 0, VGA 1, ATT 1, SGA 1, SGAR 0, MUX 3, MUXR 0), the gear before the range, a
++    // correction field of another width, the offset DAC in the range's bracket; the totals 26 writes, one gear, four
++    // brackets.
++    #[test]
++    fn the_front_end_application_is_the_stock_order() {
++        let mut s = shadows();
++        let before = s;
++        let ops = afe_ch4(&mut s, &test_cal(), 0x7654).unwrap();
++        let writes: Vec<(u8, u16)> =
++            ops.iter().filter_map(|o| if let AfeOp::Write(r, v) = o { Some((*r, *v)) } else { None }).collect();
++        assert_eq!(writes.len(), 26);
++        assert_eq!(ops.iter().filter(|o| matches!(o, AfeOp::Bracket(_))).count(), 4);
++        assert_eq!(ops[1], AfeOp::Bracket(true), "the triplet first, outside the bracket");
++        assert_eq!(ops[19], AfeOp::Gear(0), "after the 17 range updates");
++        let table: [(u8, u16, u16); 17] = [
++            (0x2f, 0x0001, 0),
++            (0x2c, 0, 0xcc00),
++            (0x2d, 0, 0xc000),
++            (0x23, 0x3800, 0x1000),
++            (0x29, 0x0300, 0x0200),
++            (0x2a, 0xf000, 0x2000),
++            (0x07, 0x6000, 0x4000),
++            (0x23, 0x3800, 0x2800),
++            (0x07, 0x6000, 0x4000),
++            (0x29, 0x0300, 0x0100),
++            (0x29, 0x00c0, 0x0040),
++            (0x07, 0x6000, 0x4000),
++            (0x2a, 0x3000, 0x1000),
++            (0x2a, 0xc000, 0),
++            (0x2e, 0x3800, 0x1800),
++            (0x2e, 0xc000, 0),
++            (0x2b, 0, 0x4c00),
++        ];
++        let mut shadow = before;
++        shadow[0x2e] = (shadow[0x2e] & !0x06ff) | 0x06cb; // the class's triplet 3, 3, 11
++        assert_eq!(writes[0], (0x2e, shadow[0x2e]));
++        for (k, (reg, clear, set)) in table.iter().enumerate() {
++            shadow[*reg as usize] = (shadow[*reg as usize] & !clear) | set;
++            assert_eq!(writes[1 + k], (*reg, shadow[*reg as usize]), "range update {}", k + 1);
++        }
++        let corr: Vec<u8> = writes[18..25].iter().map(|w| w.0).collect();
++        assert_eq!(corr, [0x23, 0x29, 0x35, 0x27, 0x06, 0x24, 0x25]);
++        assert_eq!(writes[18].1 & 0x07ff, 1 << 10 | 0x155);
++        assert_eq!(writes[19].1 >> 10, 0x2a >> 3);
++        assert_eq!(writes[20].1 >> 9 & 7, 0x2a & 7);
++        assert_eq!(writes[21].1 & 0x7f7f, 0x11 << 8 | 0x22);
++        assert_eq!(writes[22].1 & 0x7f7f, 0x33 | 0x44 << 8);
++        assert_eq!((writes[23].1 & 0x3ff, writes[24].1 & 0x3ff), (0x123, 0x0ff));
++        assert_eq!(writes[25], (0x28, 0x7654));
++        assert_eq!(
++            ops[ops.len() - 4..],
++            [AfeOp::Bracket(false), AfeOp::Bracket(true), AfeOp::Write(0x28, 0x7654), AfeOp::Bracket(false)]
++        );
++        assert_eq!(s[0x27] & 0x8080, 0x8080, "the DAC enable kept");
++        let mut bad = shadows();
++        bad[7] |= 1 << 13;
++        assert!(afe_ch4(&mut bad, &test_cal(), 0).is_err());
++        // the efuse is permanent (S3's gate): no write of the application selects a read or a fuse type
++        for (reg, v) in &writes {
++            match reg {
++                0x2a => assert_eq!(v & afe_init::A_READ_CLEAR, 0, "0x2a bit 9"),
++                0x2b => assert_eq!(v & (afe_init::B_READ_CLEAR | afe_init::FUSE_TYPE), 0, "0x2b bit 12, bits 9:8"),
++                _ => {}
++            }
++        }
++        assert!(writes.iter().all(|w| (0x06..=0x07).contains(&w.0) || (0x20..=0x37).contains(&w.0)));
++    }
++
++    // Break it catches: a model other than selector 14 accepted, a record whose key is not the grid's, a record of
++    // another path, a gain or coefficient that cannot be used, a mode-3 field out of range; a value in a message.
++    #[test]
++    fn the_calibration_inputs_are_checked_before_anything() {
++        let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
++        let mut v = vec![0u8; f("cal_vertical.hex")];
++        let sel = calfiles::select(17, false, CHANNEL, SCALE_NV).unwrap();
++        let o = calfiles::vertical_offset(sel.bank, sel.channel, sel.slot).unwrap();
++        let put = |v: &mut Vec<u8>, g: [i32; 7], gain: f64, key: i64| {
++            v[o..o + 8].copy_from_slice(&key.to_le_bytes());
++            for (k, x) in g.iter().enumerate() {
++                v[o + 8 + 4 * k..o + 12 + 4 * k].copy_from_slice(&x.to_le_bytes());
++            }
++            v[o + 40..o + 48].copy_from_slice(&gain.to_le_bytes());
++        };
++        put(&mut v, [0, 1, 1, 1, 0, 3, 0], 1.25, SCALE_NV);
++        let mut l = vec![0u8; f("cal_lsb.hex")];
++        l[96..104].copy_from_slice(&1e-4f64.to_le_bytes());
++        let z = vec![0u8; f("cal_afe_zero.hex")];
++        let b = vec![0u8; f("cal_afe_bandwidth.hex")];
++        let a = vec![0u8; f("cal_adc.hex")];
++        let c = cal(&v, &l, &z, &b, &a, 17).unwrap();
++        assert_eq!((c.selection.bank, c.selection.slot, c.lsb), (3, 430, 1e-4));
++        assert!(cal(&v, &l, &z, &b, &a, 12).unwrap_err().contains("selector at 50 mV/div is 12"));
++        let mut w = v.clone();
++        put(&mut w, [0, 1, 1, 1, 0, 3, 0], 1.25, SCALE_NV + 1);
++        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("another key"));
++        put(&mut w, [1, 2, 2, 3, 0, 3, 0], 1.25, SCALE_NV);
++        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("not on input 0 with VGA 1"));
++        put(&mut w, [0, 1, 1, 1, 0, 3, 0], f64::NAN, SCALE_NV);
++        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("gain is not usable"));
++        put(&mut w, [0, 1, 1, 1, 0, 9, 0], 1.25, SCALE_NV);
++        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("outside its field"));
++        assert!(cal(&v, &[0u8; 192], &z, &b, &a, 17).unwrap_err().contains("coefficient is 0"));
++        let mut a2 = a.clone();
++        a2[0x170..0x172].copy_from_slice(&100i16.to_le_bytes());
++        let e = cal(&v, &l, &z, &b, &a2, 17).unwrap_err();
++        assert!(e.contains("core gain 0 outside -64 to 63") && !e.contains("100"), "{}", e);
++        assert!(cal(&v, &l, &z[..100], &b, &a, 17).unwrap_err().contains("too short"));
++    }
++
++    /// A synthetic square wave of `hz` at the first target's rate, levels `lo` and `hi` volts, with the offset
++    /// `offset_nv`: the codes a frame would hold.
++    fn square(hz: f64, lo: f32, hi: f32, offset_nv: i64, phase: usize) -> Vec<u16> {
++        let (g, inc) = (ground(offset_nv, SCALE_NV), increment(SCALE_NV));
++        let period = 5_000_000.0 / hz;
++        (0..DEPTH as usize)
++            .map(|i| {
++                let t = ((i + phase) as f64 % period) / period;
++                let v = if t < 0.5 { hi } else { lo };
++                (g + (v / inc).round() as i64).clamp(0, 65535) as u16
++            })
++            .collect()
++    }
++
++    // Break it catches: the frequency off by a factor (dt), the duty from one edge type only, levels taken from the
++    // extremes, edges counted on noise.
++    #[test]
++    fn a_square_wave_is_measured() {
++        let codes = square(1000.0, 0.0, 0.3, -150_000_000, 1234);
++        let v = volts(&codes, ground(-150_000_000, SCALE_NV), increment(SCALE_NV));
++        let a = analyze(&v, 200e-9);
++        assert!((a.freq_hz.unwrap() - 1000.0).abs() < 1.0, "{:?}", a);
++        assert!((a.duty.unwrap() - 0.5).abs() < 0.01, "{:?}", a);
++        assert!(a.low.abs() < 1e-3 && (a.high - 0.3).abs() < 1e-3, "{:?}", a);
++        assert!((a.mean - 0.15).abs() < 0.02);
++        assert_eq!(a.points, 10_000);
++        let b = analyze(
++            &volts(&square(1005.0, 0.0, 0.3, -150_000_000, 0), ground(-150_000_000, SCALE_NV), increment(SCALE_NV)),
++            200e-9,
++        );
++        assert!(consistent(&b, &a), "0.5 % apart");
++        let c = analyze(
++            &volts(&square(1020.0, 0.0, 0.3, -150_000_000, 0), ground(-150_000_000, SCALE_NV), increment(SCALE_NV)),
++            200e-9,
++        );
++        assert!(!consistent(&c, &a), "2 % apart");
++        let flat = analyze(&[0.1f32; 100], 200e-9);
++        assert_eq!((flat.freq_hz, flat.duty, flat.rising), (None, None, 0));
++        assert!(analysis_line(&a).contains("frequency 1000"));
++        assert!(decode(&[0u8; 20_015], 1, 10_000).is_err());
++        let mut bytes = vec![7u8; 16];
++        bytes.extend(codes.iter().flat_map(|c| c.to_le_bytes()));
++        let f = decode(&bytes, 1, 10_000).unwrap();
++        assert_eq!((f[0].prefix, f[0].codes.len(), f[0].codes[5]), ([7; 16], 10_000, codes[5]));
++    }
++
++    /// A board for the whole sequence: answers bridge reads valid, the hardware-version word, the stop status; makes
++    /// frames readable after `gate_after` polls of the gate (`frames` per capture, from the base written); answers a
++    /// read of the stream with frames of a square wave (or `short` bytes fewer).
++    #[derive(Default)]
++    struct Board {
++        log: Vec<(char, u32, u32)>,
++        afe: Vec<(usize, u8, u16)>,
++        gears: Vec<(usize, u8)>,
++        reads: Vec<usize>,
++        now: u64,
++        base: u32,
++        upper: Option<u32>,
++        /// the current index runs past the armed range
++        overrun: bool,
++        polls: usize,
++        gate_after: usize,
++        never: bool,
++        frames: u32,
++        short: usize,
++        answer: u32,
++    }
++
++    impl Bus for Board {
++        fn wr(&mut self, off: u32, v: u32) {
++            self.log.push(('w', off, v));
++            match off {
++                0x4014 => {
++                    self.base = v;
++                    self.polls = 0;
++                }
++                0x4018 if !self.overrun => self.upper = Some(v),
++                0x3000 if v & 1 << 26 == 0 && v & 1 << 23 != 0 => self.answer = 1 << 16 | 0x0123,
++                _ => {}
++            }
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            self.log.push(('r', off, 0));
++            match off {
++                0x3004 => self.answer,
++                HW_VERSION => 0x101,
++                0x4034 => STOP_STATUS,
++                0x4080 => {
++                    self.polls += 1;
++                    if !self.never && self.polls > self.gate_after {
++                        GATE | 0xab00
++                    } else {
++                        0
++                    }
++                }
++                0x4010 => {
++                    let filled = self.base + if self.polls > self.gate_after { self.frames.max(1) - 1 } else { 0 };
++                    filled.min(self.upper.unwrap_or(u32::MAX))
++                }
++                0x4014 => self.base,
++                _ => 0,
++            }
++        }
++    }
++
++    impl start::Io for Board {
++        fn sleep_us(&mut self, us: u64) {
++            self.log.push(('s', us as u32, 0));
++            self.now += us;
++        }
++        fn now_us(&mut self) -> u64 {
++            self.now += 1;
++            self.now
++        }
++    }
++
++    impl Io for Board {
++        fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
++            self.afe.push((chip, reg, value));
++            self.log.push(('a', reg as u32, value as u32));
++            Ok(())
++        }
++        fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
++            self.gears.push((chip, code));
++            self.log.push(('g', code as u32, 0));
++            Ok(())
++        }
++        fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
++            self.reads.push(bytes);
++            self.log.push(('c', bytes as u32, 0));
++            let codes = square(1000.0, 0.0, 0.3, -150_000_000, 0);
++            let mut frame = vec![0u8; 16];
++            frame.extend(codes.iter().flat_map(|c| c.to_le_bytes()));
++            let n = bytes / frame.len();
++            let mut out: Vec<u8> = frame.iter().copied().cycle().take(n * frame.len()).collect();
++            out.truncate(out.len() - self.short.min(out.len()));
++            Ok(out)
++        }
++    }
++
++    fn settings() -> Settings {
++        Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Normal }
++    }
++
++    fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let (r, res) =
++            run(board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe_shadows(&[1, 2, 3, 4, 5, 6]), frames);
++        (r, res, fpga)
++    }
++
++    fn writes_to(board: &Board, off: u32) -> Vec<u32> {
++        board.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
++    }
++
++    // Break it catches: the phases out of the stock order (tail, front end, trigger, mode 3, acquisition, horizontal,
++    // waveform, mask, system, capture), the gear for another channel, a read of the stream before the gate, a read of
++    // another size, the playback before the stop, a write to the OTP group, a 0x1000 bit outside the owner's fields.
++    #[test]
++    fn a_single_then_run_in_the_stock_order() {
++        let mut board = Board { gate_after: 2, frames: 3, ..Default::default() };
++        let (r, res, fpga) = go(&mut board, 10);
++        let got = res.unwrap();
++        assert_eq!(got.single.len(), 1);
++        assert_eq!(got.run.len(), 10);
++        assert_eq!(board.afe.len(), 26);
++        assert!(board.afe.iter().all(|a| a.0 == CHANNEL));
++        assert_eq!(board.gears, [(CHANNEL, 0)]);
++        let first = |off: u32| board.log.iter().position(|x| x.0 == 'w' && x.1 == off).unwrap();
++        let afe0 = board.log.iter().position(|x| x.0 == 'a').unwrap();
++        assert!(first(0x1418) < afe0, "the driver layer's tail first");
++        assert!(afe0 < first(0x20c0) && first(0x20c0) < first(0x3000), "front end, trigger, then mode 3");
++        assert!(first(0x3000) < first(0x10d0) && first(0x10d0) < first(0x1100) && first(0x1100) < first(0x14c8));
++        assert!(first(0x14c8) < first(0x610c) && first(0x610c) < first(0x4010));
++        let c1 = board.log.iter().position(|x| x.0 == 'c').unwrap();
++        let playback = board.log.iter().position(|x| x.0 == 'w' && x.1 == 0x400c && x.2 == 0x6000_0000).unwrap();
++        let gate_seen = board.log.iter().position(|x| x.0 == 'r' && x.1 == 0x4080).unwrap() + 2 * 3;
++        assert!(gate_seen < playback && playback < c1, "poll, stop and playback, then the read");
++        assert_eq!(board.reads[0], 20_016, "the Single: one frame");
++        assert!(board.reads[1..].iter().all(|&b| b == 3 * 20_016), "{:?}", board.reads);
++        let bases = writes_to(&board, 0x4014);
++        assert_eq!(bases[..4], [0, 0, 0, 0], "the Single's capture and playback, the first Run capture and playback");
++        assert_eq!(bases[4..6], [30_720, 30_720], "the second Run capture in bank 1");
++        let uppers = writes_to(&board, 0x4018);
++        assert_eq!(uppers[..4], [0, 0, 8, 2], "Single 1 frame; Run 9 frames asked, 3 played back");
++        for v in writes_to(&board, 0x1000) {
++            assert_eq!(v & !(1 | 1 << 1 | 1 << 4 | 1 << 5 | BRACKET), 0, "{:#x}", v);
++        }
++        assert_eq!(fpga.s1000 & BRACKET, 0, "the bracket closed");
++        let last_read = board.log.iter().rposition(|x| x.0 == 'c').unwrap();
++        let after: Vec<u32> = board.log[last_read..].iter().filter(|x| x.0 == 'w').map(|x| x.1).collect();
++        assert!(after.contains(&0x4080) && after.last() == Some(&0x4004), "the stop sequence after the last read");
++        let mux: Vec<u32> = board
++            .log
++            .iter()
++            .filter(|x| {
++                x.0 == 'w'
++                    && x.1 == 0x3000
++                    && x.2 & 1 << 26 != 0
++                    && x.2 >> 16 & 0x7f >= 0x54
++                    && x.2 >> 16 & 0x7f <= 0x55
++            })
++            .map(|x| x.2 & 0x00ff_ffff)
++            .collect();
++        assert_eq!(mux, [0x5400c5, 0x550006, 0x5400c5, 0x550006], "mode 3's mux words to unit 0, then unit 1");
++        assert!(board
++            .log
++            .iter()
++            .all(|x| !(x.0 == 'w' && x.1 == 0x3000 && (0x5f..=0x65).contains(&(x.2 >> 16 & 0x7f)))));
++        // the words of the setting
++        assert_eq!(writes_to(&board, 0x10d8), [50]);
++        assert_eq!(writes_to(&board, 0x1328), [0x0001_00d0]);
++        assert_eq!(writes_to(&board, 0x1100), [10_721]);
++        assert_eq!(writes_to(&board, 0x1118), [10_056]);
++        assert_eq!(writes_to(&board, 0x10e0), [512]);
++        assert_eq!((writes_to(&board, 0x4050), writes_to(&board, 0x4054)), (vec![5000], vec![5000]));
++        assert_eq!(writes_to(&board, 0x1128), [0xc000_0000, 0xc001_0007]);
++        assert_eq!(writes_to(&board, 0x1120), [0xc00f_0000, 0x4000_0000, 0x4008_0000]);
++        assert_eq!(writes_to(&board, 0x1080), [480 << 16]);
++        assert_eq!(writes_to(&board, 0x201c), [0, 0x4706, 0x00aa_4706]);
++        assert_eq!(writes_to(&board, 0x208c), [0x800c]);
++        assert_eq!(writes_to(&board, 0x2084), [2]);
++        assert_eq!(writes_to(&board, 0x14c8), [0x500]);
++        assert_eq!(writes_to(&board, 0x14f8), [0xffff_e000]);
++        assert_eq!(writes_to(&board, 0x105c), [0x5555_5555]);
++        assert!(writes_to(&board, 0x1004).iter().all(|v| v & 1 << 14 != 0 || *v == 0));
++        assert_eq!(*writes_to(&board, 0x1004).last().unwrap(), 1 << 26 | 1 << 14 | 1 << 2);
++        assert!(writes_to(&board, 0x4080).iter().all(|v| v & 0x00ff_ff00 == 0), "no read residue written back");
++        assert_eq!(writes_to(&board, 0x226c), [0, 0], "NORMAL: AUTO off, twice");
++        // the stock values of the fields whose meaning is not known
++        assert_eq!(writes_to(&board, 0x1148), [0xc0]);
++        assert_eq!(writes_to(&board, 0x131c), [0x0578_0088]);
++        assert_eq!((writes_to(&board, 0x1170), writes_to(&board, 0x1174)), (vec![0x4000_0001], vec![0x4000_0001]));
++        assert_eq!(writes_to(&board, 0x610c), [0x4000_0001]);
++        assert_eq!(writes_to(&board, 0x4020), [0x6000], "the mask unit's save bits, nothing else");
++        // the capture: record sequence, timeout then interval, the mask, run; playback: interval then timeout
++        let records = writes_to(&board, 0x400c);
++        assert_eq!(records[..3], [0x3000_0000, 0x2000_0000, 0x2200_0000]);
++        assert_eq!(records[3..6], [0x3000_0000, 0x2000_0000, 0x6000_0000]);
++        assert_eq!(r.captures[0], (1, 1, r.captures[0].2));
++        assert_eq!(r.captures.len(), 5, "the Single and four Run captures of 3 frames");
++        let text = report_lines(&r, false).join("\n");
++        assert!(text.contains("26 writes to CH4's front end") && !text.contains("gain word"), "{}", text);
++        assert!(report_lines(&r, true).join("\n").contains("gain word 0x00000500"));
++    }
++
++    // Break it catches: a sweep bit of 0x4020 (7 or 11, which no stock write sets), the SCU's own auto trigger, the
++    // zone trigger or the mask's stop written, or the save bits lost, with either sweep.
++    #[test]
++    fn the_0x4020_word_is_the_stock_word_whatever_the_sweep() {
++        for sweep in [Sweep::Auto, Sweep::Normal] {
++            let mut board = Board { gate_after: 1, frames: 1, ..Default::default() };
++            let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++            let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++            let s = Settings { sweep, ..settings() };
++            let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++            let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &afe, 1);
++            res.unwrap();
++            let w = writes_to(&board, spu::SCU_MASK);
++            assert_eq!(w, [spu::MASK_SAVE_PASS | spu::MASK_SAVE_FAIL], "{:?}", sweep);
++            let never = spu::SWEEP_STATUS_AUTO
++                | spu::SWEEP_STATUS_NORMAL
++                | spu::SCU_AUTO
++                | spu::ZONE_TRIGGER
++                | spu::MASK_STOP
++                | spu::SCU_MASK_ENABLE;
++            assert!(w.iter().all(|v| v & never == 0));
++            let auto = writes_to(&board, trig::AUTO);
++            assert!(auto.iter().all(|&v| v == if sweep == Sweep::Auto { 1 } else { 0 }), "the sweep is 0x226c's");
++        }
++    }
++
++    // Break it catches: a front-end write that selects an efuse read or a fuse type, or a 0x1000 shadow with bits the
++    // start does not own, let through: nothing may be written then.
++    #[test]
++    fn unsafe_entry_state_is_refused_before_any_write() {
++        for (reg, bit) in [(0x2bu8, afe_init::B_READ_CLEAR), (0x2b, 1 << 8), (0x2a, afe_init::A_READ_CLEAR)] {
++            let mut board = Board { frames: 1, ..Default::default() };
++            let mut afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++            afe.iter_mut().filter(|x| x.0 == reg).for_each(|x| x.1 |= bit);
++            let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++            let mut fpga = Fpga::default();
++            let (_, res) = run(&mut board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, 1);
++            assert!(res.unwrap_err().contains("efuse"), "{:#04x}", reg);
++            assert!(board.log.is_empty() && board.afe.is_empty());
++        }
++        for s1000 in [BRACKET, 1 << 12] {
++            let mut board = Board { frames: 1, ..Default::default() };
++            let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++            let mut fpga = Fpga { s1000, ..Default::default() };
++            let (_, res) = run(
++                &mut board,
++                &test_cal(),
++                &settings(),
++                &mut shadows,
++                &mut fpga,
++                &afe_shadows(&[1, 2, 3, 4, 5, 6]),
++                1,
++            );
++            assert!(res.unwrap_err().contains("0x1000 shadow"));
++            assert!(board.log.is_empty());
++        }
++    }
++
++    // Break it catches: a range application whose filter code [5:0] is 0 (CH4's input cut off from the ADC, the S5
++    // bench) let through, by the application itself or by a write after it.
++    #[test]
++    fn no_application_leaves_the_input_without_a_filter_path() {
++        let mut s = shadows();
++        let ops = afe_ch4(&mut s, &test_cal(), 0x7654).unwrap();
++        for op in &ops {
++            if let AfeOp::Write(0x2e, v) = op {
++                assert_ne!(v & afe_init::FILTER_PATH, 0, "{:#06x}", v);
++                assert_eq!(v & afe_init::FILTER_MASK, 0x06cb, "selector 14 at 1 MOhm: 3, 3, 11");
++            }
++        }
++        assert!(check_before(&Fpga::default(), &ops).is_ok());
++        let mut cut = ops.clone();
++        cut.push(AfeOp::Write(0x2e, s[0x2e] & !afe_init::FILTER_PATH));
++        assert!(check_before(&Fpga::default(), &cut).unwrap_err().contains("no filter path"));
++    }
++
++    // Break it catches: a gate of another capture taken (a base or current index outside the armed range).
++    #[test]
++    fn a_gate_outside_the_armed_range_is_refused() {
++        let mut board = Board { frames: 20, overrun: true, ..Default::default() };
++        let (_, res, _) = go(&mut board, 1);
++        assert!(res.unwrap_err().contains("outside the armed range"));
++        assert!(board.reads.is_empty());
++    }
++
++    // Break it catches: a capture without a trigger taken as a frame (the stream read anyway), a read of another size
++    // accepted, the offset beyond the limit sent.
++    #[test]
++    fn no_trigger_or_a_short_read_stops_the_step() {
++        let mut board = Board { never: true, ..Default::default() };
++        let (r, res, _) = go(&mut board, 10);
++        let e = res.unwrap_err();
++        assert!(e.contains("no frame readable within 2 s"), "{}", e);
++        assert!(board.reads.is_empty(), "nothing read from the stream");
++        assert!(r.captures.is_empty());
++        assert_eq!(board.log.last().map(|x| (x.0, x.1)), Some(('r', 0x4014)), "nothing written after the last poll");
++        let mut board = Board { short: 2, frames: 1, ..Default::default() };
++        let (_, res, _) = go(&mut board, 10);
++        assert!(res.unwrap_err().contains("returned 20014 bytes, not the 20016 of 1 frame"));
++        let mut board = Board { frames: 1, ..Default::default() };
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga::default();
++        let s = Settings { offset_nv: 1_100_000_000, ..settings() };
++        let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &[], 1);
++        assert!(res.unwrap_err().contains("beyond ±1000 mV"));
++        assert!(board.log.is_empty());
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 17258f0d..759b0542 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -46,6 +46,7 @@ pub mod bringup;
+ pub mod calfiles;
+ pub mod counter;
+ pub mod datalines;
++pub mod first_frame;
+ pub mod la;
+ pub mod lmk04826;
+ pub mod recipe;

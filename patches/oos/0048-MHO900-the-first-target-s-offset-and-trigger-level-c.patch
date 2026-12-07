@@ -1,0 +1,609 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 09:56:14 +0100
+Subject: [PATCH] MHO900: the first target's offset and trigger level can
+ change on the configured board
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+first_frame::Scope goes on from the configured first target with
+captures, stops and sweep changes, but its offset and trigger level are
+fixed when start() composes them. A screen acquiring from the start
+needs both from its keys, and with them the limits the stock system
+keeps.
+
+Scope::set_offset writes CH4's offset DAC 0x28 alone in a bracket of
+0x1000 bit 8 of its own, as the application ends, with the code from
+the same record zero and coefficient (OffsetDac, from Cal, so that a
+process that took the board over composes it as the start does), then
+CH4's two level pairs again: their codes hold the offset. When the DAC
+write fails the bracket is closed again (0x1000 as before the change,
+on the board and in the shadow the stop sequence composes from), no
+level is written and the error is passed on. Scope::set_level writes
+the two pairs alone. levels() is the edge's formula start() already
+used (the level plus the offset, the noise width with rejection off,
+the effective gain), and trigger() writes its pairs through the same
+helper, so start() and the changes write the same words for the same
+setting.
+
+check_settings is the first target's limits: the offset within ±1 V
+(the stock limit at 50 mV/div on input-gain selector 0; the MHO900
+Programming Guide gives ±1 V at 1 MOhm up to 65 mV/div), the level
+within 4.5 divisions either side of the screen's centre, -4.5 x scale -
+offset to 4.5 x scale - offset (the Programming Guide's range of the
+edge trigger's level). The changes and start() check it before any
+write; a setting outside the limits, or 0x1000 bit 8 set, writes
+nothing. The changes are meant for a board with no capture armed: the
+bracket's 0x1000 is also the acquisition's word. OffsetDac::check is
+what the first target's calibration must give: the record's key the
+scale (key ratio 1), the zero a DAC code, the coefficient finite and
+nonzero, and the codes of ±1 V inside the DAC's range before its
+clamp, so that every offset within the limits has a code of its own;
+first_frame::cal refuses offset-DAC inputs that fail it.
+
+oos-fpgad bringup takes --offset-mv and --level-mv through
+offset_level (whole mV, each once, then check_settings), so its level
+is held to the same limits; a value that would overflow does not pass.
+
+For a setting and calibration within those checks the start's sequence
+is unchanged: the dump of every bus event, front-end write, gear code,
+stream read and shadow of the six first-acquisition runs on the test
+board (and of the ADC start, the front ends' read pass and the clock
+table) is byte-identical before and after, and the pinned digests of
+the reviewed sequence hold. Tests: an offset change writes the bracket,
+the DAC code and the pairs a start with that setting writes, and nothing
+else; a level change the two pairs; worked level words before and after
+an offset alone (the centre moves by the offset's codes); a failed DAC
+write closes its bracket and writes no level; the limits at and one
+nanovolt beyond each boundary and at i64::MIN, a refused setting and an
+open bracket writing nothing; the DAC codes at ±1 V for a made-up
+coefficient; a calibration whose zero or whose codes at ±1 V leave the
+DAC's range refused; bringup's level limit and a doubled option.
+
+Behaviour: bringup refuses a --level-mv beyond 4.5 divisions of the
+screen's centre, an option given twice, and offset-DAC inputs whose
+codes at ±1 V leave the DAC's range; within them it writes and reads
+the same. No caller of the changes yet. The DHO800/DHO900 are
+unchanged.
+---
+ docs/mho.md                       |   2 +-
+ docs/protocols/mho-acquisition.md |  10 +
+ fpgad/src/mho/bringup.rs          |  41 ++--
+ hal/src/mho/first_frame.rs        | 304 ++++++++++++++++++++++++++++--
+ 4 files changed, 328 insertions(+), 29 deletions(-)
+
+diff --git a/docs/mho.md b/docs/mho.md
+index 18dbc40e..00f17eca 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -207,7 +207,7 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+ | `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, per ADC the narrowest run at the applied taps with the line(s) that have it and every line's run at its tap (lines 0 to 27 as in protocols/mho-acquisition.md, section 1.3), the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+-| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, default 0), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, default 0; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
++| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, whole mV, default 0, within ±1000), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, whole mV, default 0, within 4.5 divisions of the screen's centre: -225 - offset to 225 - offset; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 076d2a69..a943a79d 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -408,6 +408,16 @@ A frame is a 16-byte prefix (kept, not decoded) and 10,000 unsigned words; volts
+ increment` with the ground `32768 + offset x 7500 / scale` and the binary32 increment of 50 mV/div, 0x36dfb23b
+ (the calibration took effect through the front end's and the waveform gain's words; no second gain on the host).
+ 
++**Another offset or trigger level on the configured board** (`Scope::set_offset`, `set_level`), within the first
++target's limits: the offset within ±1 V (the stock limit at 50 mV/div on input-gain selector 0; the MHO900
++Programming Guide gives ±1 V at 1 MOhm up to 65 mV/div), the level within 4.5 divisions either side of the screen's
++centre, `-4.5 x scale - offset` to `4.5 x scale - offset` (the Programming Guide's range of the edge trigger's level);
++anything else is refused before a write. An offset is CH4's 0x28 alone in a bracket of 0x1000 bit 8 of its own (the
++code of step 2, from the same record zero and coefficient), then CH4's two level pairs again, because their codes
++hold the offset; a level is the two pairs alone (step 3's formula). Both are made with no capture armed: the bracket's
++0x1000 is also the acquisition's word, and the stock offset path's bracket is not serialised with its acquisition's
++own writes to it.
++
+ **Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
+ after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
+ words (the delay option, 1), bit 30 of the compression words 0x1170/0x1174 and of the mask unit's 0x610c (set in every
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 1b15a90e..f43c3fa4 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -843,28 +843,38 @@ fn against_written(pass: u32, c: &adc_start::AfterStart) -> String {
+ }
+ 
+ /// The first acquisition's settings from `--offset-mv`, `--level-mv` (the vertical offset and the trigger level at
+-/// CH4's input, mV, default 0: the traced case), `--auto-sweep` (AUTO instead of NORMAL) and `--frames` (the Run's
+-/// frames, 1 to 100, default 10), None without `--until first-frame` (where the options are refused).
++/// CH4's input, whole mV, default 0: the traced case; within the first target's limits, `first_frame::check_settings`),
++/// `--auto-sweep` (AUTO instead of NORMAL) and `--frames` (the Run's frames, 1 to 100, default 10), None without
++/// `--until first-frame` (where the options are refused).
+ fn first_frame_settings(args: &[String], acquires: bool) -> Result<Option<(ff::Settings, usize)>, String> {
+     let given = ["--offset-mv", "--level-mv", "--frames", "--auto-sweep"].iter().any(|o| args.iter().any(|a| a == o));
+     if !acquires {
+         return if given { Err("--offset-mv, --level-mv, --frames and --auto-sweep need --until first-frame".into()) } else { Ok(None) };
+     }
+-    let mv = |k: &str| -> Result<i64, String> {
+-        super::opt(args, k).map_or(Ok(0), |v| v.parse::<i64>().map_err(|_| format!("{} takes whole millivolts", k)))
+-    };
+     let frames = match super::opt(args, "--frames").map(|v| v.parse::<usize>()) {
+         None => FIRST_RUN_FRAMES,
+         Some(Ok(n)) if (1..=100).contains(&n) => n,
+         Some(_) => return Err("--frames takes 1 to 100".into()),
+     };
+-    let (offset, level) = (mv("--offset-mv")?, mv("--level-mv")?);
+-    let limit = ff::OFFSET_LIMIT_NV / 1_000_000;
+-    if !(-limit..=limit).contains(&offset) || !(-2000..=2000).contains(&level) {
+-        return Err("--offset-mv takes -1000 to 1000, --level-mv -2000 to 2000".into());
+-    }
+     let sweep = if args.iter().any(|a| a == "--auto-sweep") { ff::Sweep::Auto } else { ff::Sweep::Normal };
+-    Ok(Some((ff::Settings { offset_nv: offset * 1_000_000, level_nv: level * 1_000_000, sweep }, frames)))
++    Ok(Some((offset_level(args, sweep)?, frames)))
++}
++
++/// CH4's offset and the trigger level from `--offset-mv` and `--level-mv` (whole mV at CH4's input, 0 when not given,
++/// each at most once), with the sweep `sweep`; Err for a value that is not whole millivolts, an option given twice or
++/// a setting outside the first target's limits (`first_frame::check_settings`).
++pub(super) fn offset_level(args: &[String], sweep: ff::Sweep) -> Result<ff::Settings, String> {
++    let nv = |k: &str| -> Result<i64, String> {
++        if args.iter().filter(|a| *a == k).count() > 1 {
++            return Err(format!("{} given twice", k));
++        }
++        super::opt(args, k).map_or(Ok(0), |v| {
++            v.parse::<i64>().map(|mv| mv.saturating_mul(1_000_000)).map_err(|_| format!("{} takes whole millivolts", k))
++        })
++    };
++    let s = ff::Settings { offset_nv: nv("--offset-mv")?, level_nv: nv("--level-mv")?, sweep };
++    ff::check_settings(&s)?;
++    Ok(s)
+ }
+ 
+ /// The bench overrides of the front-end words from `--afe-words FILE` (`first_frame::parse_overrides`), read and
+@@ -1774,7 +1784,7 @@ mod tests {
+     }
+ 
+     // Break it catches: the traced defaults lost (offset and level 0, NORMAL, 10 frames), an option taken without
+-    // `--until first-frame`, millivolts beyond the offset limit taken, a fraction taken as a whole.
++    // `--until first-frame`, millivolts beyond the offset or level limits taken, a fraction taken as a whole.
+     #[test]
+     fn the_first_acquisitions_options_are_checked() {
+         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+@@ -1787,6 +1797,12 @@ mod tests {
+         assert!(first_frame_settings(&a(&["--offset-mv", "-150"]), false).is_err());
+         assert_eq!(first_frame_settings(&a(&[]), false), Ok(None));
+         assert!(first_frame_settings(&a(&["--offset-mv", "1001"]), true).is_err());
++        let e = first_frame_settings(&a(&["--level-mv", "226"]), true).unwrap_err();
++        assert!(e.contains("outside -225 to 225 mV"), "{}", e);
++        assert!(first_frame_settings(&a(&["--offset-mv", "-150", "--level-mv", "375"]), true).is_ok());
++        assert!(first_frame_settings(&a(&["--offset-mv", "-99999999999999"]), true).is_err());
++        let e = first_frame_settings(&a(&["--level-mv", "0", "--level-mv", "350"]), true).unwrap_err();
++        assert!(e.contains("--level-mv given twice"), "{}", e);
+         assert!(first_frame_settings(&a(&["--level-mv", "1.5"]), true).is_err());
+         assert!(first_frame_settings(&a(&["--frames", "0"]), true).is_err());
+     }
+@@ -1846,6 +1862,7 @@ mod tests {
+         v[o..o + 8].copy_from_slice(&50_000_000i64.to_le_bytes());
+         v[o + 12..o + 16].copy_from_slice(&1i32.to_le_bytes());
+         v[o + 40..o + 48].copy_from_slice(&1.25f64.to_le_bytes());
++        v[o + 48..o + 52].copy_from_slice(&32_768i32.to_le_bytes());
+         write("cal_vertical.hex", &v);
+         let mut l = vec![0u8; size("cal_lsb.hex")];
+         l[96..104].copy_from_slice(&1e-4f64.to_le_bytes());
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index ff35314f..f014a37a 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -24,12 +24,14 @@
+ //!
+ //! **The state outlives one run.** `start` configures the first target and arms nothing; the shadows it leaves
+ //! (`Scope`, every word the sequence owns) go on with captures, looks at the readable-frame gate, reads, stops and
+-//! sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same operation `run` makes. `run` is
+-//! `start` (with census 4), one Single, the Run and the stop.
++//! sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same operation `run` makes, and with
++//! another offset or trigger level within the first target's limits (`Scope::set_offset`, `set_level`: the offset
++//! DAC's code and the level pairs from the same formulas as the start's). `run` is `start` (with census 4), one
++//! Single, the Run and the stop.
+ //!
+ //! **What OOS adds** (stop where stock carries on): the inputs are checked before the first write (the record's key
+-//! and selectors, the
+-//! gain, the coefficient, the mode-3 fields); a trigger that does not come within the limit stops the step, and so does
++//! and selectors, the gain, the coefficient and the offset DAC's codes at the offset limits, the mode-3 fields, the
++//! offset and level within the first target's limits); a trigger that does not come within the limit stops the step, and so does
+ //! a read that returns another size than the frames asked for. Right after the ADC channel-mode writes it reads every
+ //! ADC register but the OTP group twice (census 4, read only, `CENSUS`), so that the ADCs' state in this channel mode
+ //! can be compared with the stock system's in the same mode; a read without its valid bit stops the step. Nothing
+@@ -63,6 +65,9 @@ pub const BURST_POINTS: u32 = 32;
+ pub const MEMORY_BUDGET: u32 = 0x0200_0000;
+ /// The offset limit at 50 mV/div with input-gain selector 0 (the stock scale and offset limits), nV.
+ pub const OFFSET_LIMIT_NV: i64 = 1_000_000_000;
++/// The trigger level's limit around the screen's centre, tenths of a division: the MHO900 Programming Guide gives the
++/// edge trigger's level range on an analog channel as (-4.5 x scale - offset) to (4.5 x scale - offset).
++pub const LEVEL_LIMIT_TENTHS: i64 = 45;
+ /// The stored noise-rejection width with noise rejection off (the services' 0.3 divisions, as binary32).
+ pub const NOISE_OFF_DIV: f32 = 0.3;
+ /// The holdoff the services start with (8 ns), its type (4, the only one the driver writes) and the stored average
+@@ -287,7 +292,7 @@ pub const BANDWIDTH_AT: usize = 3 * 0x50 + 0x48;
+ /// whose key is not the grid's, a record off the path this module covers (input-gain selector 0, VGA 1: the zero
+ /// corrections' group read here), a selector out of its field, a gain that is not finite and positive or whose
+ /// effective gain overflows binary32, an offset-DAC coefficient that is 0 or not finite, a mode-3 field out of its
+-/// setter's range.
++/// setter's range, offset-DAC inputs that fail `OffsetDac::check`.
+ pub fn cal(vertical: &[u8], lsb: &[u8], zero: &[u8], bandwidth: &[u8], adc: &[u8], model: u32) -> Result<Cal, String> {
+     let selection = calfiles::select(model, false, CHANNEL, SCALE_NV).ok_or("no record for CH4 at 50 mV/div")?;
+     if selection.selector != SELECTOR {
+@@ -330,7 +335,9 @@ pub fn cal(vertical: &[u8], lsb: &[u8], zero: &[u8], bandwidth: &[u8], adc: &[u8
+         .and_then(|v| v.try_into().ok())
+         .ok_or("cal_afe_bandwidth.hex: the payload is too short")?;
+     let mode3 = start::mode_fields(adc, 3)?;
+-    Ok(Cal { selection, record, lsb, zero, bandwidth, mode3 })
++    let c = Cal { selection, record, lsb, zero, bandwidth, mode3 };
++    OffsetDac::of(&c).check().map_err(|e| format!("cal_vertical.hex and cal_lsb.hex: {}", e))?;
++    Ok(c)
+ }
+ 
+ // ---- vertical arithmetic (sample conversion)
+@@ -410,6 +417,86 @@ pub fn noise_delta(scale: i64, width: f32) -> i64 {
+     (scale as f32 * width) as i64
+ }
+ 
++/// The level words of the setting's edge with the waveform gain's effective gain `gain`: centred on the level plus the
++/// offset (the comparator compares codes, whose ground the offset moves), noise rejection off.
++pub fn levels(s: &Settings, gain: f64) -> (u32, u32) {
++    let centre = s.level_nv.wrapping_add(s.offset_nv);
++    level_words(centre, noise_delta(SCALE_NV, NOISE_OFF_DIV), SCALE_NV, gain)
++}
++
++/// The trigger level's range at the offset `offset_nv`, nV at the input: `LEVEL_LIMIT_TENTHS` of a division either
++/// side of the screen's centre, which is at minus the offset.
++pub fn level_limits(offset_nv: i64) -> (i64, i64) {
++    let half = SCALE_NV * LEVEL_LIMIT_TENTHS / 10;
++    (-half - offset_nv, half - offset_nv)
++}
++
++/// The setting within the first target's limits: the offset within ±`OFFSET_LIMIT_NV` (the stock limit at 50 mV/div,
++/// input-gain selector 0), the level within `level_limits` of that offset. Err names the limit (the setting's values,
++/// no unit data).
++pub fn check_settings(s: &Settings) -> Result<(), String> {
++    if s.offset_nv.unsigned_abs() > OFFSET_LIMIT_NV as u64 {
++        return Err(format!("the offset is beyond ±{} mV at 50 mV/div", OFFSET_LIMIT_NV / 1_000_000));
++    }
++    let (lo, hi) = level_limits(s.offset_nv);
++    if !(lo..=hi).contains(&s.level_nv) {
++        return Err(format!(
++            "the trigger level is outside {} to {} mV at the offset {} mV (4.5 divisions either side of the screen's \
++             centre)",
++            lo as f64 / 1e6,
++            hi as f64 / 1e6,
++            s.offset_nv as f64 / 1e6
++        ));
++    }
++    Ok(())
++}
++
++/// The front-end register of the offset DAC, written whole.
++pub const OFFSET_DAC: u8 = 0x28;
++
++/// The offset DAC's inputs from the unit's calibration (`Cal`): the record's key and zero code, the volts per count of
++/// CH4 at the record's input-gain selector. A process that goes on from a handed-over board composes its codes from
++/// them as the first acquisition does.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct OffsetDac {
++    pub key: i64,
++    pub zero: i32,
++    pub lsb: f64,
++}
++
++impl OffsetDac {
++    pub fn of(cal: &Cal) -> OffsetDac {
++        OffsetDac { key: cal.record.key, zero: cal.record.zero, lsb: cal.lsb }
++    }
++
++    /// The DAC code of `offset_nv` at the setting's scale (`offset_dac`).
++    pub fn code(&self, offset_nv: i64) -> u16 {
++        offset_dac(self.key, SCALE_NV, offset_nv, self.zero, self.lsb)
++    }
++
++    /// The inputs as the first target's calibration must give them: the record's key the setting's grid key (the
++    /// scale itself, so that the key ratio is 1), the zero code within the DAC's range, the coefficient finite and
++    /// nonzero, and the codes of the offset limits (±`OFFSET_LIMIT_NV`) inside the DAC's range before its clamp, so
++    /// that every offset within the limits has a code of its own. Err names the check, no value.
++    pub fn check(&self) -> Result<(), String> {
++        if self.key != SCALE_NV {
++            return Err("the offset DAC's record key is not the first target's scale".into());
++        }
++        if !(0..=0xffff).contains(&self.zero) {
++            return Err("the offset DAC's zero code is outside the DAC's range".into());
++        }
++        if !self.lsb.is_finite() || self.lsb == 0.0 {
++            return Err("the offset DAC's coefficient is 0 or not finite".into());
++        }
++        let limit = OFFSET_LIMIT_NV as f64 / 1e9;
++        let inside = |v: f64| (0.0..=65535.0).contains(&(f64::from(self.zero) - v / self.lsb));
++        if !inside(limit) || !inside(-limit) {
++            return Err("the offset DAC's codes at the offset limits fall outside the DAC's range".into());
++        }
++        Ok(())
++    }
++}
++
+ // ---- CH4's front end (the range application at 50 mV/div)
+ 
+ /// One operation of the front-end application: a whole-register write to CH4's chip, the bracket of 0x1000 bit 8, a
+@@ -1110,8 +1197,8 @@ pub struct Report {
+ 
+ /// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
+ /// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
+-/// from it with another capture, a stop or another sweep (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), in this
+-/// process or, handed over (`handover`), in another.
++/// from it with another capture, a stop, another sweep, offset or trigger level (`Scope::capture`, `gate`, `read`,
++/// `stop`, `sweep`, `set_offset`, `set_level`), in this process or, handed over (`handover`), in another.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Scope {
+     pub fpga: Fpga,
+@@ -1233,8 +1320,7 @@ impl<I: Io> Seq<'_, I> {
+     /// holdoff type 4 and time; the external hysteresis bit cleared; AUTO's enable for the sweep; its interval and
+     /// timeout.
+     fn trigger(&mut self, a: u32, b: u32, sweep: Sweep) {
+-        self.w(trig::LEVEL_A_CH4, a);
+-        self.w(trig::LEVEL_B_CH4, b);
++        self.levels(a, b);
+         self.w1004(self.s.s1004 | spu::TRIGGER_PEAK_RISING);
+         self.s.s201c &= !trig::EVENT;
+         self.w(trig::ENGINE_A, self.s.s201c);
+@@ -1271,6 +1357,12 @@ impl<I: Io> Seq<'_, I> {
+         self.auto(sweep);
+     }
+ 
++    /// CH4's level pairs, bank A then bank B (`level_words`), as the stock trigger service sets a level.
++    fn levels(&mut self, a: u32, b: u32) {
++        self.w(trig::LEVEL_A_CH4, a);
++        self.w(trig::LEVEL_B_CH4, b);
++    }
++
+     /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout.
+     fn auto(&mut self, sweep: Sweep) {
+         let enable = if sweep == Sweep::Auto { trig::AUTO_ENABLE } else { 0 };
+@@ -1652,6 +1744,41 @@ impl Scope {
+     pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep) {
+         self.with(io, |s| s.auto(sweep))
+     }
++
++    /// CH4's offset `s.offset_nv` on the configured first target, as the application ends: the DAC code
++    /// (`OffsetDac::code`) to CH4's `OFFSET_DAC` in a bracket of 0x1000 bit 8 of its own; then CH4's level pairs again
++    /// for `s.level_nv` (`levels`, with the waveform gain's effective gain `gain`), since their codes are composed from
++    /// the offset. Nothing is written when `s` is outside the first target's limits (`check_settings`) or bit 8 is
++    /// set. Call it with no capture armed: 0x1000 is the acquisition's word too. The DAC code, or Err with the reason:
++    /// after a failed DAC write the bracket is closed again (0x1000 as before the change) and no level is written, and
++    /// the caller stops the board.
++    pub fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
++        check_settings(s)?;
++        let code = dac.code(s.offset_nv);
++        let (a, b) = levels(s, gain);
++        self.with(io, |q| {
++            let before = q.s.fpga.s1000;
++            if let Err(e) = q.front_end(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])
++            {
++                if q.s.fpga.s1000 != before {
++                    q.w1000(before);
++                    return Err(format!("{}; the bracket closed again", e));
++                }
++                return Err(e);
++            }
++            q.levels(a, b);
++            Ok(code)
++        })
++    }
++
++    /// The trigger level `s.level_nv` at the offset `s.offset_nv`: CH4's level pairs (`levels`, with the effective gain
++    /// `gain`). Nothing is written when `s` is outside the first target's limits (`check_settings`). The words written.
++    pub fn set_level(&mut self, io: &mut impl Io, gain: f64, s: &Settings) -> Result<(u32, u32), String> {
++        check_settings(s)?;
++        let (a, b) = levels(s, gain);
++        self.with(io, |q| q.levels(a, b));
++        Ok((a, b))
++    }
+ }
+ 
+ fn configure_first_target<I: Io>(
+@@ -1664,13 +1791,10 @@ fn configure_first_target<I: Io>(
+     census: bool,
+ ) -> Result<View, String> {
+     let v = view()?;
+-    if settings.offset_nv.abs() > OFFSET_LIMIT_NV {
+-        return Err(format!("the offset is beyond ±{} mV at 50 mV/div", OFFSET_LIMIT_NV / 1_000_000));
+-    }
++    check_settings(settings)?;
+     let w = wpu(cal.record.gain);
+-    let dac = offset_dac(cal.record.key, SCALE_NV, settings.offset_nv, cal.record.zero, cal.lsb);
+-    let centre = settings.level_nv.wrapping_add(settings.offset_nv);
+-    let levels = level_words(centre, noise_delta(SCALE_NV, NOISE_OFF_DIV), SCALE_NV, w.effective);
++    let dac = OffsetDac::of(cal).code(settings.offset_nv);
++    let levels = levels(settings, w.effective);
+     seq.r.wpu = Some(w);
+     seq.r.dac = dac;
+     seq.r.levels = levels;
+@@ -2004,6 +2128,7 @@ mod tests {
+                 v[o + 8 + 4 * k..o + 12 + 4 * k].copy_from_slice(&x.to_le_bytes());
+             }
+             v[o + 40..o + 48].copy_from_slice(&gain.to_le_bytes());
++            v[o + 48..o + 52].copy_from_slice(&32_768i32.to_le_bytes());
+         };
+         put(&mut v, [0, 1, 1, 1, 0, 3, 0], 1.25, SCALE_NV);
+         let mut l = vec![0u8; f("cal_lsb.hex")];
+@@ -2024,6 +2149,13 @@ mod tests {
+         put(&mut w, [0, 1, 1, 1, 0, 9, 0], 1.25, SCALE_NV);
+         assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("outside its field"));
+         assert!(cal(&v, &[0u8; 192], &z, &b, &a, 17).unwrap_err().contains("coefficient is 0"));
++        let mut fine = l.clone();
++        fine[96..104].copy_from_slice(&1e-6f64.to_le_bytes());
++        let e = cal(&v, &fine, &z, &b, &a, 17).unwrap_err();
++        assert!(e.contains("codes at the offset limits fall outside") && !e.contains("1e-6"), "{}", e);
++        let mut w = v.clone();
++        w[o + 48..o + 52].copy_from_slice(&70_000i32.to_le_bytes());
++        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("zero code is outside"));
+         let mut a2 = a.clone();
+         a2[0x170..0x172].copy_from_slice(&100i16.to_le_bytes());
+         let e = cal(&v, &l, &z, &b, &a2, 17).unwrap_err();
+@@ -2101,6 +2233,8 @@ mod tests {
+         invalid_after: Option<usize>,
+         census_reads: usize,
+         mode3_done: bool,
++        /// a front-end write of this register fails
++        afe_fail: Option<u8>,
+     }
+ 
+     impl Bus for Board {
+@@ -2162,6 +2296,9 @@ mod tests {
+ 
+     impl Io for Board {
+         fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
++            if self.afe_fail == Some(reg) {
++                return Err("the bus did not answer".into());
++            }
+             self.afe.push((chip, reg, value));
+             self.log.push(('a', reg as u32, value as u32));
+             Ok(())
+@@ -2364,6 +2501,141 @@ mod tests {
+         assert_eq!(s2.s226c, 1);
+     }
+ 
++    /// The first target configured on `board` with `s`, nothing armed: the shadows and the board's events so far.
++    fn configured(board: &mut Board, s: &Settings) -> Scope {
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++        start(board, &test_cal(), s, &mut shadows, &mut fpga, &afe, &Overrides::default(), false).1.unwrap().0
++    }
++
++    // Break it catches: an offset change whose DAC code or level words differ from what a start with that setting
++    // writes, the DAC write outside its own bracket of 0x1000 bit 8 or with another bit of 0x1000 changed, the level
++    // pairs not rewritten after the offset (their codes hold it), another chip or register written, a level change
++    // writing more than the two pairs.
++    #[test]
++    fn the_offset_and_level_change_as_a_start_with_them_writes_them() {
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto };
++        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let mut want = Board::default();
++        configured(&mut want, &bench);
++        let dac = want.afe.iter().rev().find(|a| a.1 == 0x28).unwrap().2;
++        let pairs = (writes_to(&want, trig::LEVEL_A_CH4)[0], writes_to(&want, trig::LEVEL_B_CH4)[0]);
++        let mut board = Board::default();
++        let mut scope = configured(&mut board, &first);
++        let s1000 = scope.fpga.s1000;
++        let (n, afe) = (board.log.len(), board.afe.len());
++        let gain = wpu(test_cal().record.gain).effective;
++        let code = scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), gain, &bench).unwrap();
++        assert_eq!(code, dac);
++        let ev: Vec<(char, u32, u32)> = board.log[n..].to_vec();
++        assert_eq!(
++            ev,
++            [
++                ('w', 0x1000, s1000 | BRACKET),
++                ('a', 0x28, dac as u32),
++                ('w', 0x1000, s1000),
++                ('w', trig::LEVEL_A_CH4, pairs.0),
++                ('w', trig::LEVEL_B_CH4, pairs.1),
++            ]
++        );
++        assert_eq!(board.afe[afe..], [(CHANNEL, 0x28, dac)]);
++        assert_eq!(scope.fpga.s1000, s1000);
++        // the level alone: the two pairs, as a start at that level writes them
++        let level = Settings { level_nv: 100_000_000, ..bench };
++        let mut want = Board::default();
++        configured(&mut want, &level);
++        let n = board.log.len();
++        let words = scope.set_level(&mut board, gain, &level).unwrap();
++        let ev: Vec<(u32, u32)> = board.log[n..].iter().map(|x| (x.1, x.2)).collect();
++        assert_eq!(
++            ev,
++            [
++                (trig::LEVEL_A_CH4, writes_to(&want, trig::LEVEL_A_CH4)[0]),
++                (trig::LEVEL_B_CH4, writes_to(&want, trig::LEVEL_B_CH4)[0])
++            ]
++        );
++        assert_eq!(words, (ev[0].1, ev[1].1));
++        // back at the first target's offset: its DAC code again
++        let mut back = Board::default();
++        configured(&mut back, &first);
++        let zero = back.afe.iter().rev().find(|a| a.1 == 0x28).unwrap().2;
++        assert_eq!(scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), gain, &first).unwrap(), zero);
++    }
++
++    // Break it catches: the level words not centred on the level plus the offset (the comparator compares codes, whose
++    // ground the offset moves), the noise halves swapped or of another width, the gain not divided: worked words for
++    // CH4 at level 150 mV with the gain 1.25, before and after an offset of -150 mV alone.
++    #[test]
++    fn an_offset_alone_moves_the_level_words_by_its_codes() {
++        let at = |offset_nv| Settings { offset_nv, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let mut board = Board::default();
++        let mut scope = configured(&mut board, &at(0));
++        let first = (writes_to(&board, trig::LEVEL_A_CH4), writes_to(&board, trig::LEVEL_B_CH4));
++        // 32768 + 22500 / 1.25 = 50768 at the level, its noise halves (15000001 nV) at 48967 and 52568
++        assert_eq!(first, (vec![0xbf47_c650], vec![0xc650_cd58]));
++        let n = board.log.len();
++        scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &at(-150_000_000)).unwrap();
++        let w: Vec<(u32, u32)> =
++            board.log[n..].iter().filter(|x| x.1 != 0x1000 && x.0 == 'w').map(|x| (x.1, x.2)).collect();
++        // the level plus the offset is 0: 32768, the halves at 30967 and 34568
++        assert_eq!(w, [(trig::LEVEL_A_CH4, 0x78f7_8000), (trig::LEVEL_B_CH4, 0x8000_8708)]);
++    }
++
++    // Break it catches: a failed DAC write leaving 0x1000 bit 8 set (on the board or in the shadow the stop sequence
++    // composes from), the level pairs written after it, the error not passed on.
++    #[test]
++    fn a_failed_dac_write_closes_its_bracket_and_writes_no_level() {
++        let mut board = Board::default();
++        let mut scope = configured(&mut board, &Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto });
++        let s1000 = scope.fpga.s1000;
++        board.afe_fail = Some(OFFSET_DAC);
++        let n = board.log.len();
++        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let e = scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &bench).unwrap_err();
++        assert!(e.contains("register 0x28") && e.contains("the bracket closed again"), "{}", e);
++        assert_eq!(board.log[n..], [('w', 0x1000, s1000 | BRACKET), ('w', 0x1000, s1000)]);
++        assert_eq!(scope.fpga.s1000, s1000);
++    }
++
++    // Break it catches: the limits of another scale or a level range not around the screen's centre (minus the
++    // offset), a boundary value refused or one beyond it taken, a refused setting or an open bracket that writes.
++    #[test]
++    fn an_offset_or_level_beyond_the_limits_writes_nothing() {
++        assert_eq!(level_limits(0), (-225_000_000, 225_000_000));
++        assert_eq!(level_limits(-150_000_000), (-75_000_000, 375_000_000));
++        let s = |offset_nv, level_nv| Settings { offset_nv, level_nv, sweep: Sweep::Normal };
++        for ok in [s(1_000_000_000, -1_225_000_000), s(-1_000_000_000, 1_225_000_000), s(-150_000_000, -75_000_000)] {
++            assert!(check_settings(&ok).is_ok(), "{:?}", ok);
++        }
++        for (bad, why) in [
++            (s(1_000_000_001, -1_000_000_000), "offset is beyond ±1000 mV"),
++            (s(-1_000_000_001, 1_000_000_000), "offset is beyond ±1000 mV"),
++            (s(-150_000_000, 375_000_001), "outside -75 to 375 mV at the offset -150 mV"),
++            (s(0, -225_000_001), "outside -225 to 225 mV"),
++            (s(i64::MIN, 0), "offset is beyond"),
++            (s(0, i64::MIN), "outside -225 to 225 mV"),
++        ] {
++            assert!(check_settings(&bad).unwrap_err().contains(why), "{:?}", bad);
++            let mut board = Board::default();
++            let mut scope = configured(&mut board, &s(0, 0));
++            let n = (board.log.len(), board.afe.len());
++            assert!(scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &bad).is_err());
++            assert!(scope.set_level(&mut board, 1.25, &bad).is_err());
++            assert_eq!((board.log.len(), board.afe.len()), n, "nothing written");
++        }
++        let mut board = Board::default();
++        let mut scope = configured(&mut board, &s(0, 0));
++        scope.fpga.s1000 |= BRACKET;
++        let n = board.log.len();
++        let e = scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &s(0, 0)).unwrap_err();
++        assert!(e.contains("bit 8 is set"), "{}", e);
++        assert_eq!(board.log.len(), n);
++        // at the limits a made-up coefficient of 61 µV a count (2^-14 V) keeps the DAC code inside its range
++        let dac = OffsetDac { key: SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0 };
++        assert_eq!((dac.code(1_000_000_000), dac.code(-1_000_000_000)), (16_384, 49_152));
++    }
++
+     // Break it catches: a sweep bit of 0x4020 (7 or 11, which no stock write sets), the SCU's own auto trigger, the
+     // zone trigger or the mask's stop written, or the save bits lost, with either sweep.
+     #[test]

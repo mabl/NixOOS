@@ -1,0 +1,1104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 07:34:25 +0100
+Subject: [PATCH] SSH: an image for development lets in its own keys, in RAM
+ only
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Bringing up a board, the screen may show nothing and nobody can tap it,
+so SSH cannot be switched on from the scope. The existing ways to have
+SSH from the first start do not fit: an image default of remote.ssh and
+net.allow (/etc/oos/system.conf) loses to a card whose settings say
+otherwise, and oos-ui writes it into /oos/system.conf at its first save;
+keys built into the image reach a new SSH folder on the card only, and
+the folder, its password and host keys stay there.
+
+An image with /etc/oos-ssh/dev-access (one `net.allow` line of address
+prefixes) now has oos-ssh listen at every start, whatever remote.ssh,
+ssh.password and net.allow in the settings say, for the keys of the
+image's own /etc/oos-ssh/authorized_keys only: Dropbear reads that file,
+so no key added at run time logs in. oos-firewall opens TCP port 22 to
+the file's list alone, ahead of the rear USB port, the settings' list
+and this network; every other port keeps the settings' rules, so the
+image neither widens nor narrows who reaches the other services. A file
+of which no prefix is usable opens SSH to nobody. Host keys and password
+are made in /run/oos-ssh, also with the data partition there, so nothing
+of /oos/ssh is read or written and the card's own settings and keys are
+untouched. `oos-ssh stop` and oos-ui's ssh::apply(false) leave it on.
+oos-ui draws the SSH row of Remote services as the line "Developer
+SSH — image keys only" in place of the switch, which also marks an
+image that keeps the access, and Password login as "off: image keys
+only": the switches would show the card's settings, which say nothing
+about it. Show password, key import and removal change nothing and say
+why; the page lists the image's keys and the listener's state. The
+Firewall row names SSH's own list, the Network page's Other access line
+says "image keys only", a change of Allowed leaves SSH alone, mDNS
+announces SSH while it listens, and the banner (oos-info) names the
+access. Without a key file it does not start. boot/build-dev-image.sh writes the file from
+OOS_SSH_DEV_ALLOW, which needs OOS_SSH_AUTHORIZED_KEYS and takes
+address prefixes only, each one as the firewall takes it.
+
+Behaviour: an image built with OOS_SSH_DEV_ALLOW has SSH for its own
+keys from that list alone at every start, its host keys in RAM, shown
+as developer SSH; images without it as before.
+---
+ boot/build-dev-image.sh             |  18 ++++
+ changelog.d/ssh-developer-access.md |   6 ++
+ docs/network.md                     |   6 ++
+ docs/ssh.md                         |  39 +++++++
+ rootfs/initramfs/bin/oos-firewall   |  98 ++++++++++++------
+ rootfs/initramfs/bin/oos-info       |   7 +-
+ rootfs/initramfs/bin/oos-ssh        |  67 ++++++++----
+ rootfs/initramfs/etc/rcS            |   7 +-
+ tools/tests/test_dev_access.py      | 108 ++++++++++++++++++++
+ ui/src/main.rs                      |   3 +
+ ui/src/ui/menu_dialog.rs            |   2 +-
+ ui/src/ui/pages.rs                  |   5 +
+ ui/src/ui/remote.rs                 |  60 +++++++++--
+ ui/src/ui/ssh.rs                    | 153 ++++++++++++++++++++++++++--
+ ui/src/ui/wlan.rs                   |   3 +
+ ui/system/src/ssh.rs                |  60 ++++++++++-
+ 16 files changed, 570 insertions(+), 72 deletions(-)
+ create mode 100644 changelog.d/ssh-developer-access.md
+ create mode 100644 tools/tests/test_dev_access.py
+
+diff --git a/boot/build-dev-image.sh b/boot/build-dev-image.sh
+index bdde6449..e0eea697 100755
+--- a/boot/build-dev-image.sh
++++ b/boot/build-dev-image.sh
+@@ -93,6 +93,23 @@ rm -f "$ssh_seed/authorized_keys"
+ if [ -n "${OOS_SSH_AUTHORIZED_KEYS:-}" ]; then
+ 	python3 -I "$root/tools/ssh-keys.py" validate "$OOS_SSH_AUTHORIZED_KEYS" --out "$ssh_seed/authorized_keys"
+ fi
++# developer access (docs/ssh.md): OOS_SSH_DEV_ALLOW=<net.allow list> with OOS_SSH_AUTHORIZED_KEYS, SSH at every start
++# for those keys only, from that list, whatever the scope's settings. An image for development, never one passed on
++rm -f "$ssh_seed/dev-access"
++if [ -n "${OOS_SSH_DEV_ALLOW:-}" ]; then
++	[ -s "$ssh_seed/authorized_keys" ] || { echo "OOS_SSH_DEV_ALLOW needs OOS_SSH_AUTHORIZED_KEYS" >&2; exit 1; }
++	echo "net.allow = $OOS_SSH_DEV_ALLOW" > "$ssh_seed/dev-access"
++	# address prefixes only, each one as the firewall takes it (oos-firewall --dev-prefixes names what it leaves out)
++	dev_fw() {
++		OOS_DEV_ACCESS="$ssh_seed/dev-access" OOS_CONF_FILES=/dev/null sh "$root/rootfs/initramfs/bin/oos-firewall" \
++			--dev-prefixes
++	}
++	if [ -n "$(dev_fw 2>&1 >/dev/null)" ] || [ -z "$(dev_fw 2>/dev/null)" ]; then
++		rm -f "$ssh_seed/dev-access"
++		echo "OOS_SSH_DEV_ALLOW=$OOS_SSH_DEV_ALLOW: address prefixes (a.b.c.d/n, IPv6/n) only, each one usable" >&2
++		exit 1
++	fi
++fi
+ # an update with another device tree is tried by kexec_load with that tree (docs/update.md)
+ if dep_stale "$o/kexec" "$root/rootfs/build-kexec.sh" kexec-tools; then "$root/rootfs/build-kexec.sh"; fi
+ # System > Graphics = GPU: the helper oos-gpu and Mesa (gpu/README.md), again when gpu/build.sh, oos-gpu.c or the Mesa
+@@ -124,6 +141,7 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
+ 	if [ -s /wlan/ssh-seed/authorized_keys ]; then
+ 		mkdir -p $r/etc/oos-ssh; cp /wlan/ssh-seed/authorized_keys $r/etc/oos-ssh/authorized_keys
+ 		chmod 700 $r/etc/oos-ssh; chmod 600 $r/etc/oos-ssh/authorized_keys
++		if [ -s /wlan/ssh-seed/dev-access ]; then cp /wlan/ssh-seed/dev-access $r/etc/oos-ssh/dev-access; chmod 600 $r/etc/oos-ssh/dev-access; fi
+ 	fi
+ 	mkdir -p $r/etc/licenses; cp /wlan/busybox.COPYING $r/etc/licenses/busybox; cp /wlan/wpa_supplicant.COPYING $r/etc/licenses/wpa_supplicant; cp /wlan/e2fsck.COPYING $r/etc/licenses/e2fsck; cp /wlan/kexec.COPYING $r/etc/licenses/kexec-tools
+ 	for l in bluez dbus expat pcre2; do cp /wlan/$l.COPYING $r/etc/licenses/$l; done
+diff --git a/changelog.d/ssh-developer-access.md b/changelog.d/ssh-developer-access.md
+new file mode 100644
+index 00000000..0e7b095e
+--- /dev/null
++++ b/changelog.d/ssh-developer-access.md
+@@ -0,0 +1,6 @@
++Added:
++
++- Developer access: an image built with `OOS_SSH_DEV_ALLOW` and `OOS_SSH_AUTHORIZED_KEYS` lets in SSH logins with those
++  keys only, from that list alone, at every start and whatever the scope's settings say, with its host keys in RAM;
++  Remote services shows the line `Developer SSH — image keys only` in place of the SSH switch. For bringing up a board
++  without its screen; never for an image passed on ([SSH](docs/ssh.md)).
+diff --git a/docs/network.md b/docs/network.md
+index d23d7888..3d5ebacf 100644
+--- a/docs/network.md
++++ b/docs/network.md
+@@ -393,6 +393,12 @@ DHO804 unit image sets `remote.ssh = on` together with its `net.allow`, so that
+ a LAN that is already limited to one prefix, a random password is an acceptable first login, and it is what lets
+ `ssh-copy-id` add the first key.
+ 
++**Developer access.** An image built with `/etc/oos-ssh/dev-access` (a `net.allow` line of address prefixes) listens at
++every start for the keys of its own `/etc/oos-ssh/authorized_keys` only, whatever `remote.ssh`, `ssh.password` and
++`net.allow` say; the firewall opens port 22 to the file's list alone, ahead of its other rules, and keeps the settings'
++list for every other port; host keys and password are made in `/run/oos-ssh` in RAM ([ssh.md](ssh.md), Developer
++access).
++
+ **First start.** The scope makes, once, in `/oos/ssh` on the data partition (kept over updates and power-offs; without
+ the partition in `/run/oos-ssh`, made again at every start; not under `/tmp`, which everyone may write to, as
+ Dropbear takes no key below such a folder):
+diff --git a/docs/ssh.md b/docs/ssh.md
+index d959c1a3..936bae6d 100644
+--- a/docs/ssh.md
++++ b/docs/ssh.md
+@@ -39,6 +39,45 @@ refused) and puts it into the image as `/etc/oos-ssh/authorized_keys`. At its fi
+ new SSH folder (`/oos/ssh/authorized_keys`). An update never replaces the keys there, and a key removed from the folder
+ does not come back from the image.
+ 
++## Developer access
++
++For bringing up a board, where the screen may show nothing and nobody can tap it, an image can carry SSH access of
++its own:
++
++```
++OOS_SSH_AUTHORIZED_KEYS=/path/to/id_ed25519.pub OOS_SSH_DEV_ALLOW=192.0.2.0/24 boot/build-dev-image.sh
++```
++
++The image then has `/etc/oos-ssh/dev-access`, one line `net.allow = <the list>` of address prefixes (the build refuses
++anything else, `onlink6` too, and a list of which nothing is left). At every start, whatever the scope's settings say
++(`remote.ssh`, `ssh.password`, `net.allow`):
++
++- the firewall opens TCP port 22 to that list and to nobody else (loopback aside), ahead of its other rules, the rear
++  USB port and the settings' list included; every other port keeps the rules of the settings' `net.allow` as without
++  the file. A file of which no prefix is usable opens SSH to nobody and changes nothing else;
++- `oos-ssh` listens for the keys of the image's own `/etc/oos-ssh/authorized_keys` only: Dropbear reads that file, not
++  a copy, so a key written into the SSH folder (`ssh-copy-id`) does nothing. No password login. State
++  `on: developer access, keys only`; `off: developer access without a trusted key` without the file;
++- `oos-ssh stop` leaves it on: the image switches it on, not the settings;
++- System > Network > Remote services shows the line `Developer SSH — image keys only` in place of the SSH switch:
++  that row is also how to tell an image that keeps this access. Firewall reads `on: this network; SSH: developer list`
++  (`on; SSH: developer list` with a list of the settings), and a change of Allowed leaves SSH alone. On the SSH page
++  Password login is the line `off: image keys only`; Show password, Import keys from USB and Remove a key change
++  nothing and say why; State shows the listener, List keys the image's keys (read-only). System > Network names
++  `SSH 22 (image keys only)` under Other access, the banner on the panel and the serial console names developer
++  access, and mDNS announces SSH while it listens.
++
++Host keys and the password are made in `/run/oos-ssh` in RAM, also with the data partition there: new host keys at
++every start, and nothing of `/oos/ssh` is read or written, so the card's own SSH settings and keys are as they were
++when another image starts. Connect without keeping the host key:
++
++```
++ssh -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no root@<address> dmesg
++```
++
++The image holds a key that opens a root shell to anyone with its private half from the list: a development image,
++never passed on. Installed on a scope, it keeps the access until another image replaces it.
++
+ ## Keys written to a card on a computer
+ 
+ With the scope's data partition mounted on a computer:
+diff --git a/rootfs/initramfs/bin/oos-firewall b/rootfs/initramfs/bin/oos-firewall
+index b0188f19..212ff3b3 100755
+--- a/rootfs/initramfs/bin/oos-firewall
++++ b/rootfs/initramfs/bin/oos-firewall
+@@ -22,9 +22,14 @@
+ #   oos-firewall reload      oos-ui after a change of `net.allow` (Remote services > Allowed): the watcher of the old
+ #                            list stopped, the list applied, a watcher started as rcS starts it. Without a list the
+ #                            scope is left as a start without one leaves it: this network only, with its watcher
+-#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES; OOS_ROUTES4, OOS_ROUTES6 = a file
+-#                            in place of `ip -4 route show`, `ip -6 route show`)
++#   oos-firewall --print     print the ruleset only (host tests: OOS_CONF_FILES, OOS_DEV_ACCESS; OOS_ROUTES4,
++#                            OOS_ROUTES6 = a file in place of `ip -4 route show`, `ip -6 route show`)
+ #   oos-firewall --prefixes  print the prefixes on the link only, IPv4 then IPv6
++#   oos-firewall --dev-prefixes  developer access: the prefixes of its list that SSH is open to (oos-ssh)
++# Developer access (oos-ssh, docs/ssh.md): an image with /etc/oos-ssh/dev-access has TCP port 22 open to the address
++# prefixes of that file's `net.allow` and to nobody else (loopback aside), ahead of every other rule; every other port
++# keeps the rules of the settings' list.
++dev=${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}
+ allow=$("$(dirname "$0")/oos-conf" net.allow)
+ usb=$("$(dirname "$0")/oos-gadget" prefix 2>/dev/null)
+ log() { echo "oos-firewall: $*" >&2; [ ! -w /dev/kmsg ] || echo "oos-firewall: $*" > /dev/kmsg; }
+@@ -49,6 +54,52 @@ prefixes4() {
+ 			print $1
+ 		}' | sort -u
+ }
++octet() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -le 255 ]; }
++# IPv6: groups of 1 to 4 hex digits, eight of them or fewer with one `::` (`2001:db8:::1` made nft refuse everything)
++v6ok() {
++	echo "$1" | awk -F: '{
++		d = gsub(/::/, "&"); if (d > 1 || $0 ~ /:::/) exit 1
++		n = 0
++		for (i = 1; i <= NF; i++) { if ($i == "") continue; if ($i !~ /^[0-9A-Fa-f]+$/ || length($i) > 4) exit 1; n++ }
++		if (d ? n > 7 : n != 8) exit 1
++	}'
++}
++# parse LIST: the usable words of a net.allow list into v4 and v6 (nft lists), on6 (`onlink6` named) and bad (left out)
++parse() {
++	v4=; v6=; on6=; bad=
++	for w in $(echo "$1" | tr ',' ' '); do
++		# `a/` with nothing after the slash is no prefix length (nft refused the ruleset for it)
++		a=${w%%/*}; n=; case "$w" in */*) n=${w#*/}; [ -n "$n" ] || n=none;; esac
++		case "$a" in
++		onlink6) on6=1;;
++		*:*)
++			if v6ok "$a" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 128 ]; }; }; then
++				v6="$v6${v6:+, }$w"
++			else bad="$bad $w"; fi;;
++		*)
++			IFS=. read -r o1 o2 o3 o4 rest <<-X
++			$a
++			X
++			if [ -z "$rest" ] && octet "$o1" && octet "$o2" && octet "$o3" && octet "$o4" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 32 ]; }; }; then
++				v4="$v4${v4:+, }$w"
++			else bad="$bad $w"; fi;;
++		esac
++	done
++}
++d4=; d6=; dbad=; devon=
++if [ -f "$dev" ]; then
++	devon=1
++	parse "$(OOS_CONF_FILES=$dev "$(dirname "$0")/oos-conf" net.allow)"
++	# address prefixes only: `onlink6` would take this network's set, which follows the settings' list
++	[ -n "$on6" ] && bad="$bad onlink6"
++	d4=$v4 d6=$v6 dbad=$bad
++fi
++dlist="$d4${d4:+${d6:+, }}$d6"
++if [ "${1:-}" = --dev-prefixes ]; then
++	[ -n "$dbad" ] && echo "oos-firewall: developer access: net.allow: left out:$dbad" >&2
++	[ -n "$dlist" ] && echo "$dlist"
++	exit 0
++fi
+ if [ "${1:-}" = --prefixes ]; then prefixes4; prefixes; exit 0; fi
+ if [ "${1:-}" = reload ]; then
+ 	# the watcher knows the list it started with only; a pid of another program is left alone
+@@ -60,39 +111,14 @@ if [ "${1:-}" = reload ]; then
+ 	(setsid "$0" watch < /dev/null > /dev/null &)
+ 	exit $r
+ fi
+-v4=; v6=; bad=; on4=; on6=
++parse "$allow"
++on4=
+ # no list: this network only (link-local and the prefixes on the link), not every address
+ [ -z "$allow" ] && v4=169.254.0.0/16 v6=fe80::/10 on4=1 on6=1
+-octet() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "$1" -le 255 ]; }
+-# IPv6: groups of 1 to 4 hex digits, eight of them or fewer with one `::` (`2001:db8:::1` made nft refuse everything)
+-v6ok() {
+-	echo "$1" | awk -F: '{
+-		d = gsub(/::/, "&"); if (d > 1 || $0 ~ /:::/) exit 1
+-		n = 0
+-		for (i = 1; i <= NF; i++) { if ($i == "") continue; if ($i !~ /^[0-9A-Fa-f]+$/ || length($i) > 4) exit 1; n++ }
+-		if (d ? n > 7 : n != 8) exit 1
+-	}'
+-}
+-for w in $(echo "$allow" | tr ',' ' '); do
+-	# `a/` with nothing after the slash is no prefix length (nft refused the ruleset for it)
+-	a=${w%%/*}; n=; case "$w" in */*) n=${w#*/}; [ -n "$n" ] || n=none;; esac
+-	case "$a" in
+-	onlink6) on6=1;;
+-	*:*)
+-		if v6ok "$a" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 128 ]; }; }; then
+-			v6="$v6${v6:+, }$w"
+-		else bad="$bad $w"; fi;;
+-	*)
+-		IFS=. read -r o1 o2 o3 o4 rest <<-X
+-		$a
+-		X
+-		if [ -z "$rest" ] && octet "$o1" && octet "$o2" && octet "$o3" && octet "$o4" && { [ -z "$n" ] || { echo "$n" | grep -Eq '^[0-9]+$' && [ "$n" -le 32 ]; }; }; then
+-			v4="$v4${v4:+, }$w"
+-		else bad="$bad $w"; fi;;
+-	esac
+-done
+ [ -n "$bad" ] && log "net.allow: left out:$bad"
+ [ -z "$v4$v6$on6" ] && log "net.allow names nothing usable: inbound closed except loopback"
++[ -n "$dbad" ] && log "developer access: net.allow: left out:$dbad"
++[ -n "$devon" ] && [ -z "$dlist" ] && log "developer access: net.allow names nothing usable: SSH closed"
+ # the prefixes as an nft list, `a/64, b/56`
+ list() { echo $1 | sed 's/ /, /g'; }
+ p4=; p6=
+@@ -119,6 +145,13 @@ rules() {
+ 	echo "		iif lo accept"
+ 	echo "		ct state established,related accept"
+ 	echo "		ct state invalid drop"
++	if [ -n "$devon" ]; then
++		# developer access: SSH from the image's list only, before the rear USB port, the settings' list and this
++		# network, which admit every other port as without it; loopback (above) stays open
++		[ -n "$d4" ] && echo "		tcp dport 22 ip saddr { $d4 } accept"
++		[ -n "$d6" ] && echo "		tcp dport 22 ip6 saddr { $d6 } accept"
++		echo "		tcp dport 22 drop"
++	fi
+ 	echo "		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } ip6 hoplimit 255 accept"
+ 	# the DHCP client before it has an address (udhcpc reads on a raw socket, this is for its later renewals)
+ 	echo "		udp sport 67 udp dport 68 accept"
+@@ -178,10 +211,11 @@ if /bin/nft -f /tmp/oos-firewall.nft; then
+ 		rm -f $PFX
+ 	fi
+ 	log "inbound only from ${what}${on6log}"
++	if [ -n "$devon" ]; then log "SSH (developer access) only from ${dlist:-nobody}"; fi
+ else
+ 	# closed rather than open: loopback only, as for a list of which nothing parses
+ 	log "nft refused the ruleset (/tmp/oos-firewall.nft): inbound closed except loopback"
+-	v4=; v6=; on4=; on6=
++	v4=; v6=; on4=; on6=; d4=; d6=
+ 	rules > /tmp/oos-firewall-closed.nft
+ 	/bin/nft -f /tmp/oos-firewall-closed.nft || log "nft refused the closed ruleset too: NO firewall"
+ 	exit 1
+diff --git a/rootfs/initramfs/bin/oos-info b/rootfs/initramfs/bin/oos-info
+index 95f3b9f2..b36d08c2 100755
+--- a/rootfs/initramfs/bin/oos-info
++++ b/rootfs/initramfs/bin/oos-info
+@@ -6,7 +6,12 @@ echo "build:   $(cat /etc/oos-build)"
+ echo "kernel:  $(uname -r)"
+ echo "model:   $(tr -d '\000' < /proc/device-tree/model)"
+ echo "eth0:    $(ip -4 addr show eth0 2>/dev/null | awk '/inet /{print $2}')"
+-echo "access:  ssh root@<ip>   (password or key, once on: System > Network > Remote services)"
++# developer access (oos-ssh, docs/ssh.md): on at every start, the image's keys only, from the image's list
++if [ -f "${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}" ]; then
++	echo "access:  ssh root@<ip>   (developer access: image keys only, from the image's list)"
++else
++	echo "access:  ssh root@<ip>   (password or key, once on: System > Network > Remote services)"
++fi
+ echo "stock:   power-cycle (boot magic restored at start)"
+ echo "again:   oos-boot-oos-again && reboot"
+ echo "update:  oos-update status   (install: http://<ip>:8080/update)"
+diff --git a/rootfs/initramfs/bin/oos-ssh b/rootfs/initramfs/bin/oos-ssh
+index bc0acf94..b7dec9f8 100755
+--- a/rootfs/initramfs/bin/oos-ssh
++++ b/rootfs/initramfs/bin/oos-ssh
+@@ -14,10 +14,18 @@
+ # who may connect and the firewall (oos-firewall) is loaded: port 22 never opens to anyone else. Password login is
+ # only switched off while at least one trusted key is there, so a key file emptied by hand cannot lock root out.
+ # One line of state for System > Network > Remote services > SSH settings in /tmp/oos-ssh.state.
++# Developer access (docs/ssh.md): an image built for development carries /etc/oos-ssh/dev-access, a `net.allow` line.
++# SSH then listens at every start, whatever `remote.ssh` and `ssh.password` say, for the keys of the image's own
++# /etc/oos-ssh/authorized_keys only (Dropbear reads that file, nothing in RAM adds a key), from that list (oos-firewall
++# opens port 22 to it alone); `stop` leaves it on. Host keys and password are made in /run/oos-ssh: nothing of the
++# card's SSH folder is read or written.
+ bin=$(dirname "$0")
+ conf() { "$bin/oos-conf" "$@"; }
++dev=${OOS_DEV_ACCESS:-/etc/oos-ssh/dev-access}
++[ -f "$dev" ] || dev=
++image_keys=/etc/oos-ssh
+ if [ -n "${OOS_SSH_DIR:-}" ]; then dir=$OOS_SSH_DIR
+-elif [ -d /oos/setups ]; then dir=/oos/ssh
++elif [ -d /oos/setups ] && [ -z "$dev" ]; then dir=/oos/ssh
+ else dir=/run/oos-ssh; fi
+ state_file=${OOS_SSH_STATE:-/tmp/oos-ssh.state}
+ pidfile=/run/dropbear.pid
+@@ -62,11 +70,14 @@ prepare() {
+ 		[ -s "$k.pub" ] || "$bin/dropbearkey" -y -f "$k" 2>/dev/null | grep -E '^(ssh-|ecdsa-)' > "$k.pub"
+ 	done
+ 	# a new folder takes the keys built into the image (OOS_SSH_AUTHORIZED_KEYS, tools/ssh-keys.py validate); an image
+-	# update never replaces the keys there, and a key deleted from the folder does not come back
+-	if [ ! -f "$dir/authorized_keys" ]; then
+-		if [ -s /etc/oos-ssh/authorized_keys ]; then cp /etc/oos-ssh/authorized_keys "$dir/authorized_keys"; else : > "$dir/authorized_keys"; fi
++	# update never replaces the keys there, and a key deleted from the folder does not come back. Developer access
++	# reads the image's file itself
++	if [ -z "$dev" ]; then
++		if [ ! -f "$dir/authorized_keys" ]; then
++			if [ -s $image_keys/authorized_keys ]; then cp $image_keys/authorized_keys "$dir/authorized_keys"; else : > "$dir/authorized_keys"; fi
++		fi
++		chmod 600 "$dir/authorized_keys"
+ 	fi
+-	chmod 600 "$dir/authorized_keys"
+ 	sync
+ 	# root only, in RAM: the image has no user database of its own. The serial console's shell asks for nothing.
+ 	hash=$(mkpasswd -m sha512 -P 0 < "$dir/password") && [ -n "$hash" ] || { log "no password hash"; return 1; }
+@@ -75,7 +86,8 @@ prepare() {
+ 	echo "root:x:0:" > /etc/group
+ 	echo "/bin/sh" > /etc/shells
+ 	(umask 077; echo "root:$hash::0:99999:7:::" > /etc/shadow)
+-	# `ssh-copy-id` writes ~/.ssh/authorized_keys: the same file Dropbear reads (-D)
++	# `ssh-copy-id` writes ~/.ssh/authorized_keys: the same file Dropbear reads (-D); with developer access Dropbear
++	# reads the image's, and a key written here does nothing
+ 	mkdir -p /root
+ 	[ -L /root/.ssh ] || [ ! -e /root/.ssh ] && ln -sfn "$dir" /root/.ssh
+ 	return 0
+@@ -83,11 +95,21 @@ prepare() {
+ 
+ start() {
+ 	listener > /dev/null && { log "already listening"; return 0; }
+-	case "$(conf remote.ssh off)" in
+-	on|true|1) ;;
+-	*) state "off"; return 0;;
+-	esac
+-	[ -n "$(conf net.allow)" ] || { state "off: needs net.allow"; return 0; }
++	if [ -n "$dev" ]; then
++		# what the firewall opens port 22 to: the address prefixes of the file's list that parse
++		allow=$("$bin/oos-firewall" --dev-prefixes 2>/dev/null)
++		[ -n "$allow" ] || { state "off: developer access, net.allow names nothing usable"; return 0; }
++		keydir=$image_keys
++		[ -f $keydir/authorized_keys ] && [ ! -L $keydir/authorized_keys ] || { state "off: developer access without a trusted key"; return 1; }
++	else
++		case "$(conf remote.ssh off)" in
++		on|true|1) ;;
++		*) state "off"; return 0;;
++		esac
++		allow=$(conf net.allow)
++		keydir=$dir
++	fi
++	[ -n "$allow" ] || { state "off: needs net.allow"; return 0; }
+ 	"$bin/nft" list table inet oos_fw > /dev/null 2>&1 || { state "off: firewall not loaded"; return 1; }
+ 	prepare || { state "off: failed, see /tmp/oos-ssh.log"; return 1; }
+ 	# `net.ipv6 = off` (the default): IPv4 only, as the web remote, SCPI and VXI-11 (docs/network.md 8); a bare
+@@ -97,15 +119,22 @@ start() {
+ 	on) port=22;;
+ 	*) port=0.0.0.0:22;;
+ 	esac
+-	set -- -F -E -p "$port" -P $pidfile -D "$dir" -r "$dir/dropbear_ed25519_host_key" -r "$dir/dropbear_ecdsa_host_key"
++	set -- -F -E -p "$port" -P $pidfile -D "$keydir" -r "$dir/dropbear_ed25519_host_key" -r "$dir/dropbear_ecdsa_host_key"
+ 	# lines that carry a key of a type Dropbear takes (a comment or a stray line is no way in)
+-	keys=$(grep -cE '^([^#].*[[:space:]])?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+AAAA' "$dir/authorized_keys")
++	keys=$(grep -cE '^([^#].*[[:space:]])?(ssh-ed25519|ecdsa-sha2-nistp(256|384|521)|ssh-rsa|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+AAAA' "$keydir/authorized_keys")
+ 	how="password and keys"
+-	case "$(conf ssh.password on)" in
+-	off|false|0)
+-		if [ "$keys" -gt 0 ]; then set -- "$@" -s; how="keys only"
+-		else how="password kept, no key"; fi;;
+-	esac
++	if [ -n "$dev" ]; then
++		# nobody can see the password of a folder in RAM: without a key nobody could log in. Dropbear checks the file
++		# and every folder up to / (root's, not writable by others) itself
++		[ "$keys" -gt 0 ] || { state "off: developer access without a trusted key"; return 1; }
++		set -- "$@" -s; how="developer access, keys only"
++	else
++		case "$(conf ssh.password on)" in
++		off|false|0)
++			if [ "$keys" -gt 0 ]; then set -- "$@" -s; how="keys only"
++			else how="password kept, no key"; fi;;
++		esac
++	fi
+ 	setsid "$bin/dropbear" "$@" < /dev/null >> /tmp/oos-ssh.log 2>&1 &
+ 	n=0
+ 	until listener > /dev/null; do
+@@ -120,6 +149,8 @@ case "${1:-}" in
+ start) start;;
+ restart) stop_listener; start;;
+ stop)
++	# the image switches developer access on, not the settings: oos-ui's switch has nothing to stop
++	[ -n "$dev" ] && { log "developer access: not stopped (the image sets it)"; exit 0; }
+ 	stop_listener
+ 	for p in $(pidof dropbear); do kill "$p"; done
+ 	state "off";;
+diff --git a/rootfs/initramfs/etc/rcS b/rootfs/initramfs/etc/rcS
+index 548e2d8e..bffe6c76 100755
+--- a/rootfs/initramfs/etc/rcS
++++ b/rootfs/initramfs/etc/rcS
+@@ -94,9 +94,10 @@ ip link set eth0 up 2>/dev/null
+ 		rm -f /tmp/oos-net.fallback
+ 	fi
+ ) < /dev/null > /dev/null 2>&1 &
+-# 3) the remote shell: SSH (Dropbear, oos-ssh, docs/network.md 7; off unless remote.ssh = on and net.allow is set)
+-#    after the firewall, in the background: the first start makes the password and the host keys in /oos/ssh. There
+-#    is no telnet (ADR 0054); `remote.telnet` in an old /oos/system.conf is ignored
++# 3) the remote shell: SSH (Dropbear, oos-ssh, docs/network.md 7; off unless remote.ssh = on and net.allow is set, or
++#    the image has developer access, docs/ssh.md) after the firewall, in the background: the first start makes the
++#    password and the host keys in /oos/ssh. There is no telnet (ADR 0054); `remote.telnet` in an old
++#    /oos/system.conf is ignored
+ (setsid sh -c '/bin/oos-ssh start >> /tmp/oos-ssh.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+ # 3b) the rear USB port as a network link to one computer (oos-gadget, docs/usb-device.md; off unless usb.net = on),
+ #     after the firewall, in the background: it waits for the port's device controller
+diff --git a/tools/tests/test_dev_access.py b/tools/tests/test_dev_access.py
+new file mode 100644
+index 00000000..8571a0d0
+--- /dev/null
++++ b/tools/tests/test_dev_access.py
+@@ -0,0 +1,108 @@
++# Copyright (C) 2026 OOS contributors
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Developer access (docs/ssh.md): an image with /etc/oos-ssh/dev-access has the firewall (rootfs/initramfs/bin/
++oos-firewall) open TCP port 22 to that file's `net.allow` and to nobody else, ahead of the rear USB port, the settings'
++list and this network, while every other port keeps the rules of the settings' list; without the file the ruleset is
++the same as before. Offline, `oos-firewall --print` and `--dev-prefixes` on files in a temporary directory
++(OOS_CONF_FILES for the settings, OOS_DEV_ACCESS for the image's file, route tables of one network); the banner
++(rootfs/initramfs/bin/oos-info) with and without the file."""
++import os
++import subprocess
++import tempfile
++import unittest
++
++ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
++FIREWALL = os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-firewall")
++INFO = os.path.join(ROOT, "rootfs", "initramfs", "bin", "oos-info")
++
++
++class DevAccessFirewall(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.settings = self.write("system.conf", "net.allow = 198.51.100.0/24\n")
++        self.routes4 = self.write("routes4", "10.0.2.0/24 dev eth0 scope link\n")
++        self.routes6 = self.write("routes6", "2001:db8:1::/64 dev eth0 proto kernel\n")
++
++    def write(self, name, text):
++        path = os.path.join(self.tmp.name, name)
++        with open(path, "w") as f:
++            f.write(text)
++        return path
++
++    def run_fw(self, arg, settings, dev=None):
++        env = dict(os.environ, OOS_CONF_FILES=settings, OOS_ROUTES4=self.routes4, OOS_ROUTES6=self.routes6)
++        env["OOS_DEV_ACCESS"] = dev or os.path.join(self.tmp.name, "no-dev-access")
++        r = subprocess.run(["sh", FIREWALL, arg], env=env, capture_output=True, text=True)
++        self.assertEqual(r.returncode, 0, r.stderr)
++        return r.stdout
++
++    def chain(self, settings, dev=None):
++        return [line.strip() for line in self.run_fw("--print", settings, dev).splitlines()]
++
++    def test_ssh_from_the_image_list_alone_the_rest_as_the_settings_say(self):
++        dev = self.write("dev-access", "net.allow = 192.0.2.0/24 2001:db8:2::/48\n")
++        for settings in (self.settings, self.write("empty.conf", ""), self.write("usb.conf", "usb.net = on\n")):
++            with_dev = self.chain(settings, dev)
++            without = self.chain(settings)
++            self.assertFalse([line for line in without if "dport 22" in line], "no SSH rule without the file")
++            ssh = [line for line in with_dev if "dport 22" in line]
++            self.assertEqual(
++                ssh,
++                [
++                    "tcp dport 22 ip saddr { 192.0.2.0/24 } accept",
++                    "tcp dport 22 ip6 saddr { 2001:db8:2::/48 } accept",
++                    "tcp dport 22 drop",
++                ],
++            )
++            # every other rule as without the file: the settings' list, the USB port and this network for the other
++            # ports
++            self.assertEqual([line for line in with_dev if "dport 22" not in line], without)
++            # loopback first, then the SSH rules before any other accept
++            first_ssh = with_dev.index(ssh[0])
++            self.assertEqual(with_dev.index("iif lo accept"), first_ssh - 3)
++            later = with_dev[with_dev.index(ssh[-1]) + 1 :]
++            self.assertTrue([line for line in later if line.endswith("accept")])
++
++    def test_the_settings_list_does_not_open_ssh(self):
++        dev = self.write("dev-access", "net.allow = 192.0.2.7\n")
++        chain = self.chain(self.settings, dev)
++        self.assertIn("ip saddr { 198.51.100.0/24 } accept", chain)
++        self.assertLess(chain.index("tcp dport 22 drop"), chain.index("ip saddr { 198.51.100.0/24 } accept"))
++        usb = [line for line in chain if line.startswith('iifname "usb*" ip saddr')]
++        self.assertTrue(usb)
++        self.assertLess(chain.index("tcp dport 22 drop"), chain.index(usb[0]))
++
++    def test_prefixes_only_and_nothing_usable_closes_ssh(self):
++        dev = self.write("dev-access", "net.allow = 192.0.2.7 onlink6 192.0.2.0/ fd00::/8\n")
++        self.assertEqual(self.run_fw("--dev-prefixes", self.settings, dev).strip(), "192.0.2.7, fd00::/8")
++        none = self.write("none", "net.allow = onlink6 192.0.2.0/\n")
++        self.assertEqual(self.run_fw("--dev-prefixes", self.settings, none), "")
++        chain = self.chain(self.settings, none)
++        self.assertEqual([line for line in chain if "dport 22" in line], ["tcp dport 22 drop"])
++        self.assertIn("ip saddr { 198.51.100.0/24 } accept", chain)
++        self.assertEqual(self.run_fw("--dev-prefixes", self.settings), "", "no file: no list")
++
++
++class DevAccessBanner(unittest.TestCase):
++    """The banner on the panel and the serial console (rootfs/initramfs/bin/oos-info) names the access the image has."""
++
++    def access(self, dev):
++        r = subprocess.run(["sh", INFO], env=dict(os.environ, OOS_DEV_ACCESS=dev), capture_output=True, text=True)
++        self.assertEqual(r.returncode, 0, r.stderr)
++        return [line for line in r.stdout.splitlines() if line.startswith("access:")]
++
++    def test_the_banner_says_developer_access(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            dev = os.path.join(tmp, "dev-access")
++            self.assertEqual(len(self.access(dev)), 1)
++            self.assertIn("password or key", self.access(dev)[0])
++            with open(dev, "w") as f:
++                f.write("net.allow = 192.0.2.0/24\n")
++            self.assertEqual(
++                self.access(dev), ["access:  ssh root@<ip>   (developer access: image keys only, from the image's list)"]
++            )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/ui/src/main.rs b/ui/src/main.rs
+index 2d400606..61c9c746 100644
+--- a/ui/src/main.rs
++++ b/ui/src/main.rs
+@@ -750,6 +750,9 @@ fn restore_settings(ui: &mut Ui) {
+     // settings of the scope itself: NTP, time zone, Ethernet (/oos/system.conf)
+     ui.load_system(sysconf::default_path());
+     ui.set_ssh_dir(ssh::dir());
++    if ssh::dev_access() {
++        ui.set_ssh_dev(ssh::IMAGE_KEYS_DIR.into());
++    }
+ }
+ 
+ /// Applied after restoring settings and before the first acquisition step, also in host regressions.
+diff --git a/ui/src/ui/menu_dialog.rs b/ui/src/ui/menu_dialog.rs
+index 95410f2d..784fbc25 100644
+--- a/ui/src/ui/menu_dialog.rs
++++ b/ui/src/ui/menu_dialog.rs
+@@ -196,7 +196,7 @@ impl Ui {
+         }
+         let text = matches!(it, Item::MathExprI | Item::LogInfo | Item::CalStatus | Item::NetEth | Item::NetMac);
+         let text = text || matches!(it, Item::NetPorts | Item::NetWlan | Item::AcqAlias);
+-        if text || PARTS.iter().any(|p| p.text.is_some_and(|f| f(it))) {
++        if text || PARTS.iter().any(|p| p.text.is_some_and(|f| f(it))) || self.ssh_fixed(it) {
+             return Ctl::Text;
+         }
+         match Self::kind(it) {
+diff --git a/ui/src/ui/pages.rs b/ui/src/ui/pages.rs
+index 72bce5ec..4b810296 100644
+--- a/ui/src/ui/pages.rs
++++ b/ui/src/ui/pages.rs
+@@ -507,6 +507,11 @@ pub(super) const LAYOUTS: &[Layout] = &[
+         },
+         &[],
+     ),
++    // an image with developer access (docs/ssh.md): the SSH row and Password login as text, the Firewall row with
++    // SSH's own list, the Network page's Other access line
++    (MenuId::Remote, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
++    (MenuId::Ssh, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
++    (MenuId::Network, "developer SSH", |u| u.set_ssh_dev("/etc/oos-ssh".into()), &[]),
+ ];
+ 
+ /// One `MenuId` of every kind but `Pick`. The `match` makes a new variant a compile error here until it is listed.
+diff --git a/ui/src/ui/remote.rs b/ui/src/ui/remote.rs
+index af24471d..97e338bf 100644
+--- a/ui/src/ui/remote.rs
++++ b/ui/src/ui/remote.rs
+@@ -143,7 +143,7 @@ impl Ui {
+         add(s.remote_scpi, "_scpi-raw._tcp", scpi_port, &[]);
+         add(s.remote_vxi11, "_vxi-11._tcp", 111, &[]);
+         // SSH (docs/network.md 7): announced only while oos-ssh would listen (it needs `net.allow` as well)
+-        add(s.remote_ssh && crate::ssh::listens(), "_ssh._tcp", 22, &[]);
++        add(self.ssh_announced(crate::ssh::listens()), "_ssh._tcp", 22, &[]);
+         mdns::Config {
+             on: s.remote_mdns,
+             instance: mdns::instance_name(&p.caps.name, p.serial.as_deref(), &name),
+@@ -153,6 +153,12 @@ impl Ui {
+         }
+     }
+ 
++    /// Whether mDNS announces SSH, the listener's state being `listens`: while its switch is on, or with developer access
++    /// (docs/ssh.md), which listens whatever the switch saved on the card says.
++    fn ssh_announced(&self, listens: bool) -> bool {
++        (self.sys.remote_ssh || self.ssh_dev()) && listens
++    }
++
+     /// The name's row: `<name>.local` while mDNS is on (the one in use: `-2` after a conflict), else the name.
+     fn name_value(&self) -> String {
+         let st = mdns::status();
+@@ -301,7 +307,8 @@ impl Ui {
+     /// The firewall and SSH for the list `now`, on the thread of the runs: the scripts take a moment, the frame loop
+     /// does not wait. A change made while a run is out waits for its answer.
+     fn allow_run(&mut self, run: Runner, now: &str) {
+-        let steps = crate::remote::allow_steps(self.sys.remote_ssh, !now.is_empty());
++        // developer access: SSH follows the image's list, not this one; a restart would only end its sessions
++        let steps = crate::remote::allow_steps(self.sys.remote_ssh && !self.ssh_dev(), !now.is_empty());
+         self.remote.failed = false;
+         self.allow_submit((run, steps));
+     }
+@@ -413,16 +420,18 @@ impl Ui {
+         "\u{2026}".into()
+     }
+ 
+-    /// Firewall's row: the state in force, or the run of a change that has not answered yet or failed.
++    /// Firewall's row: the state in force, or the run of a change that has not answered yet or failed. With developer
++    /// access SSH has a list of its own, the image's (docs/ssh.md).
+     fn firewall_value(&self) -> String {
++        let on = if self.sys.net_allow().is_empty() { "on: this network" } else { "on" };
+         if self.allow_applying() {
+             "applying".into()
+         } else if self.remote.failed {
+             "failed: see the log".into()
+-        } else if self.sys.net_allow().is_empty() {
+-            "on: this network".into()
++        } else if self.ssh_dev() {
++            format!("{}; SSH: developer list", on)
+         } else {
+-            "on".into()
++            on.into()
+         }
+     }
+ 
+@@ -458,6 +467,7 @@ impl Ui {
+             Item::RemWeb => on_off(s.remote_web),
+             Item::RemScpi => on_off(s.remote_scpi),
+             Item::RemVxi => on_off(s.remote_vxi11),
++            Item::RemSsh if self.ssh_dev() => super::ssh::DEV_ROW.into(),
+             Item::RemSsh => on_off(s.remote_ssh),
+             Item::RemMdns => on_off(s.remote_mdns),
+             Item::RemName => self.name_value(),
+@@ -490,6 +500,10 @@ impl Ui {
+     }
+ 
+     pub(super) fn remote_adjust(&mut self, it: Item, d: i32) -> bool {
++        if it == Item::RemSsh && self.ssh_dev() {
++            self.toast(super::ssh::DEV_SET);
++            return true;
++        }
+         let s = &mut self.sys;
+         let (on, what) = match it {
+             Item::RemWeb => (&mut s.remote_web, "Web remote"),
+@@ -699,6 +713,40 @@ mod tests {
+         std::fs::remove_dir_all(&dir).unwrap();
+     }
+ 
++    // Break it catches: an image with developer access whose SSH listens but is not announced because the card's
++    // `remote.ssh` is off, or announced while it does not listen
++    #[test]
++    fn mdns_announces_developer_ssh_while_it_listens() {
++        let mut u = crate::ui::testkit::demo_ui();
++        assert!(!u.sys.remote_ssh);
++        assert!(!u.ssh_announced(true), "switched off: not announced");
++        u.sys.remote_ssh = true;
++        assert!(u.ssh_announced(true) && !u.ssh_announced(false));
++        u.sys.remote_ssh = false;
++        u.set_ssh_dev(std::env::temp_dir());
++        assert!(u.ssh_announced(true), "developer access listens whatever the switch saved");
++        assert!(!u.ssh_announced(false));
++    }
++
++    // Break it catches: a change of Allowed that restarts developer SSH (ending its sessions) or stops it, though it
++    // follows the image's list, not this one
++    #[test]
++    fn a_change_of_allowed_leaves_developer_ssh_alone() {
++        let mut u = crate::ui::testkit::demo_ui();
++        let (run, ran) = recorder(None);
++        u.set_allow_runner(run);
++        u.set_ssh_dev(std::env::temp_dir());
++        u.open_menu(MenuId::Remote);
++        for (ssh, list) in [(true, "192.0.2.0/24"), (true, ""), (false, "198.51.100.0/24"), (false, "")] {
++            u.sys.remote_ssh = ssh;
++            ran.lock().unwrap().clear();
++            assert!(u.allow_osk_done(list));
++            u.allow_wait();
++            assert_eq!(*ran.lock().unwrap(), vec!["/bin/oos-firewall reload >> /tmp/oos-net.log".to_string()]);
++        }
++        assert_eq!(u.value(Item::RemFirewall), "on: this network; SSH: developer list");
++    }
++
+     /// A runner that keeps what it was asked to run and fails `fail` (the scope's scripts are never run in a test).
+     fn recorder(fail: Option<&'static str>) -> (Runner, std::sync::Arc<Mutex<Vec<String>>>) {
+         let ran = std::sync::Arc::new(Mutex::new(Vec::new()));
+diff --git a/ui/src/ui/ssh.rs b/ui/src/ui/ssh.rs
+index 5f0a1c5f..853739e1 100644
+--- a/ui/src/ui/ssh.rs
++++ b/ui/src/ui/ssh.rs
+@@ -11,10 +11,21 @@ use crate::ssh::{self, Keys};
+ 
+ /// Keys listed in the dialog; the rest is counted.
+ const LIST_SHOWN: usize = 10;
++/// Developer access (docs/ssh.md): what the switches and the keys rows answer.
++pub(super) const DEV_SET: &str = "Developer SSH: on at every start, image keys only, set by the image";
++const DEV_KEYS: &str = "Developer SSH: the trusted keys are the image's, read-only";
++const DEV_PASS: &str = "Developer SSH: no password login, image keys only";
++/// The Remote services row of SSH with developer access, drawn as text (`ssh_fixed`): also the mark of an image that
++/// keeps it.
++pub(super) const DEV_ROW: &str = "Developer SSH \u{2014} image keys only";
++/// The Password login row with developer access, drawn as text.
++const DEV_PASSWORD_ROW: &str = "off: image keys only";
+ 
+ pub(super) struct SshUi {
+     /// the SSH folder; none in host tests and before `set_ssh_dir`
+     pub dir: Option<std::path::PathBuf>,
++    /// developer access (`set_ssh_dev`): the folder of the image's trusted keys, read only
++    pub dev_keys: Option<std::path::PathBuf>,
+     /// where the USB stick is mounted
+     pub stick: std::path::PathBuf,
+     pub keys: Vec<ssh::Key>,
+@@ -28,6 +39,7 @@ impl Default for SshUi {
+     fn default() -> Self {
+         SshUi {
+             dir: None,
++            dev_keys: None,
+             stick: "/mnt/usb".into(),
+             keys: Vec::new(),
+             state: String::new(),
+@@ -44,6 +56,23 @@ impl Ui {
+         self.ssh.read_at = None;
+     }
+ 
++    /// Developer access (main.rs, `ssh::dev_access`): SSH is on whatever the switches say, for the image's trusted keys
++    /// in `keys_dir` only, which the page lists and never changes.
++    pub fn set_ssh_dev(&mut self, keys_dir: std::path::PathBuf) {
++        self.ssh.dev_keys = Some(keys_dir);
++        self.ssh.read_at = None;
++    }
++
++    pub(super) fn ssh_dev(&self) -> bool {
++        self.ssh.dev_keys.is_some()
++    }
++
++    /// The rows of switches that developer access fixes (the SSH switch, Password login): drawn as a line of text, their
++    /// value (`menu_dialog::ctl`), not as the switch of the setting saved on the card, which says nothing about them.
++    pub(super) fn ssh_fixed(&self, it: Item) -> bool {
++        self.ssh_dev() && matches!(it, Item::RemSsh | Item::SshPassword)
++    }
++
+     /// Reads the keys, the state and the host key again once a second while one of the two pages is open: the script
+     /// changes the state, `ssh-copy-id` the keys. The network the scope is on for Allowed too (ui/remote.rs).
+     pub(super) fn ssh_poll(&mut self) {
+@@ -58,9 +87,10 @@ impl Ui {
+     fn ssh_read(&mut self) {
+         self.ssh.read_at = Some(self.now);
+         let Some(d) = self.ssh.dir.clone() else { return };
+-        match Keys::load(&d) {
++        let kd = self.ssh.dev_keys.clone().unwrap_or_else(|| d.clone());
++        match Keys::load(&kd) {
+             Ok(k) => self.ssh.keys = k.keys(),
+-            Err(e) => eprintln!("oos-ui: {}: {}", d.join(ssh::KEYS_FILE).display(), e),
++            Err(e) => eprintln!("oos-ui: {}: {}", kd.join(ssh::KEYS_FILE).display(), e),
+         }
+         self.ssh.state = ssh::state();
+         self.ssh.host_fp = ssh::host_fingerprint(&d);
+@@ -109,9 +139,10 @@ impl Ui {
+     pub(super) fn ssh_value(&self, it: Item) -> Option<String> {
+         let s = &self.ssh;
+         Some(match it {
+-            Item::SshState if !self.sys.remote_ssh => "off".into(),
++            Item::SshState if !self.sys.remote_ssh && !self.ssh_dev() => "off".into(),
+             Item::SshState if s.state.is_empty() => "not started".into(),
+             Item::SshState => s.state.clone(),
++            Item::SshPassword if self.ssh_dev() => DEV_PASSWORD_ROW.into(),
+             Item::SshPassword => on_off(self.sys.ssh_password),
+             Item::SshHostKey => {
+                 s.host_fp.as_ref().map_or("not made yet".into(), |f| format!("{}\u{2026}", &f[..f.len().min(19)]))
+@@ -136,6 +167,10 @@ impl Ui {
+         if it != Item::SshPassword {
+             return false;
+         }
++        if self.ssh_dev() {
++            self.toast(DEV_SET);
++            return true;
++        }
+         if self.sys.ssh_password {
+             if let Err(m) = ssh::password_off_allowed(self.ssh.keys.len()) {
+                 self.toast(m);
+@@ -150,6 +185,8 @@ impl Ui {
+ 
+     pub(super) fn ssh_activate(&mut self, it: Item) -> bool {
+         match it {
++            Item::SshImport | Item::SshRemove if self.ssh_dev() => self.toast(DEV_KEYS),
++            Item::SshShowPass if self.ssh_dev() => self.toast(DEV_PASS),
+             Item::SshShowPass => self.dialog = Some(self.ssh_password_lines()),
+             Item::SshKeyList => self.dialog = Some(self.ssh_key_lines()),
+             Item::SshImport => self.ssh_import(),
+@@ -193,7 +230,9 @@ impl Ui {
+ 
+     fn ssh_key_lines(&self) -> Vec<String> {
+         let mut d = vec!["Trusted keys".to_string()];
+-        if self.ssh.keys.is_empty() {
++        if self.ssh_dev() {
++            d.push("Built into the image (developer SSH), read-only".into());
++        } else if self.ssh.keys.is_empty() {
+             d.push("None. Import *.pub files from a USB stick,".into());
+             d.push("or use ssh-copy-id with the password".into());
+         }
+@@ -205,7 +244,7 @@ impl Ui {
+     }
+ 
+     fn ssh_import(&mut self) {
+-        let Some(dir) = self.ssh.dir.clone() else { return };
++        let Some(dir) = self.ssh.dir.clone().filter(|_| !self.ssh_dev()) else { return };
+         if !self.stick.mounted {
+             return self.toast("No USB stick in the front port");
+         }
+@@ -229,7 +268,7 @@ impl Ui {
+ 
+     /// A line of the remove picker.
+     pub(super) fn ssh_remove_pick(&mut self, k: usize) {
+-        let Some(dir) = self.ssh.dir.clone() else { return };
++        let Some(dir) = self.ssh.dir.clone().filter(|_| !self.ssh_dev()) else { return };
+         let mut keys = match Keys::load(&dir) {
+             Ok(k) => k,
+             Err(e) => return self.toast(&format!("Keys not read: {}", e)),
+@@ -332,6 +371,108 @@ mod tests {
+         std::fs::remove_dir_all(&d).unwrap();
+     }
+ 
++    /// An image with developer access: the image's keys in `image`, the card's settings with SSH off.
++    fn with_dev(name: &str) -> (Ui, std::path::PathBuf) {
++        let (mut u, d) = with_dir(name);
++        std::fs::create_dir_all(d.join("image")).unwrap();
++        std::fs::write(d.join("image").join("authorized_keys"), format!("{}\n", ED)).unwrap();
++        u.set_ssh_dev(d.join("image"));
++        u.sys.remote_ssh = false;
++        u.sys.ssh_password = true;
++        u.ssh_read();
++        (u, d)
++    }
++
++    // Break it catches: the panel saying SSH is off (the saved switch) while developer SSH listens, a switch that
++    // stops it, or keys imported into the folder in RAM while Dropbear reads the image's
++    #[test]
++    fn developer_ssh_is_shown_and_left_alone() {
++        let (mut u, d) = with_dev("dev");
++        assert_eq!(u.value(Item::RemSsh), DEV_ROW);
++        assert_ne!(u.value(Item::SshState), "off", "the listener's state, not the saved switch");
++        u.open_menu(MenuId::Remote);
++        u.adjust(Item::RemSsh, 1);
++        assert!(!u.sys.remote_ssh, "the switch changes nothing");
++        assert_eq!(u.toast.as_ref().unwrap().0, DEV_SET);
++        assert_eq!(u.value(Item::RemSsh), DEV_ROW);
++        u.open_menu(MenuId::Ssh);
++        assert_eq!(u.value(Item::SshPassword), "off: image keys only");
++        u.select_option(Item::SshPassword, "Off");
++        assert!(u.sys.ssh_password, "the card's setting stays as it is");
++        assert_eq!(u.value(Item::SshKeys), "1");
++        u.activate(Item::SshKeyList);
++        let lines = u.dialog.take().unwrap();
++        assert!(lines.iter().any(|l| l.contains("read-only")) && lines.iter().any(|l| l.contains("tester@host")));
++        u.activate(Item::SshShowPass);
++        assert!(u.dialog.is_none(), "no password to show: password login is off");
++        assert_eq!(u.toast.as_ref().unwrap().0, DEV_PASS);
++        u.stick.mounted = true;
++        std::fs::write(d.join("usb").join("other.pub"), ED.replace("tester@host", "other@host")).unwrap();
++        u.activate(Item::SshImport);
++        assert_eq!(u.toast.as_ref().unwrap().0, DEV_KEYS);
++        u.activate(Item::SshRemove);
++        assert_eq!(u.toast.as_ref().unwrap().0, DEV_KEYS);
++        assert!(u.pick.is_none());
++        assert!(!d.join("ssh").join("authorized_keys").exists(), "nothing written to the folder in RAM");
++        assert_eq!(std::fs::read_to_string(d.join("image").join("authorized_keys")).unwrap(), format!("{}\n", ED));
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++
++    /// Whether the screen shows, in the control of row `it` of the open menu, the line `text` and nothing else: the
++    /// menu rendered, against the same picture with that control cleared to the dialog's background and the line drawn
++    /// there as a text row draws it, in a font that fits the row.
++    fn drawn_as_text(u: &mut Ui, it: Item, text: &str) -> bool {
++        u.toast = None;
++        let mut cv = Canvas::new(W, H);
++        u.render(&mut cv);
++        let c = u.dlg_layout().unwrap().rows.iter().find(|r| r.it == it).unwrap().ctrl;
++        let f = u.text_row_font(c.w, text);
++        assert!(f.width(text) <= c.w, "{:?}: '{}' wider than its row", it, text);
++        let mut want = Canvas::new(W, H);
++        want.px = cv.px.clone();
++        want.fill(c, DLG_BG);
++        want.text_in(f, c, 1, text, TEXT);
++        let at = |y: i32, x: i32| (y * W + x) as usize;
++        (c.y..c.y + c.h).all(|y| (c.x..c.x + c.w).all(|x| cv.px[at(y, x)] == want.px[at(y, x)]))
++    }
++
++    fn ctl_of(u: &Ui, it: Item) -> Ctl {
++        u.dlg_layout().unwrap().rows.iter().find(|r| r.it == it).unwrap().ctl.clone()
++    }
++
++    // Break it catches: the SSH row drawn as the switch of the saved `remote.ssh` (Off) while developer SSH listens,
++    // its marker only in a value nobody sees (found on a unit); Password login drawn as a switch; the Firewall row and
++    // the Network page's Other access line saying nothing of SSH's own list and keys
++    #[test]
++    fn developer_ssh_rows_are_drawn_as_their_text() {
++        let (mut u, d) = with_dir("drawn-switch");
++        u.open_menu(MenuId::Remote);
++        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Switch(true)), "without developer access: the switch");
++        u.sys.remote_ssh = false;
++        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Switch(false)));
++        assert!(!drawn_as_text(&mut u, Item::RemSsh, "Off"), "the check tells a switch from a line of text");
++        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on: this network"));
++        std::fs::remove_dir_all(&d).unwrap();
++
++        let (mut u, d) = with_dev("drawn");
++        u.open_menu(MenuId::Remote);
++        assert!(matches!(ctl_of(&u, Item::RemSsh), Ctl::Text));
++        assert!(drawn_as_text(&mut u, Item::RemSsh, DEV_ROW));
++        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on: this network; SSH: developer list"));
++        u.sys.set_net_allow(Some("192.0.2.0/24"));
++        assert!(drawn_as_text(&mut u, Item::RemFirewall, "on; SSH: developer list"));
++        // a tap on the row changes nothing
++        let c = u.dlg_layout().unwrap().rows.iter().find(|r| r.it == Item::RemSsh).unwrap().ctrl;
++        u.tap(c.x + c.w / 2, c.y + c.h / 2);
++        assert!(!u.sys.remote_ssh);
++        u.open_menu(MenuId::Ssh);
++        assert!(matches!(ctl_of(&u, Item::SshPassword), Ctl::Text));
++        assert!(drawn_as_text(&mut u, Item::SshPassword, DEV_PASSWORD_ROW));
++        u.open_menu(MenuId::Network);
++        assert!(drawn_as_text(&mut u, Item::NetPorts, "SCPI 5555, VXI-11, SSH 22 (image keys only)"));
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++
+     #[test]
+     fn the_page_has_two_columns_of_four() {
+         let (u, d) = with_dir("layout");
+diff --git a/ui/src/ui/wlan.rs b/ui/src/ui/wlan.rs
+index cd246e8f..6e3a0089 100644
+--- a/ui/src/ui/wlan.rs
++++ b/ui/src/ui/wlan.rs
+@@ -437,6 +437,9 @@ impl Ui {
+             Item::NetWeb if !self.sys.remote_web => "off".into(),
+             Item::NetWeb if self.net.addr.is_empty() => "not connected".into(),
+             Item::NetWeb => format!("http://{}:8080", self.net.addr),
++            // developer access (docs/ssh.md): no password login, the keys of the image alone; shorter than the line
++            // it replaces, so it fits where that one does
++            Item::NetPorts if self.ssh_dev() => "SCPI 5555, VXI-11, SSH 22 (image keys only)".into(),
+             Item::NetPorts => "SCPI 5555, VXI-11, SSH 22 (password or key)".into(),
+             _ => {
+                 let l = &self.wlan.link;
+diff --git a/ui/system/src/ssh.rs b/ui/system/src/ssh.rs
+index cc501051..769515e8 100644
+--- a/ui/system/src/ssh.rs
++++ b/ui/system/src/ssh.rs
+@@ -34,10 +34,27 @@ const TYPES: [(&str, &str); 7] = [
+     ("sk-ecdsa-sha2-nistp256@openssh.com", "ecdsa-sk"),
+ ];
+ 
+-/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`), else in RAM under /run, not
+-/// /tmp: Dropbear takes no key below a folder that others may write to, and /tmp is such a folder (1777).
++/// An image built for development has it (docs/ssh.md, Developer access): `/bin/oos-ssh` then keeps the SSH folder in
++/// RAM, also with the data partition there, lets in the image's keys only (`IMAGE_KEYS_DIR`) and stays on.
++pub const DEV_ACCESS: &str = "/etc/oos-ssh/dev-access";
++/// The folder of the image's trusted keys (`authorized_keys`), which Dropbear reads in developer access: part of the
++/// image, never written.
++pub const IMAGE_KEYS_DIR: &str = "/etc/oos-ssh";
++
++/// Whether the image has developer access (`DEV_ACCESS`).
++pub fn dev_access() -> bool {
++    Path::new(DEV_ACCESS).is_file()
++}
++
++/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`) and the image has no developer
++/// access (`DEV_ACCESS`), else in RAM under /run, not /tmp: Dropbear takes no key below a folder that others may write
++/// to, and /tmp is such a folder (1777).
+ pub fn dir() -> PathBuf {
+-    if crate::sysconf::data_partition() {
++    dir_of(crate::sysconf::data_partition(), dev_access())
++}
++
++fn dir_of(data_partition: bool, dev_access: bool) -> PathBuf {
++    if data_partition && !dev_access {
+         "/oos/ssh".into()
+     } else {
+         "/run/oos-ssh".into()
+@@ -329,14 +346,27 @@ pub fn listens() -> bool {
+     state_listens(&state())
+ }
+ 
++/// `oos-ssh`'s argument for `apply`; None: nothing to run.
++fn apply_arg(on: bool, dev_access: bool) -> Option<&'static str> {
++    match (on, dev_access) {
++        (true, _) => Some("restart"),
++        (false, false) => Some("stop"),
++        (false, true) => None,
++    }
++}
++
+ fn state_listens(state: &str) -> bool {
+     state.starts_with("on")
+ }
+ 
+ /// Starts the server again with the current settings (`on`) or stops it with its sessions. The script runs in its
+-/// own thread: the first start makes host keys, and the frame loop does not wait.
++/// own thread: the first start makes host keys, and the frame loop does not wait. With developer access SSH is not
++/// stopped: the image switches it on, the settings do not (`oos-ssh stop` would refuse too).
+ pub fn apply(on: bool) {
+-    let arg = if on { "restart" } else { "stop" };
++    let Some(arg) = apply_arg(on, dev_access()) else {
++        eprintln!("oos-ui: developer SSH: not stopped, the image keeps it on (docs/ssh.md)");
++        return;
++    };
+     std::thread::spawn(move || {
+         let log = std::fs::OpenOptions::new().create(true).append(true).open(LOG);
+         let mut c = std::process::Command::new(SCRIPT);
+@@ -369,6 +399,26 @@ mod tests {
+         format!("ssh-rsa {} r@h", crate::base64::encode(&wire(&[b"ssh-rsa", &[1, 0, 1], &n])))
+     }
+ 
++    // Break it catches: an image with developer access whose SSH page and key import work on the card's folder while
++    // oos-ssh serves the one in RAM (and so write the card)
++    // Break it catches: oos-ui stopping the SSH of an image with developer access because the card's settings say
++    // `remote.ssh = off`, while its page says it is on
++    #[test]
++    fn developer_access_is_not_stopped() {
++        assert_eq!(apply_arg(false, true), None);
++        assert_eq!(apply_arg(false, false), Some("stop"));
++        assert_eq!(apply_arg(true, true), Some("restart"));
++        assert_eq!(apply_arg(true, false), Some("restart"));
++    }
++
++    #[test]
++    fn developer_access_keeps_the_folder_in_ram() {
++        assert_eq!(dir_of(true, false), PathBuf::from("/oos/ssh"));
++        assert_eq!(dir_of(false, false), PathBuf::from("/run/oos-ssh"));
++        assert_eq!(dir_of(true, true), PathBuf::from("/run/oos-ssh"));
++        assert_eq!(dir_of(false, true), PathBuf::from("/run/oos-ssh"));
++    }
++
+     #[test]
+     fn a_key_line_and_its_fingerprint() {
+         let k = parse_line(ED).unwrap();

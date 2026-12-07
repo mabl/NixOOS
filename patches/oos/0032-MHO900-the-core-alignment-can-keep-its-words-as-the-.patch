@@ -1,0 +1,297 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 15:52:56 +0100
+Subject: [PATCH] MHO900: the core alignment can keep its words as the stock
+ start does
+
+datalines::core_align makes every 0x1014 word from the plan's, writes
+each ADC's 0x1020 from 0 and puts the plan's 0x1014 back at the end:
+right for oos-ui's replay, which measures once on top of a recording.
+The stock start, which the bring-up's ADC start follows, makes the same
+steps with two words it keeps from one write to the next: 0x1014 as
+last written (the step stays where the codes left it, nothing is put
+back) and one 0x1020 word for both ADCs, so that ADC 1's fields go out
+with the enables ADC 0's set and the second alignment of a start clears
+only the enables; it also selects each ADC once more before reading its
+codes.
+
+core_align_with takes either (AlignWords::Plan, AlignWords::Kept), so
+both are the one sequence with one selection rule (align_words);
+core_align is core_align_with with the plan's word. with_adc selects an
+ADC in a 0x1014 word and keeps every other bit (select is it with gray
+and latch off). ALIGN_MODE is public for a caller that keeps the words
+and sets 0x1014's bits 31:24 itself. The kept words are for a start
+that runs the core alignment as the stock start does.
+
+Tested on the host: the hal tests. New: both ways on a simulated bus
+for five sets of codes (2 to 4 on either ADC among them) give the same
+codes and words, each ADC's last 0x1020 its word, and the kept sequence
+write by write; the plan's sequence write by write for a plan word with
+gray, latch, another step and other bits 31:24. The two test buses that
+answered the codes are one, which checks that the codes are read from
+0x1030. core_align's writes are the same as before for five plan words
+(gray, latch and every bit set among them), compared write by write with
+the previous commit.
+
+Behaviour: unchanged (core_align's writes are the same; the kept words
+have no caller in this commit).
+---
+ hal/src/mho/datalines.rs | 188 ++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 168 insertions(+), 20 deletions(-)
+
+diff --git a/hal/src/mho/datalines.rs b/hal/src/mho/datalines.rs
+index 3871c7cb..027446d3 100644
+--- a/hal/src/mho/datalines.rs
++++ b/hal/src/mho/datalines.rs
+@@ -58,7 +58,12 @@ pub fn load_line(line: usize, tap: u32) -> [(u32, u32); 2] {
+ 
+ /// 0x1014 with ADC `adc` (0 or 1) selected and the gray coding off, from `base` (the recording's).
+ pub fn select(base: u32, adc: usize) -> u32 {
+-    (base & !(SELECT_ADC | GRAY | LATCH)) | ((adc as u32 + 1) << 12)
++    with_adc(base & !(GRAY | LATCH), adc)
++}
++
++/// 0x1014 `word` with ADC `adc` (0 or 1) selected and every other bit kept.
++pub fn with_adc(word: u32, adc: usize) -> u32 {
++    (word & !SELECT_ADC) | ((adc as u32 + 1) << 12)
+ }
+ 
+ /// The ADC mode register's value `v` with the test pattern on (`test`) or the normal data.
+@@ -244,9 +249,10 @@ pub fn calibrate(
+ pub const PREAMBLE: u32 = 0x1030;
+ const STEP: u32 = 0x3 << 8;
+ /// 0x1014 bits 31:24 while measuring.
+-const ALIGN_MODE: u32 = 0x1400_0000;
++pub const ALIGN_MODE: u32 = 0x1400_0000;
+ /// The alignment word's enable bits (4 and 12) above its two fields (3:0 and 11:8).
+ const ALIGN_EN: u32 = 0x1010;
++const ALIGN_FIELDS: u32 = 0x0f0f;
+ 
+ /// The alignment words of both ADCs from their preamble codes at step 0 (`codes[adc][step]`): each field the code
+ /// modulo 4; when a field of 2 has the larger of the two ADCs' codes at its place (the codes in the other order), every
+@@ -282,26 +288,73 @@ impl CoreAlign {
+ /// the preamble codes read at the four steps of 0x1014 bits 9:8, the words written (fields first, then enabled).
+ /// `base_1014` is written back at the end. The acquisition must be stopped and the ADCs at normal data.
+ pub fn core_align(bus: &mut dyn Bus, base_1014: u32) -> CoreAlign {
+-    let base = (base_1014 & 0x00ff_ffff) | ALIGN_MODE;
++    core_align_with(bus, AlignWords::Plan(base_1014))
++}
++
++/// Where the core alignment's words of 0x1014 and 0x1020 come from and what it leaves there.
++pub enum AlignWords<'a> {
++    /// The plan's 0x1014 (oos-ui's replay, `core_align`): every 0x1014 word is made from it, with bits 31:24 at
++    /// `ALIGN_MODE`, the gray coding and the latch off, its step but while the codes are read; each ADC's 0x1020 from 0;
++    /// the plan's word written back at the end.
++    Plan(u32),
++    /// The words as the stock start keeps them (the bring-up's start, `adc_start`): 0x1014 as last written (bits 31:24
++    /// already `ALIGN_MODE`) and one 0x1020 word for both ADCs, each carrying every bit from one write to the next, so
++    /// the step stays where the codes left it and ADC 1's fields go out with the enables ADC 0's set; each ADC selected
++    /// again before its codes are read; 0x1014 left as the alignment leaves it. Both words are updated.
++    Kept { select: &'a mut u32, align: &'a mut u32 },
++}
++
++/// The core alignment of `core_align` with the words of `words`: per ADC 0x1020's enables cleared, per ADC the preamble
++/// codes at the four steps, per ADC the fields of `align_words` written, then the enables. `CoreAlign::words` holds the
++/// last word written to each ADC.
++pub fn core_align_with(bus: &mut dyn Bus, words: AlignWords) -> CoreAlign {
++    let (plan, mut sel, mut align) = match &words {
++        AlignWords::Plan(base) => (Some(*base), ((base & 0x00ff_ffff) | ALIGN_MODE) & !(GRAY | LATCH), [0; 2]),
++        AlignWords::Kept { select, align } => (None, **select, [**align; 2]),
++    };
++    // one 0x1020 word for both ADCs when kept, one each from the plan
++    let slot = |n: usize| if plan.is_some() { n } else { 0 };
++    let put = |bus: &mut dyn Bus, v: u32| {
++        bus.wr(SELECT, v);
++        v
++    };
+     for n in 0..2 {
+-        bus.wr(SELECT, select(base, n));
+-        bus.wr(super::settings::ALIGN, 0);
++        sel = put(bus, with_adc(sel, n));
++        align[slot(n)] &= !ALIGN_EN;
++        bus.wr(super::settings::ALIGN, align[slot(n)]);
+     }
+     let mut codes = [[0u32; 4]; 2];
+     for (n, c) in codes.iter_mut().enumerate() {
++        if plan.is_none() {
++            sel = put(bus, with_adc(sel, n));
++        }
+         for (k, code) in c.iter_mut().enumerate() {
+-            bus.wr(SELECT, (select(base, n) & !STEP) | (k as u32) << 8);
++            sel = put(bus, (with_adc(sel, n) & !STEP) | (k as u32) << 8);
+             *code = bus.rd(PREAMBLE);
+         }
+     }
+-    let words = align_words(codes);
+-    for (n, &w) in words.iter().enumerate() {
+-        bus.wr(SELECT, select(base, n));
+-        bus.wr(super::settings::ALIGN, w & !ALIGN_EN);
+-        bus.wr(super::settings::ALIGN, w);
++    if let Some(base) = plan {
++        sel = (sel & !STEP) | (base & STEP);
+     }
+-    bus.wr(SELECT, base_1014);
+-    CoreAlign { codes, words }
++    let fields = align_words(codes).map(|w| w & ALIGN_FIELDS);
++    let mut last = [0u32; 2];
++    for n in 0..2 {
++        sel = put(bus, with_adc(sel, n));
++        let w = &mut align[slot(n)];
++        *w = (*w & !ALIGN_FIELDS) | fields[n];
++        bus.wr(super::settings::ALIGN, *w);
++        *w |= ALIGN_EN;
++        bus.wr(super::settings::ALIGN, *w);
++        last[n] = *w;
++    }
++    match words {
++        AlignWords::Plan(base) => bus.wr(SELECT, base),
++        AlignWords::Kept { select, align: a } => {
++            *select = sel;
++            *a = align[0];
++        }
++    }
++    CoreAlign { codes, words: last }
+ }
+ 
+ #[cfg(test)]
+@@ -325,31 +378,48 @@ mod tests {
+         assert_eq!(align_words([at(0x66, 0x65); 2]), [0x1112, 0x1112], "equal codes: 2 stays");
+     }
+ 
+-    struct Preamble {
++    /// A bus whose ADC n answers `codes[n]` in both bytes at step 0, one more per step.
++    struct Codes {
+         sel: u32,
+         writes: Vec<(u32, u32)>,
++        codes: [u32; 2],
+     }
+ 
+-    impl Bus for Preamble {
++    impl Bus for Codes {
+         fn wr(&mut self, off: u32, v: u32) {
+             self.writes.push((off, v));
+             if off == SELECT {
+                 self.sel = v;
+             }
+         }
+-        fn rd(&mut self, _off: u32) -> u32 {
+-            // ADC 0: 0x65 at step 0, ADC 1: 0x67; the steps add one
+-            let (adc, step) = ((self.sel >> 12) & 0xff, (self.sel >> 8) & 3);
+-            let c = if adc == 1 { 0x65 } else { 0x67 } + step;
++        fn rd(&mut self, off: u32) -> u32 {
++            assert_eq!(off, PREAMBLE, "the codes are read from 0x1030 only");
++            let c = self.codes[((self.sel >> 12) & 0xff) as usize - 1] + ((self.sel >> 8) & 3);
+             c | c << 16
+         }
+     }
+ 
++    impl Codes {
++        /// The last alignment word written while ADC `n` was selected.
++        fn last_word(&self, n: usize) -> Option<u32> {
++            let mut sel = 0;
++            let mut last = None;
++            for &(o, v) in &self.writes {
++                match o {
++                    SELECT => sel = v,
++                    super::super::settings::ALIGN if (sel >> 12) & 0xff == n as u32 + 1 => last = Some(v),
++                    _ => {}
++                }
++            }
++            last
++        }
++    }
++
+     // Break it catches: the codes read at another step or from the wrong ADC, a word written to the wrong ADC or
+     // enabled before its fields, 0x1014 not set back.
+     #[test]
+     fn the_core_alignment_reads_each_adc_and_writes_its_word() {
+-        let mut u = Preamble { sel: 0, writes: vec![] };
++        let mut u = Codes { sel: 0, writes: vec![], codes: [0x65, 0x67] };
+         let c = core_align(&mut u, 0x0400_2301);
+         assert_eq!(c.codes[0], [0x0065_0065, 0x0066_0066, 0x0067_0067, 0x0068_0068]);
+         assert_eq!(c.words, [0x1111, 0x1313]);
+@@ -370,6 +440,84 @@ mod tests {
+         assert!(c.line().contains("0x1313"));
+     }
+ 
++    // Break it catches: the plan's gray coding or latch left on while measuring, its step not restored for the words,
++    // its bits 31:24 kept while measuring, the plan's word not written back whole.
++    #[test]
++    fn the_plans_word_comes_back_with_its_step() {
++        let mut u = Codes { sel: 0, writes: vec![], codes: [0x65, 0x67] };
++        let c = core_align(&mut u, 0x2b00_210d);
++        assert_eq!(c.words, [0x1111, 0x1313]);
++        let s = |v: u32| (SELECT, v);
++        let a = |v: u32| (0x1020, v);
++        assert_eq!(
++            u.writes,
++            [
++                s(0x1400_1101),
++                a(0),
++                s(0x1400_2101),
++                a(0),
++                s(0x1400_1001),
++                s(0x1400_1101),
++                s(0x1400_1201),
++                s(0x1400_1301),
++                s(0x1400_2001),
++                s(0x1400_2101),
++                s(0x1400_2201),
++                s(0x1400_2301),
++                s(0x1400_1101),
++                a(0x0101),
++                a(0x1111),
++                s(0x1400_2101),
++                a(0x0303),
++                a(0x1313),
++                s(0x2b00_210d)
++            ]
++        );
++    }
++
++    // Break it catches: the stock start's kept words choosing other alignment words than the replay's for the same
++    // codes, a word that does not reach its ADC, the kept 0x1020 made per ADC (ADC 1's fields without the enables ADC
++    // 0's set), the step set back or 0x1014 written back when kept, ADC 1 not selected again before its codes.
++    #[test]
++    fn the_kept_words_align_as_the_replay_does() {
++        for codes in [[0x65, 0x65], [0x66, 0x62], [0x62, 0x66], [0x64, 0x6b], [0x66, 0x66]] {
++            let mut p = Codes { sel: 0, writes: vec![], codes };
++            let plan = core_align(&mut p, 0x0400_2301);
++            let (mut sel, mut align) = (0x14f0_0001, 0x0303);
++            let mut k = Codes { sel: 0, writes: vec![], codes };
++            let kept = core_align_with(&mut k, AlignWords::Kept { select: &mut sel, align: &mut align });
++            assert_eq!((kept.codes, kept.words), (plan.codes, plan.words), "{:x?}", codes);
++            for n in 0..2 {
++                assert_eq!(p.last_word(n), Some(plan.words[n]));
++                assert_eq!(k.last_word(n), Some(plan.words[n]));
++            }
++            assert_eq!((sel, align), (0x14f0_2301, plan.words[1]));
++            assert_eq!(k.writes.len(), 20);
++            assert_eq!(
++                &k.writes[..4],
++                [(SELECT, 0x14f0_1001), (0x1020, 0x0303), (SELECT, 0x14f0_2001), (0x1020, 0x0303)]
++            );
++            assert_eq!(&k.writes[4..6], [(SELECT, 0x14f0_1001), (SELECT, 0x14f0_1001)]);
++            assert_eq!(
++                &k.writes[8..10],
++                [(SELECT, 0x14f0_1301), (SELECT, 0x14f0_2301)],
++                "ADC 0 left at step 3, then ADC 1"
++            );
++            let f = plan.words.map(|w| w & ALIGN_FIELDS);
++            assert_eq!(
++                &k.writes[14..],
++                [
++                    (SELECT, 0x14f0_1301),
++                    (0x1020, f[0]),
++                    (0x1020, f[0] | ALIGN_EN),
++                    (SELECT, 0x14f0_2301),
++                    (0x1020, f[1] | ALIGN_EN),
++                    (0x1020, f[1] | ALIGN_EN)
++                ]
++            );
++        }
++    }
++
+     // Break it catches: a line's tap off its window's middle, a run cut off by the scan's end centred as it is, a narrow
+     // run taken, a line without a run left alone, the passing value taken from the wrong side.
+     #[test]

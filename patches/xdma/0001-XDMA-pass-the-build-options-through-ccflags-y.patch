@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:24:04 +0100
+Subject: [PATCH] XDMA: pass the build options through ccflags-y
+
+kbuild stopped reading EXTRA_CFLAGS in Linux 6.15, so the options of the
+Makefile (VENDOR_ID, DEVICE_ID, POLLING, timeouts, ...) were silently
+ignored. Use ccflags-y, which every kernel version supported by the
+driver reads.
+---
+ XDMA/linux-kernel/xdma/Makefile | 22 +++++++++++-----------
+ 1 file changed, 11 insertions(+), 11 deletions(-)
+
+diff --git a/XDMA/linux-kernel/xdma/Makefile b/XDMA/linux-kernel/xdma/Makefile
+index 1111f24..5495cd4 100644
+--- a/XDMA/linux-kernel/xdma/Makefile
++++ b/XDMA/linux-kernel/xdma/Makefile
+@@ -39,40 +39,40 @@ topdir := $(shell cd $(src)/.. && pwd)
+ 
+ TARGET_MODULE:=xdma-chr
+ 
+-EXTRA_CFLAGS := -I$(topdir)/include $(XVC_FLAGS)
++ccflags-y := -I$(topdir)/include $(XVC_FLAGS)
+ ifeq ($(DEBUG),1)
+-	EXTRA_CFLAGS += -D__LIBXDMA_DEBUG__
++	ccflags-y += -D__LIBXDMA_DEBUG__
+ endif
+ ifneq ($(config_bar_num),)
+-	EXTRA_CFLAGS += -DXDMA_CONFIG_BAR_NUM=$(config_bar_num)
++	ccflags-y += -DXDMA_CONFIG_BAR_NUM=$(config_bar_num)
+ endif
+ 
+ ifneq ($(c2h_credits),)
+-	EXTRA_CFLAGS += -DXDMA_C2H_CREDITS=$(c2h_credits)
++	ccflags-y += -DXDMA_C2H_CREDITS=$(c2h_credits)
+ endif
+ ifneq ($(h2c_timeout),)
+-	EXTRA_CFLAGS += -DXDMA_H2C_TIMEOUT=$(h2c_timeout)
++	ccflags-y += -DXDMA_H2C_TIMEOUT=$(h2c_timeout)
+ endif
+ ifneq ($(c2h_timeout),)
+-	EXTRA_CFLAGS += -DXDMA_C2H_TIMEOUT=$(c2h_timeout)
++	ccflags-y += -DXDMA_C2H_TIMEOUT=$(c2h_timeout)
+ endif
+ ifeq ($(POLLING),1)
+-	EXTRA_CFLAGS += -DXDMA_POLL_MODE
++	ccflags-y += -DXDMA_POLL_MODE
+ endif
+ 
+ ifneq ($(PREFIX),)
+-	EXTRA_CFLAGS += -DXDMA_PREFIX='"$(PREFIX)"'
++	ccflags-y += -DXDMA_PREFIX='"$(PREFIX)"'
+ endif
+ 
+ ifeq ($(HIERARCHICAL),1)
+-	EXTRA_CFLAGS += -DXDMA_HIERARCHICAL_DEVICES
++	ccflags-y += -DXDMA_HIERARCHICAL_DEVICES
+ endif
+ ifneq ($(VENDOR_ID),)
+-	EXTRA_CFLAGS += -DXDMA_VENDOR_ID=$(VENDOR_ID)
++	ccflags-y += -DXDMA_VENDOR_ID=$(VENDOR_ID)
+ endif
+ 
+ ifneq ($(DEVICE_ID),)
+-	EXTRA_CFLAGS += -DXDMA_DEVICE_ID=$(DEVICE_ID)
++	ccflags-y += -DXDMA_DEVICE_ID=$(DEVICE_ID)
+ endif
+ 
+ #EXTRA_CFLAGS += -DINTERNAL_TESTING

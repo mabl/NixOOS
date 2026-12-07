@@ -1,0 +1,1677 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 16:10:30 +0100
+Subject: [PATCH] MHO900: CH4's time base, depth and horizontal position are
+ composed from the stock timing formulas
+
+first_frame composes CH4 at one horizontal setting: 200 us/div, 10,000
+points, position 0, with the view's formulas fed from constants. A
+screen acquiring from the own start needs the time bases and depths the
+stock system offers for one channel and the horizontal position, each
+from the stock timing preparation.
+
+mho::horizontal holds them (first_frame re-exports it): Horizontal is
+the time base (a step of the 1-2-5 grid, fs/div), an explicit depth and
+the position (the time at the screen's centre relative to the trigger).
+The rate is the stock rule, min(4 GSa/s, trunc(trunc(D x 10^15 / S) /
+10)), now followed by the stock substitutions (20 to 10, 40 to 25, 100
+to 50, 200 to 125, 400 to 250, 625 to 500 MSa/s, 1.25 to 1 and 2.5 to 2
+GSa/s); a time base or rate of 0 gives 0 as the stock division does.
+view(h) is the stock preparation for CH4 alone: the record from T0 = T
+- trunc(D x dt / 2), the screen T - 5 S to T + 5 S, whole samples per
+pixel q = S / 100 / dt, the memory range 1000 q points from (D - 1000
+q) / 2 whatever the position, Sinc 1, linear 1:1, compression 1 and the
+transfer that range; the post-trigger points ceil((D x dt + T0) / dt)
+(a span of 0 taken as 1), the pre-trigger points the rest of D (at least
+0) and the post-fine delay that CH4's fine code takes; the allocation,
+frame cap and frames of a capture as before. View carries its setting;
+trigger_index is the trigger point's sample in a frame. rate, dt_fs,
+allocation, frame_cap, tx8, delay_code and frame_bytes move with it
+unchanged; run_frames too, now in 128-bit arithmetic (S x 4 x 10^7
+exceeds 64 bits from 500 us/div on; the covered settings give the same
+counts) and 1 for a sample period that is not positive; read_once's
+limit is the DMA buffer's MAX_READ, the same 4 MiB.
+
+view refuses what is not covered, before any write, naming the setting:
+a depth other than 1k, 10k, 100k or 1M (the stock depth selectors 1 to
+4; deeper needs the transfer's compression), a time base off the grid, a
+rate above 500 MSa/s (there the stock configuration replaces the offset
+bypass this configuration writes with the interleave correction from the
+unit's stray files, and from 1 GSa/s selects FIR profiles), no whole
+number of 1 to 1000 samples per pixel (a substituted rate with a
+fraction needs linear interpolation, fewer than one Sinc), a record whose
+span and AUTO timeout exceed half the 2 s a capture may wait (beyond 20
+ms/div), a capture whose frames do not fit one read, and a position
+beyond 5 S - dt (the trigger point on the screen, a sample inside either
+edge; the stock system allows more). With 10k points that is 2 us/div to
+20 ms/div but 5 us/div; 1k reaches 200 ns/div, 1M starts at 200 us/div.
+
+The scope configuration is two steps now: adc_mode (ADC channel mode 3,
+census 4) and configuration (the acquisition, the horizontal words, the
+waveform gain, the mask unit, the system words), which takes the view's
+depth, the lane inversion flags and the bandwidth's filter flags;
+AUTO's timers take the view's time base. start takes the horizontal
+setting; run stays at the first target's. Scope::horizontal applies
+another one with nothing armed as the stock services' configuration pass
+does: configuration and the SCU words of a start at it, without the ADC
+channel mode (the mask is unchanged), keeping the board's filter flags
+and the inversion flags the start set (from the shadow of 0x1004); it
+refuses what view refuses and a 0x1000 shadow with bit 8 or a bit the
+start does not own, and returns the view to capture with (the next
+capture starts at bank 0). Scope::sweep takes the view.
+
+The hand-over is format 4: a horizontal line (time base, depth,
+position), a state whose horizontal setting view refuses or whose
+position is not the start's 0 (the RESULT line does not name it) is
+refused; the
+RESULT line names the time base and depth (timebase_text, depth_text:
+"200 us/div, 10k points" at the first target, as before) and a line
+naming another one, or one not covered, gives no serial. mho-start and
+oos-ui take the first target's horizontal setting until they follow
+others; oos-ui's frames put the trigger point at trigger_index.
+
+The start's sequence at the first target is unchanged: the dump of every
+bus event, front-end write, gear code, stream read and shadow of the six
+first-acquisition runs on the test board is byte-identical before and
+after, and the pinned digests hold. Tests: the rate rule and its
+substitutions; worked views (2 us/div, 50 us/div with the substituted 10
+MSa/s and the screen the record's middle half, 1M at 500 us/div, 1k at
+200 ns/div, -4 us at 2 us/div giving the 7000 and 3000 points the stock
+system writes, a position between samples); each refusal; for every
+covered pair the read, the bank, the memory range, the ten divisions and
+the trigger point at the position's limits, and the covered time bases
+of each depth; the screen's names of time bases and depths; a horizontal
+change writing the register order, last words and shadows of a start at
+it, keeping the inversion and filter flags, writing nothing when
+refused; the hand-over's horizontal line, its refusals and the RESULT
+line's time base and depth.
+
+Behaviour: bringup and mho-start write what they wrote; the RESULT line
+and the hand-over name the time base and depth. No caller of another
+horizontal setting yet. The DHO800/DHO900 are unchanged.
+---
+ docs/protocols/mho-acquisition.md |  38 +++
+ fpgad/src/mho/own.rs              |  16 +-
+ hal/src/mho/acq.rs                |  13 +-
+ hal/src/mho/first_frame.rs        | 388 ++++++++++++------------
+ hal/src/mho/handover.rs           | 111 +++++--
+ hal/src/mho/horizontal.rs         | 489 ++++++++++++++++++++++++++++++
+ hal/src/mho/mod.rs                |   1 +
+ ui/src/board/mho/own.rs           |  15 +-
+ 8 files changed, 847 insertions(+), 224 deletions(-)
+ create mode 100644 hal/src/mho/horizontal.rs
+
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 4b5ba654..39a433c0 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -453,6 +453,44 @@ word, and the stock vertical setters' bracket is not serialised with its acquisi
+ write or gear line that fails closes the bracket again and writes nothing more. The start configures DC; the first
+ target's own words (step 2) are this application at 50 mV/div with the triplet.
+ 
++**Another horizontal setting of CH4** (`hal/src/mho/horizontal.rs`, `Scope::horizontal`; `start` takes one too): a time
++base of the 1-2-5 grid, an explicit depth and a horizontal position T (the time at the screen's centre relative to the
++trigger), composed by the stock timing preparation for CH4 alone (lane mode 1, maximum 4 GSa/s), Normal acquisition:
++
++- the rate `min(4 GSa/s, trunc(trunc(D x 10^15 / S) / 10))` with S in fs/div, then the stock substitutions (20 to 10,
++  40 to 25, 100 to 50, 200 to 125, 400 to 250 and 625 to 500 MSa/s, 1.25 to 1 and 2.5 to 2 GSa/s); `0x10d0` bit 15
++  and the high-rate divider above 250 MSa/s, else `0x10d8` = 250 MSa/s over the rate; `0x1004` bit 2 below 500 MSa/s;
++  the acquisition-delay code of the rate (6 at 500 MSa/s, 8 at 250 MSa/s, 13 at the others covered);
++- the screen `T - 5 S` to `T + 5 S` and the record from `T0 = T - trunc(D x dt / 2)`: with a whole number q of 1 to
++  1000 samples per pixel (S / 100 / dt), the selected memory range is `1000 q` points from `(D - 1000 q) / 2`
++  whatever the position, with no fraction; Sinc 1, linear interpolation 1:1 and compression 1, so the transfer is that
++  range (`0x11f0`/`0x11f4` its count rounded up to eight), the windows `0x1100`/`0x1104` its length + 721 and + 593
++  (K = 0), their starts `0x1108`/`0x110c` its start, the Sinc input lengths its length + 56;
++- the post-trigger points `ceil((D x dt + T0) / dt)` (a span of 0 taken as 1), the pre-trigger points the rest of D
++  (at least 0), the post-fine delay `D x dt + T0 - post x dt`, which enters CH4's fine code `(7 dt + post-fine) / dt`
++  (7 at a position of whole samples, 6 between two); the depth `0x10e4`, the allocation and frame cap from D, the
++  frames of a capture from the stock frame-count limits; AUTO's interval and timeout from S.
++
++The application is the scope configuration of a start at that setting from its acquisition words on, with nothing
++armed: the acquisition, the horizontal words, the waveform gain, the mask unit off, the system words, AUTO's enable and
++timers and the fine-trigger enable (the stock services make a configuration pass for a horizontal change; the ADC
++channel mode is not applied again, the channel mask being unchanged), keeping the lane filter flags of the bandwidth on
++the board and the lane inversion flags the start set. The next capture starts at bank 0 (the frame cap changes with the
++depth). In a frame the trigger point is at the pre-trigger points less the memory range's start.
++
++What is covered, and why the rest is refused before a write: the depths 1k, 10k, 100k and 1M points (the stock depth
++selectors 1 to 4; 10M and up need the transfer's compression, more than 1000 samples per pixel); rates up to
++500 MSa/s (above, the stock configuration replaces the offset bypass with the interleave correction from the unit's
++stray files, and from 1 GSa/s it selects FIR profiles; OOS has neither); a whole number of 1 to 1000 samples per pixel
++(a substituted rate that leaves a fraction, as 125 MSa/s at 5 us/div with 10k, needs linear interpolation; fewer than
++one, Sinc interpolation); the record's span and AUTO's timeout within half the 2 s a capture may wait (so 20 ms/div at
++most; the stock Roll and Scan modes start at 50 and 200 ms/div); one read of the stream (4 MiB) for a capture's frames;
++the position within `5 S - dt` of the centre (the trigger point on the screen, at least a sample from either edge; the
++stock system allows more: pre-trigger beyond the screen and delays after the record). With 10k points that is 2 us/div
++to 20 ms/div but 5 us/div, with 1k 200 ns/div and 2 us/div to 20 ms/div but 5 us/div, with 100k 20 us/div and 100 us/div to
++20 ms/div, with 1M 200 us/div to 20 ms/div. At 2 us/div and 10k, -4 us gives 7000 pre-trigger and 3000 post-trigger
++points, as the stock system writes them for that setting.
++
+ **Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
+ after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
+ words (the delay option, 1), bit 30 of the compression words 0x1170/0x1174 and of the mask unit's 0x610c (set in every
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+index bf248e2c..3e549e10 100644
+--- a/fpgad/src/mho/own.rs
++++ b/fpgad/src/mho/own.rs
+@@ -131,7 +131,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+     let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
+     match start(&inputs, &mut powered, &mut configured) {
+         Ok(()) => {
+-            println!("{}", handover::result_line(inputs.serial, inputs.settings.vertical.scale_nv));
++            println!("{}", handover::result_line(inputs.serial, inputs.settings.vertical.scale_nv, &ff::FIRST_HORIZONTAL));
+             0
+         }
+         Err((step, e)) => {
+@@ -279,8 +279,17 @@ fn start(
+         gear: None,
+     };
+     let afe = ff::afe_shadows(&ch4);
+-    let (report, res) =
+-        ff::start(&mut io, &i.cal, &i.settings, &mut shadows, &mut fpga, &afe, &ff::Overrides::default(), false);
++    let (report, res) = ff::start(
++        &mut io,
++        &i.cal,
++        &i.settings,
++        &ff::FIRST_HORIZONTAL,
++        &mut shadows,
++        &mut fpga,
++        &afe,
++        &ff::Overrides::default(),
++        false,
++    );
+     for l in ff::report_lines(&report, false) {
+         println!("mho-start: {}", l);
+     }
+@@ -313,6 +322,7 @@ fn start(
+         selector: i.cal.selection.selector,
+         cal: i.files.clone(),
+         settings: i.settings,
++        horizontal: ff::FIRST_HORIZONTAL,
+         gain: w.effective,
+         dac: ff::OffsetDac::of(&i.cal),
+         scope: *scope,
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 7c1dc5b9..2d931869 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -319,13 +319,22 @@ mod tests {
+         );
+         assert_eq!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n"), None);
+         assert_eq!(
+-            start_failure(&format!("{}\n{}\n", failed, super::super::handover::result_line(7, 50_000_000))),
++            start_failure(&format!(
++                "{}\n{}\n",
++                failed,
++                super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL)
++            )),
+             None
+         );
+         let stopped = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal";
+         assert_eq!(start_failure(stopped).as_deref(), Some(&stopped[8..]));
+         let ui = "RESULT: the screen's acquisition stopped: the read returned 2 bytes";
+-        assert!(start_failure(&format!("{}\n{}", super::super::handover::result_line(7, 50_000_000), ui)).is_some());
++        assert!(start_failure(&format!(
++            "{}\n{}",
++            super::super::handover::result_line(7, 50_000_000, &super::super::first_frame::FIRST_HORIZONTAL),
++            ui
++        ))
++        .is_some());
+         assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
+         assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
+         assert_eq!(start_failure("no result\n"), None);
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index b21ad498..c8a2b818 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -22,13 +22,16 @@
+ //! defaults). Stock writers this setting does not use are left out (G-ACQ-10): the logic analyzer, the mask reset and
+ //! configuration, the generator, Bode, the DVM, the Sinc preload, CH1 to CH3.
+ //!
+-//! **The state outlives one run.** `start` configures the first target and arms nothing; the shadows it leaves
+-//! (`Scope`, every word the sequence owns) go on with captures, looks at the readable-frame gate, reads, stops and
+-//! sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same operation `run` makes, and with
+-//! another vertical setting of CH4 (`Scope::change`): the offset, the trigger level, every scale of the 1 MOhm grid
+-//! (1 mV/div to 10 V/div at the input), DC, AC or GND coupling and the 20 MHz limit, each word from the same formulas
+-//! as the start's and the unit's calibration record of the setting (`Book::cal`). `run` is `start` (with census 4),
+-//! one Single, the Run and the stop.
++//! **The state outlives one run.** `start` configures the first target, at the horizontal setting it is given, and arms
++//! nothing; the shadows it leaves (`Scope`, every word the sequence owns) go on with captures, looks at the
++//! readable-frame gate, reads, stops and sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same
++//! operation `run` makes, with another vertical setting of CH4 (`Scope::change`): the offset, the trigger level, every
++//! scale of the 1 MOhm grid (1 mV/div to 10 V/div at the input), DC, AC or GND coupling and the 20 MHz limit, each word
++//! from the same formulas as the start's and the unit's calibration record of the setting (`Book::cal`), and with
++//! another horizontal setting (`Scope::horizontal`): a time base, depth and position that `horizontal::view` covers
++//! (with 10k points 2 µs/div to 20 ms/div, the depths 1k to 1M, rates up to 500 MSa/s, the trigger point on the screen),
++//! written as the scope configuration of a start at it. `run` is `start` at the first target's 200 µs/div and 10k
++//! points (with census 4), one Single, the Run and the stop.
+ //!
+ //! **CH4's vertical setting** (`Vertical`) follows the stock vertical service. The record of a scale is the first key of
+ //! the grid at or above it in the bank of the bandwidth class (`calfiles::select`; the 20 MHz limit selects bank 0);
+@@ -54,6 +57,7 @@
+ //! word (`spu::SCU_MASK_OFF`) has not run.
+ 
+ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
++pub use super::horizontal::*;
+ pub use super::range::*;
+ use super::{acq, afe_init};
+ 
+@@ -63,19 +67,11 @@ use super::{acq, afe_init};
+ pub const CHANNEL: usize = 3;
+ pub const MASK: u32 = 1 << CHANNEL;
+ pub const SCALE_NV: i64 = 50_000_000;
+-pub const TIMEBASE_FS: i64 = 200_000_000_000;
+-pub const DEPTH: u32 = 10_000;
+ pub const SELECTOR: u32 = 14;
+-/// Lane mode 1's maximum rate and lane count in the stock board tables of series 900.
+-pub const LANE_MAX_RATE: u64 = 4_000_000_000;
+-pub const LANES: u32 = 1;
+ /// The board's ADC-delay value and channel-delay point time of the series-900 tables, fs (both the same value).
+ pub const BOARD_DELAY_FS: i64 = 250_000;
+ /// The FPGA clock cycle of the stock tables, fs: the divisor of the trigger's and the SCU's timers.
+ pub const CLOCK_CYCLE_FS: i64 = 4_000_000;
+-/// The DDR burst-point count and memory budget of the stock tables.
+-pub const BURST_POINTS: u32 = 32;
+-pub const MEMORY_BUDGET: u32 = 0x0200_0000;
+ /// The trigger level's limit around the screen's centre, tenths of a division: the MHO900 Programming Guide gives the
+ /// edge trigger's level range on an analog channel as (-4.5 x scale - offset) to (4.5 x scale - offset).
+ pub const LEVEL_LIMIT_TENTHS: i64 = 45;
+@@ -118,8 +114,8 @@ pub enum Sweep {
+     Normal,
+ }
+ 
+-/// The settings within the first target's horizontal and trigger setting: CH4's offset and the trigger level (both at
+-/// the input, nV), the sweep, CH4's vertical setting.
++/// The settings within the first target's trigger setting: CH4's offset and the trigger level (both at the input, nV),
++/// the sweep, CH4's vertical setting (the horizontal setting is `Horizontal`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Settings {
+     pub offset_nv: i64,
+@@ -128,122 +124,7 @@ pub struct Settings {
+     pub vertical: Vertical,
+ }
+ 
+-// ---- the formulas of the setting (the stock timing formulas)
+-
+-/// The prepared rate for an explicit depth: `min(lane maximum, trunc(trunc(D * 10^15 / S) / 10))` (no substitution
+-/// applies at the first target's rate).
+-pub fn rate(depth: u32, timebase_fs: i64) -> u64 {
+-    let r = (depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10;
+-    (r as u64).min(LANE_MAX_RATE)
+-}
+-
+-/// The sample period, fs.
+-pub fn dt_fs(rate: u64) -> i64 {
+-    (1_000_000_000_000_000 / rate) as i64
+-}
+-
+-/// The allocation per frame in burst quanta (Normal mode).
+-pub fn allocation(depth: u32, lanes: u32) -> u32 {
+-    let aggregate = depth.wrapping_mul(lanes);
+-    let quanta = (aggregate.wrapping_add(6 * BURST_POINTS + 64) / BURST_POINTS).max(32);
+-    let q = if aggregate < 25_000_000 { quanta.next_power_of_two() } else { (quanta / 2048 + 1) * 2048 };
+-    q.min(0x00f8_0000)
+-}
+-
+-/// The frame cap of a capture bank, the first frame index of bank 1 (`MEMORY_BUDGET / 2 - 0x100000` quanta over `q`;
+-/// 1 when none fits, as stock substitutes).
+-pub fn frame_cap(q: u32) -> u32 {
+-    let frames = (MEMORY_BUDGET / 2).wrapping_sub(0x10_0000).checked_div(q).unwrap_or(0);
+-    if (frames as i32) > 0 {
+-        frames
+-    } else {
+-        1
+-    }
+-}
+-
+-/// Frames of one continuous capture (the ordinary frame-count limits: a nonlimiting configured maximum, no mask, sweep
+-/// not SINGLE, zoom off): the workload budget, the bank cap, the screen-points limit, halved for series
+-/// 900, at least 1.
+-pub fn run_frames(dt: i64, timebase_fs: i64, depth: u32, lanes: u32, cap: u32) -> u32 {
+-    let first = dt.wrapping_mul(depth as i64).wrapping_mul(lanes as i64);
+-    let second = (timebase_fs.wrapping_mul(lanes as i64).wrapping_mul(40_000_000)) / dt;
+-    let budget = ((40_000_000_000_000i64 / first.wrapping_add(second)) as i32).max(1) as u32;
+-    let mut n = budget.min(cap);
+-    let screen = (10 * timebase_fs as i128 / dt as i128) as u64;
+-    if n as u64 * screen * lanes as u64 * 30 > 60_000_000 {
+-        n = (60_000_000 / screen / lanes as u64 / 30) as u32;
+-    }
+-    (n / 2).max(1)
+-}
+-
+-/// The view: the frame and the screen span `-5 * S` to `+5 * S` at zero horizontal offset; ten points per pixel, so
+-/// the selected memory range is the whole depth from 0, compression 1, Sinc 1, linear 1:1, transfer length P = the
+-/// depth.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+-pub struct View {
+-    pub rate: u64,
+-    pub dt: i64,
+-    pub memory_start: u32,
+-    pub memory_length: u32,
+-    pub points: u32,
+-    pub pre: u32,
+-    pub post: u32,
+-    pub post_fine: i64,
+-    pub q: u32,
+-    pub cap: u32,
+-    pub run_frames: u32,
+-}
+-
+-/// The view of the setting, Err where the formulas leave the case this module covers (a full screen of whole points
+-/// per pixel, 1 to 1000 of them).
+-pub fn view() -> Result<View, String> {
+-    let rate = rate(DEPTH, TIMEBASE_FS);
+-    let dt = dt_fs(rate);
+-    let pixel = TIMEBASE_FS / 100;
+-    if !(pixel as u64).is_multiple_of(dt as u64) || !(1..=1000).contains(&(pixel / dt)) {
+-        return Err("the time base gives no whole number of points per pixel".into());
+-    }
+-    let memory_length = (1000 * (pixel / dt)) as u32;
+-    if memory_length > DEPTH || !(DEPTH - memory_length).is_multiple_of(2) {
+-        return Err("the screen is not a centred part of the record".into());
+-    }
+-    // pre and post: the frame starts at T0 = -D * dt / 2 (zero horizontal offset, no external trigger)
+-    let span = DEPTH as i64 * dt;
+-    let t0 = -span / 2;
+-    let v = span + t0;
+-    let post = (v + dt - 1) / dt;
+-    let pre = (DEPTH as i64 - post).max(0);
+-    let q = allocation(DEPTH, LANES);
+-    let cap = frame_cap(q);
+-    Ok(View {
+-        rate,
+-        dt,
+-        memory_start: (DEPTH - memory_length) / 2,
+-        memory_length,
+-        points: memory_length,
+-        pre: pre as u32,
+-        post: post as u32,
+-        post_fine: v - post * dt,
+-        q,
+-        cap,
+-        run_frames: run_frames(dt, TIMEBASE_FS, DEPTH, LANES, cap),
+-    })
+-}
+-
+-/// The transmit count of `points`: rounded up to a multiple of eight.
+-pub fn tx8(points: u32) -> u32 {
+-    points.wrapping_add(7) & !7
+-}
+-
+-/// The acquisition-delay code by lane mode 1 and rate (Normal column; 13 for rates not in the stock table).
+-pub fn delay_code(rate: u64) -> u32 {
+-    match rate {
+-        4_000_000_000 => 5,
+-        2_000_000_000 | 1_000_000_000 | 500_000_000 => 6,
+-        250_000_000 => 8,
+-        _ => 13,
+-    }
+-}
++// ---- the delays of the setting (the stock timing formulas)
+ 
+ /// The channel coarse delays and residuals for master source CH4, lane count 1,
+ /// channel and probe delays 0: the coarse time and the residual per channel, fs.
+@@ -604,11 +485,6 @@ pub fn afe_ch4_with(s: &mut [u16; 0x40], cal: &Cal, dac: u16, o: &Overrides) ->
+ 
+ // ---- the frames (the analog frame format, from the setting to the samples)
+ 
+-/// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
+-pub fn frame_bytes(points: u32, lanes: u32) -> usize {
+-    16 + 2 * points as usize * lanes as usize
+-}
+-
+ /// One frame: its opaque prefix (kept, not decoded) and its unsigned words.
+ #[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Frame {
+@@ -651,7 +527,7 @@ impl<R: std::io::Read> std::io::Read for OneRead<R> {
+ /// One read of `bytes` from the card-to-host stream `c2h` into a page-aligned buffer (`bus::DmaBuf`); Err when it
+ /// returns fewer (no second read) or `bytes` do not fit one read.
+ pub fn read_once(c2h: impl std::io::Read, bytes: usize) -> Result<Vec<u8>, String> {
+-    if bytes > 4 << 20 {
++    if bytes > READ_MAX {
+         return Err(format!("{} bytes do not fit one read", bytes));
+     }
+     let mut r = OneRead { inner: c2h, done: false };
+@@ -1089,8 +965,9 @@ pub struct Report {
+ 
+ /// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
+ /// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
+-/// from it with another capture, a stop, another sweep, offset or trigger level (`Scope::capture`, `gate`, `read`,
+-/// `stop`, `sweep`, `set_offset`, `set_level`), in this process or, handed over (`handover`), in another.
++/// from it with another capture, a stop, another sweep, offset, trigger level, vertical or horizontal setting
++/// (`Scope::capture`, `gate`, `read`, `stop`, `sweep`, `set_offset`, `set_level`, `change`, `horizontal`), in this
++/// process or, handed over (`handover`), in another.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Scope {
+     pub fpga: Fpga,
+@@ -1223,8 +1100,8 @@ impl<I: Io> Seq<'_, I> {
+     /// engine A's route (CH4's bank A code 6, qualifier 0; bank B code 7, qualifier 1) and pattern (2, 1, 2, 1), a read of
+     /// 0x201c that is only diagnostic; mode 0 twice; the IIR word (selector 0 for DC, source CH4, coefficient 0x800);
+     /// holdoff type 4 and time; the external hysteresis bit cleared; AUTO's enable for the sweep; its interval and
+-    /// timeout.
+-    fn trigger(&mut self, a: u32, b: u32, sweep: Sweep) {
++    /// timeout at the time base `timebase_fs`.
++    fn trigger(&mut self, a: u32, b: u32, sweep: Sweep, timebase_fs: i64) {
+         self.levels(a, b);
+         self.w1004(self.s.s1004 | spu::TRIGGER_PEAK_RISING);
+         self.s.s201c &= !trig::EVENT;
+@@ -1259,7 +1136,7 @@ impl<I: Io> Seq<'_, I> {
+         self.w(trig::HOLDOFF, self.s.s2088);
+         self.s.s2264 &= !trig::EXTERNAL_HYSTERESIS;
+         self.w(trig::EXTERNAL, self.s.s2264);
+-        self.auto(sweep);
++        self.auto(sweep, timebase_fs);
+     }
+ 
+     /// CH4's level pairs, bank A then bank B (`level_words`), as the stock trigger service sets a level.
+@@ -1268,29 +1145,20 @@ impl<I: Io> Seq<'_, I> {
+         self.w(trig::LEVEL_B_CH4, b);
+     }
+ 
+-    /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout.
+-    fn auto(&mut self, sweep: Sweep) {
++    /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout at the time base
++    /// `timebase_fs` (`auto_ticks`).
++    fn auto(&mut self, sweep: Sweep, timebase_fs: i64) {
+         let enable = if sweep == Sweep::Auto { trig::AUTO_ENABLE } else { 0 };
+         self.s.s226c = (self.s.s226c & !(trig::AUTO_ENABLE | trig::AUTO_AUXILIARY)) | enable;
+         self.w(trig::AUTO, self.s.s226c);
+-        let (interval, timeout) = auto_ticks(TIMEBASE_FS, HOLDOFF_FS);
++        let (interval, timeout) = auto_ticks(timebase_fs, HOLDOFF_FS);
+         self.w(trig::AUTO_INTERVAL, interval);
+         self.w(trig::AUTO_TIMEOUT, timeout);
+     }
+ 
+-    /// The scope configuration: ADC channel mode 3 (`adc_start::apply_mode3`), the acquisition, the horizontal words,
+-    /// the waveform gain, the mask unit off and the system words, in the stock order (timing preparation, acquisition
+-    /// control, sample processing).
+-    fn configure(
+-        &mut self,
+-        v: &View,
+-        w: &Wpu,
+-        band: Band,
+-        s: &mut Shadows,
+-        m3: &Mode0,
+-        census: bool,
+-    ) -> Result<(), String> {
+-        // the ADC configuration: the mask from 0 to 0x8: ADC channel mode 3 at the prepared rate (bypass branch)
++    /// The scope configuration's first part: ADC channel mode 3 (`adc_start::apply_mode3`, the mask from 0 to 0x8 at
++    /// the prepared rate, bypass branch), then census 4 when asked.
++    fn adc_mode(&mut self, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
+         let mut fpga = self.s.fpga;
+         let done = start::apply_mode3(&mut *self.io, s, &mut fpga, m3)?;
+         self.s.fpga = fpga;
+@@ -1300,6 +1168,14 @@ impl<I: Io> Seq<'_, I> {
+         if census {
+             self.r.census = Some(start::census(&mut *self.io, CENSUS)?);
+         }
++        Ok(())
++    }
++
++    /// The rest of the scope configuration for the view `v`: the acquisition, the horizontal words, the waveform gain
++    /// `w`, the mask unit off and the system words, in the stock order (timing preparation, acquisition control, sample
++    /// processing), with the lane filter flags of `band` and the lane inversion flags `inversion` (all four with the
++    /// hardware-version word's inverting value).
++    fn configuration(&mut self, v: &View, w: &Wpu, band: Band, inversion: u32) {
+         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
+         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
+         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
+@@ -1316,8 +1192,7 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::CHANNEL_DELAY[1], self.s.s1084);
+         self.w1000(self.s.fpga.s1000 | PREPROCESSING_RESET);
+         self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
+-        let inversion = if self.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
+-        self.w1004((self.s.s1004 & !spu::INVERSION) | inversion << spu::INVERSION_SHIFT);
++        self.w1004((self.s.s1004 & !spu::INVERSION) | (inversion << spu::INVERSION_SHIFT & spu::INVERSION));
+         self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filter_flags(band));
+         let (control, low) = if v.rate > spu::LOW_RATE_BASE {
+             (spu::HIGH_RATE_PATH | (LANE_MAX_RATE / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
+@@ -1339,7 +1214,7 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
+         self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
+         self.w(spu::ANTI_ALIAS, spu::ANTI_ALIAS_OFF);
+-        self.w(spu::DEPTH, DEPTH);
++        self.w(spu::DEPTH, v.h.depth);
+         self.w(spu::PRE, v.pre);
+         self.w(spu::POST, v.post);
+         self.w(spu::ALLOCATION, v.q);
+@@ -1408,7 +1283,6 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::MASK_OUTPUT, self.s.s611c);
+         // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
+         self.w4008(self.s.s4008 & !ZOOM);
+-        Ok(())
+     }
+ 
+     /// The waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes.
+@@ -1427,8 +1301,8 @@ impl<I: Io> Seq<'_, I> {
+         }
+     }
+ 
+-    fn scu(&mut self, sweep: Sweep) {
+-        self.auto(sweep);
++    fn scu(&mut self, sweep: Sweep, timebase_fs: i64) {
++        self.auto(sweep, timebase_fs);
+         self.s.s4080 |= FINE_TRIGGER;
+         self.w(PLAY_CONTROL, self.s.s4080);
+         self.w1154(self.s.s1154 | spu::FINE_TRIGGER_ENABLE);
+@@ -1573,8 +1447,9 @@ pub struct Acquired {
+ }
+ 
+ /// The first acquisition after the ADC start, from the shadows and FPGA words the start left (`shadows`, `fpga`,
+-/// updated as it goes) and CH4's front-end shadows `afe` (`afe_init::shadows_after` of its efuse words): the driver
+-/// layer's tail, CH4's front end, the edge trigger, the scope configuration (`start`, with census 4), one Single (one
++/// updated as it goes) and CH4's front-end shadows `afe` (`afe_init::shadows_after` of its efuse words), at the first
++/// target's horizontal setting (`FIRST_HORIZONTAL`): the driver layer's tail, CH4's front end, the edge trigger, the
++/// scope configuration (`start`, with census 4), one Single (one
+ /// frame from frame 0), then continuous Run until `run_frames` frames are read (each capture `View::run_frames`
+ /// frames, the banks alternating at the frame cap), then the stop. The report so far and the frames, or Err with the
+ /// reason after a failure.
+@@ -1594,14 +1469,16 @@ pub fn run(
+     (seq.r, res)
+ }
+ 
+-/// The first target configured and nothing armed: the driver layer's tail, CH4's front end, the edge trigger and the
+-/// scope configuration, the same operations `run` makes before its Single (census 4 only with `census`). The report,
+-/// and the shadows with the view to go on from (`Scope`), or Err with the reason after a failure. `fpga` follows the
+-/// start's words as `run` updates them.
++/// The first target configured at the horizontal setting `h` and nothing armed: the driver layer's tail, CH4's front
++/// end, the edge trigger and the scope configuration, the same operations `run` makes before its Single (census 4 only
++/// with `census`), at `h`'s view. The report, and the shadows with the view to go on from (`Scope`), or Err with the
++/// reason after a failure (a horizontal setting that `view` refuses before any write). `fpga` follows the start's
++/// words as `run` updates them.
+ pub fn start(
+     io: &mut impl Io,
+     cal: &Cal,
+     settings: &Settings,
++    h: &Horizontal,
+     shadows: &mut Shadows,
+     fpga: &mut Fpga,
+     afe: &[(u8, u16)],
+@@ -1609,7 +1486,7 @@ pub fn start(
+     census: bool,
+ ) -> (Report, Result<(Scope, View), String>) {
+     let mut seq = Seq { io, r: Report::default(), s: Scope { fpga: *fpga, ..Scope::default() } };
+-    let res = configure_first_target(&mut seq, cal, settings, shadows, afe, overrides, census);
++    let res = configure_first_target(&mut seq, cal, settings, h, shadows, afe, overrides, census);
+     *fpga = seq.s.fpga;
+     let s = seq.s;
+     (seq.r, res.map(|v| (s, v)))
+@@ -1656,10 +1533,37 @@ impl Scope {
+         self.with(io, |s| s.stop())
+     }
+ 
+-    /// The sweep: AUTO's enable (0x226c bit 0) and its interval and timeout, as the configuration writes them before
+-    /// an arm.
+-    pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep) {
+-        self.with(io, |s| s.auto(sweep))
++    /// The sweep: AUTO's enable (0x226c bit 0) and its interval and timeout at the view `v`'s time base, as the
++    /// configuration writes them before an arm.
++    pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep, v: &View) {
++        self.with(io, |s| s.auto(sweep, v.h.timebase_fs))
++    }
++
++    /// CH4's horizontal setting `h` (time base, depth and position) on the configured board, as a stock configuration
++    /// pass writes it: the scope configuration of a start at `h` without the ADC channel mode (the channel mask does
++    /// not change) and census 4: the acquisition, the horizontal words, the waveform gain `w` (the board's, `wpu_of` of
++    /// the setting on it), the mask unit off and the system words, then AUTO's enable for `sweep` with the timers of
++    /// the new time base and the fine-trigger enable; the lane filter flags of the setting's `band`, the lane
++    /// inversion flags as the start set them in the shadow of 0x1004. Nothing is written when `view` refuses `h` or
++    /// the shadow of 0x1000 holds bit 8 or a bit the start does not own (`check_before`). Call it with no capture
++    /// armed. The view of `h`, to capture and read with from then on (its frame cap and frames per capture change with
++    /// the depth: the next capture starts at bank 0), or Err with the reason.
++    pub fn horizontal(
++        &mut self,
++        io: &mut impl Io,
++        h: &Horizontal,
++        w: &Wpu,
++        band: Band,
++        sweep: Sweep,
++    ) -> Result<View, String> {
++        let v = view(h)?;
++        check_before(&self.fpga, &[])?;
++        let inversion = (self.s1004 & spu::INVERSION) >> spu::INVERSION_SHIFT;
++        self.with(io, |q| {
++            q.configuration(&v, w, band, inversion);
++            q.scu(sweep, v.h.timebase_fs);
++        });
++        Ok(v)
+     }
+ 
+     /// CH4's offset `s.offset_nv` at the configured scale, as the application ends: the DAC code
+@@ -1779,12 +1683,13 @@ fn configure_first_target<I: Io>(
+     seq: &mut Seq<I>,
+     cal: &Cal,
+     settings: &Settings,
++    h: &Horizontal,
+     shadows: &mut Shadows,
+     afe: &[(u8, u16)],
+     overrides: &Overrides,
+     census: bool,
+ ) -> Result<View, String> {
+-    let v = view()?;
++    let v = view(h)?;
+     check_start(cal, settings)?;
+     let w = wpu(cal.record.gain);
+     let dac = OffsetDac::of(cal).code(settings.offset_nv);
+@@ -1804,9 +1709,11 @@ fn configure_first_target<I: Io>(
+     check_before(&seq.s.fpga, &ops)?;
+     seq.tail();
+     seq.bracketed(&ops)?;
+-    seq.trigger(levels.0, levels.1, settings.sweep);
+-    seq.configure(&v, &w, settings.vertical.band, shadows, &cal.mode3, census)?;
+-    seq.scu(settings.sweep);
++    seq.trigger(levels.0, levels.1, settings.sweep, h.timebase_fs);
++    seq.adc_mode(shadows, &cal.mode3, census)?;
++    let inversion = if seq.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
++    seq.configuration(&v, &w, settings.vertical.band, inversion);
++    seq.scu(settings.sweep, h.timebase_fs);
+     Ok(v)
+ }
+ 
+@@ -1819,7 +1726,7 @@ fn acquire<I: Io>(
+     run_frames: usize,
+     overrides: &Overrides,
+ ) -> Result<Acquired, String> {
+-    let v = configure_first_target(seq, cal, settings, shadows, afe, overrides, true)?;
++    let v = configure_first_target(seq, cal, settings, &FIRST_HORIZONTAL, shadows, afe, overrides, true)?;
+     // Single: one frame from frame 0
+     seq.capture(0, 1);
+     let (n, us) = seq.poll(0, 1)?;
+@@ -1936,7 +1843,7 @@ mod tests {
+     // post, the windows' operands), the transmit count rounded down, the delay table's default lost.
+     #[test]
+     fn the_view_of_the_first_target_is_the_formulas() {
+-        let v = view().unwrap();
++        let v = view(&FIRST_HORIZONTAL).unwrap();
+         assert_eq!((v.rate, v.dt), (5_000_000, 200_000_000));
+         assert_eq!((v.memory_start, v.memory_length, v.points), (0, 10_000, 10_000));
+         assert_eq!((v.pre, v.post, v.post_fine), (5000, 5000, 0));
+@@ -1964,7 +1871,7 @@ mod tests {
+         assert_eq!(coarse, [0; 4]);
+         assert_eq!(residual, [750_000, 250_000, 500_000, 0]);
+         assert_eq!(channel_delay_code(coarse[CHANNEL]), 480);
+-        assert_eq!(fine_code(&view().unwrap(), residual[CHANNEL]), 7);
++        assert_eq!(fine_code(&view(&FIRST_HORIZONTAL).unwrap(), residual[CHANNEL]), 7);
+     }
+ 
+     // Break it catches: the gain code's threshold, the effective gain halved at code 1, the offset word from the capped
+@@ -2439,6 +2346,8 @@ mod tests {
+         afe_fail: Option<u8>,
+         /// the gear lines fail
+         gear_fail: bool,
++        /// the hardware-version word reads the inverting value 0xf
++        inverting: bool,
+     }
+ 
+     impl Bus for Board {
+@@ -2467,6 +2376,7 @@ mod tests {
+             self.log.push(('r', off, 0));
+             match off {
+                 0x3004 => self.answer,
++                HW_VERSION if self.inverting => spu::INVERTING_VERSION,
+                 HW_VERSION => 0x101,
+                 0x4034 => STOP_STATUS,
+                 0x4080 => {
+@@ -2660,8 +2570,17 @@ mod tests {
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+         let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
+-        let (r, res) =
+-            start(&mut board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, &Overrides::default(), true);
++        let (r, res) = start(
++            &mut board,
++            &test_cal(),
++            &settings(),
++            &FIRST_HORIZONTAL,
++            &mut shadows,
++            &mut fpga,
++            &afe,
++            &Overrides::default(),
++            true,
++        );
+         let (mut scope, v) = res.unwrap();
+         assert!(r.census.is_some() && r.captures.is_empty());
+         assert_eq!(scope.fpga, fpga);
+@@ -2686,8 +2605,17 @@ mod tests {
+         let mut quiet = Board { gate_after: 2, frames: 3, ..Default::default() };
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+-        let (r, res) =
+-            start(&mut quiet, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, &Overrides::default(), false);
++        let (r, res) = start(
++            &mut quiet,
++            &test_cal(),
++            &settings(),
++            &FIRST_HORIZONTAL,
++            &mut shadows,
++            &mut fpga,
++            &afe,
++            &Overrides::default(),
++            false,
++        );
+         let (mut s2, _) = res.unwrap();
+         assert!(r.census.is_none());
+         let configured = whole.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4034).unwrap();
+@@ -2706,7 +2634,7 @@ mod tests {
+             || x.0 == 's'));
+         // a sweep change: AUTO's enable, then its interval and timeout
+         let at = quiet.log.len();
+-        s2.sweep(&mut quiet, Sweep::Auto);
++        s2.sweep(&mut quiet, Sweep::Auto, &v);
+         let w: Vec<(u32, u32)> = quiet.log[at..].iter().map(|x| (x.1, x.2)).collect();
+         assert_eq!(w, [(0x226c, 1), (0x2274, 0x1312d0), (0x2270, 0x2faf080)]);
+         assert_eq!(s2.s226c, 1);
+@@ -2714,10 +2642,78 @@ mod tests {
+ 
+     /// The first target configured on `board` with `s`, nothing armed: the shadows and the board's events so far.
+     fn configured(board: &mut Board, s: &Settings) -> Scope {
++        configured_at(board, s, &FIRST_HORIZONTAL)
++    }
++
++    /// `configured` at the horizontal setting `h`.
++    fn configured_at(board: &mut Board, s: &Settings, h: &Horizontal) -> Scope {
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+         let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
+-        start(board, &test_cal(), s, &mut shadows, &mut fpga, &afe, &Overrides::default(), false).1.unwrap().0
++        start(board, &test_cal(), s, h, &mut shadows, &mut fpga, &afe, &Overrides::default(), false).1.unwrap().0
++    }
++
++    // Break it catches: a horizontal change that writes another register order or another last word to a register
++    // than a start at that setting does from its acquisition words on (the acquisition, the horizontal words, the
++    // waveform gain, the mask unit, the system words, AUTO's timers of the new time base, the fine-trigger enable), the
++    // shadows left otherwise than by such a start, the ADC channel mode or a census written again, the lane inversion
++    // or filter flags of the board lost, a refused setting or an open bracket that writes, a view other than `view`'s.
++    #[test]
++    fn a_horizontal_change_is_the_configuration_of_a_start_at_it() {
++        let s = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let w = wpu(test_cal().record.gain);
++        let us = 1_000_000_000;
++        for to in [
++            Horizontal { timebase_fs: 2 * us, depth: 10_000, delay_fs: -4 * us },
++            Horizontal { timebase_fs: 50 * us, depth: 10_000, delay_fs: 0 },
++            Horizontal { timebase_fs: 500 * us, depth: 1_000_000, delay_fs: 100 * us },
++            Horizontal { timebase_fs: 200_000_000, depth: 1000, delay_fs: 0 },
++            FIRST_HORIZONTAL,
++        ] {
++            for inverting in [false, true] {
++                let mut want = Board { inverting, ..Default::default() };
++                let started = configured_at(&mut want, &s, &to);
++                let mut b = Board { inverting, ..Default::default() };
++                let mut scope = configured(&mut b, &s);
++                let n = b.log.len();
++                let v = scope.horizontal(&mut b, &to, &w, Band::Full, Sweep::Auto).unwrap();
++                assert_eq!(v, view(&to).unwrap());
++                assert_eq!(scope, started, "{:?}: the shadows of a start at it", to);
++                let change = &b.log[n..];
++                let k = want.log.iter().rposition(|x| x.1 == 0x3000 || x.1 == 0x3004).unwrap();
++                let k = k + want.log[k..].iter().position(|x| x.0 == 'w' && x.1 == spu::ACQUISITION).unwrap();
++                let pass = &want.log[k..];
++                assert_eq!(pass[0].2 & spu::ADC_ORDERING, spu::ADC_ORDERING, "the acquisition's first word");
++                let order = |l: &[(char, u32, u32)]| l.iter().map(|x| (x.0, x.1)).collect::<Vec<_>>();
++                assert_eq!(order(change), order(pass), "{:?}", to);
++                for &(_, reg, _) in pass {
++                    let last = |l: &[(char, u32, u32)]| l.iter().rev().find(|x| x.0 == 'w' && x.1 == reg).map(|x| x.2);
++                    assert_eq!(last(change), last(pass), "{:?}: {:#x}", to, reg);
++                }
++                assert!(!change.iter().any(|x| x.1 == 0x3000 || x.0 == 'a' || x.0 == 'g'));
++                let inv = writes_to_from(&b, n, spu::ACQUISITION).last().map(|x| x & spu::INVERSION);
++                assert_eq!(inv, Some(if inverting { spu::INVERSION } else { 0 }));
++            }
++        }
++        // the board's 20 MHz flags stay; a refused setting or an open bracket writes nothing
++        let mut b = Board::default();
++        let mut scope = configured(&mut b, &s);
++        let to = Horizontal { timebase_fs: 2 * us, depth: 10_000, delay_fs: 0 };
++        let n = b.log.len();
++        scope.horizontal(&mut b, &to, &w, Band::Limit20, Sweep::Normal).unwrap();
++        assert_eq!(
++            writes_to_from(&b, n, spu::ACQUISITION).last().map(|x| x & spu::FILTER_FLAGS),
++            Some(spu::FILTER_FLAGS)
++        );
++        assert_eq!(writes_to_from(&b, n, trig::AUTO), [0], "NORMAL");
++        assert_eq!(writes_to_from(&b, n, trig::AUTO_TIMEOUT), [auto_ticks(2 * us, HOLDOFF_FS).1]);
++        let before = (b.log.len(), scope);
++        let e =
++            scope.horizontal(&mut b, &Horizontal { depth: 5_000_000, ..to }, &w, Band::Full, Sweep::Auto).unwrap_err();
++        assert!(e.contains("not one covered"), "{}", e);
++        scope.fpga.s1000 |= BRACKET;
++        assert!(scope.horizontal(&mut b, &to, &w, Band::Full, Sweep::Auto).unwrap_err().contains("bit 8"));
++        assert_eq!(b.log.len(), before.0);
+     }
+ 
+     // Break it catches: an offset change whose DAC code or level words differ from what a start with that setting
+@@ -2879,7 +2875,17 @@ mod tests {
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+         let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
+-        let (r, res) = start(board, &test_cal(), s, &mut shadows, &mut fpga, &afe, &Overrides::default(), false);
++        let (r, res) = start(
++            board,
++            &test_cal(),
++            s,
++            &FIRST_HORIZONTAL,
++            &mut shadows,
++            &mut fpga,
++            &afe,
++            &Overrides::default(),
++            false,
++        );
+         let mut a = [0u16; 0x40];
+         for (reg, w) in r.afe_ch4 {
+             a[reg as usize] = w;
+diff --git a/hal/src/mho/handover.rs b/hal/src/mho/handover.rs
+index 34dda600..b3429452 100644
+--- a/hal/src/mho/handover.rs
++++ b/hal/src/mho/handover.rs
+@@ -19,14 +19,15 @@
+ 
+ use super::adc_start::{Fpga, Shadows, UNITS};
+ use super::first_frame::{
+-    check_settings, Band, Coupling, OffsetDac, Scope, Settings, Sweep, Vertical, CHANNEL, OFFSET_DAC,
++    check_settings, depth_of_text, depth_text, timebase_of_text, timebase_text, view, Band, Coupling, Horizontal,
++    OffsetDac, Scope, Settings, Sweep, Vertical, CHANNEL, OFFSET_DAC,
+ };
+ use std::path::Path;
+ 
+ /// The hand-over file.
+ pub const STATE: &str = "/run/oos-mho/start.state";
+ /// The first line, with the format's number.
+-pub const FORMAT: &str = "oos-mho-start-state 3";
++pub const FORMAT: &str = "oos-mho-start-state 4";
+ /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
+ pub const AFE_REGS: [u8; 26] = [
+     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
+@@ -48,6 +49,8 @@ pub struct State {
+     /// the setting the first target was configured with (CH4's vertical setting among it), and the waveform gain's
+     /// effective gain (`first_frame::Wpu`)
+     pub settings: Settings,
++    /// the horizontal setting the first target was configured with (time base, depth, position)
++    pub horizontal: Horizontal,
+     pub gain: f64,
+     /// the offset DAC's inputs from the calibration the start read at its scale (`first_frame::OffsetDac`)
+     pub dac: OffsetDac,
+@@ -62,24 +65,30 @@ pub struct State {
+ }
+ 
+ /// The RESULT line of a start that handed over the state with serial `serial`, CH4 at `scale_nv` (its whole mV/div;
+-/// a scale of the grid that is no whole number of mV/div in decimal mV).
+-pub fn result_line(serial: u64, scale_nv: i64) -> String {
++/// a scale of the grid that is no whole number of mV/div in decimal mV), at the time base and depth of `h`
++/// (`timebase_text`, `depth_text`; the start's position is 0).
++pub fn result_line(serial: u64, scale_nv: i64, h: &Horizontal) -> String {
+     format!(
+-        "RESULT: acquiring CH4 at 1 MOhm, DC, {} mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start {:016x})",
++        "RESULT: acquiring CH4 at 1 MOhm, DC, {} mV/div, {}, {} points, edge trigger on CH4 (own start {:016x})",
+         scale_nv as f64 / 1e6,
++        timebase_text(h.timebase_fs),
++        depth_text(h.depth),
+         serial
+     )
+ }
+ 
+ /// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line` of
+-/// it at a scale of the grid; None for any other line.
++/// it at a scale of the grid and a time base and depth `view` covers; None for any other line.
+ pub fn serial_of(line: &str) -> Option<u64> {
+     let line = line.trim();
+     let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
+     let n = hex(s, 16)?;
+-    let mv = line.strip_prefix("RESULT: acquiring CH4 at 1 MOhm, DC, ")?.split_once(" mV/div")?.0;
++    let (mv, rest) = line.strip_prefix("RESULT: acquiring CH4 at 1 MOhm, DC, ")?.split_once(" mV/div, ")?;
++    let (tb, rest) = rest.split_once(", ")?;
++    let depth = rest.split_once(" points, ")?.0;
+     let nv = (mv.parse::<f64>().ok()? * 1e6).round() as i64;
+-    (super::first_frame::on_grid(nv) && line == result_line(n, nv)).then_some(n)
++    let h = Horizontal { timebase_fs: timebase_of_text(tb)?, depth: depth_of_text(depth)?, delay_fs: 0 };
++    (super::first_frame::on_grid(nv) && view(&h).is_ok() && line == result_line(n, nv, &h)).then_some(n)
+ }
+ 
+ /// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
+@@ -162,6 +171,7 @@ pub fn text(s: &State) -> String {
+             },
+             if s.settings.vertical.band == Band::Full { "full" } else { "20mhz" }
+         ),
++        format!("horizontal {} {} {}", s.horizontal.timebase_fs, s.horizontal.depth, s.horizontal.delay_fs),
+         format!("gain {:016x}", s.gain.to_bits()),
+         format!("offset-dac {} {} {:016x} {}", s.dac.key, s.dac.zero, s.dac.lsb.to_bits(), s.dac.input),
+         format!("fpga {}", hex_words([f.s1000, f.s1010, f.select, f.align, f.s105c, f.adjust, f.s4004], 8)),
+@@ -200,6 +210,7 @@ pub fn parse(text: &str) -> Result<State, String> {
+         selector: 0,
+         cal: Vec::new(),
+         settings: Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: super::first_frame::FIRST },
++        horizontal: super::first_frame::FIRST_HORIZONTAL,
+         gain: 0.0,
+         dac: OffsetDac { key: 0, zero: 0, lsb: 0.0, input: 0 },
+         scope: Scope::default(),
+@@ -257,6 +268,7 @@ pub fn parse(text: &str) -> Result<State, String> {
+                 st.cal = t.iter().map(|p| p.to_string()).collect();
+             }
+             "settings" => st.settings = settings_of(&t).map_err(e)?,
++            "horizontal" => st.horizontal = horizontal_of(&t).map_err(e)?,
+             "gain" => {
+                 let g = hex(one()?, 16).map(f64::from_bits);
+                 st.gain = g.filter(|g| g.is_finite() && *g > 0.0).ok_or_else(|| e("not a finite positive gain"))?;
+@@ -311,6 +323,7 @@ pub fn parse(text: &str) -> Result<State, String> {
+         "selector",
+         "cal",
+         "settings",
++        "horizontal",
+         "gain",
+         "offset-dac",
+         "fpga",
+@@ -334,9 +347,14 @@ pub fn parse(text: &str) -> Result<State, String> {
+ }
+ 
+ /// The parsed state's parts agree: the offset DAC's record is of the setting's scale, the setting is within its
+-/// limits, CH4's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to CH4 at its
++/// limits, the horizontal setting one that `view` covers at position 0 (the start's, which the RESULT line does not
++/// name), CH4's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to CH4 at its
+ /// offset.
+ fn consistent(st: &State) -> Result<(), String> {
++    view(&st.horizontal).map_err(|_| "the horizontal setting is not one covered".to_string())?;
++    if st.horizontal.delay_fs != 0 {
++        return Err("the horizontal position is not the start's 0".into());
++    }
+     if st.dac.key != st.settings.vertical.scale_nv {
+         return Err("the offset DAC's record is not of the setting's scale".into());
+     }
+@@ -379,6 +397,17 @@ fn settings_of(t: &[&str]) -> Result<Settings, &'static str> {
+     Ok(Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep, vertical: Vertical { scale_nv, coupling, band } })
+ }
+ 
++/// The `horizontal` line's values: the time base (whole fs/div), the depth (points) and the position (whole fs);
++/// whether they are covered is checked with the rest (`parse`).
++fn horizontal_of(t: &[&str]) -> Result<Horizontal, &'static str> {
++    let [s, d, p] = t[..] else { return Err("not time base, depth and position") };
++    Ok(Horizontal {
++        timebase_fs: s.parse().map_err(|_| "not a whole time base")?,
++        depth: d.parse().map_err(|_| "not a whole depth")?,
++        delay_fs: p.parse().map_err(|_| "not a whole position")?,
++    })
++}
++
+ /// The `offset-dac` line's values: the record's key, its zero code, the volts per count (the bits of a binary64) and
+ /// the input-gain selector, as a setting's calibration must give them (`OffsetDac::check`: the key a scale of the grid,
+ /// the zero a DAC code, the codes of the offset limits inside the DAC's range).
+@@ -421,16 +450,19 @@ pub fn remove(path: &Path) -> Result<(), String> {
+ }
+ 
+ /// Whether the state `s` may be taken in the boot `boot` after the start whose RESULT text (`acq::START_RESULT`) is
+-/// `result`: the same boot, the serial and the scale of the last RESULT line, not taken before.
++/// `result`: the same boot, the serial, the scale, the time base and the depth of the last RESULT line, not taken
++/// before.
+ pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
+     if s.boot != boot {
+         return Err("the hand-over is of another boot".into());
+     }
+     let last = result.lines().rev().find(|l| l.trim().starts_with("RESULT:"));
+     match last.and_then(serial_of) {
+-        Some(n) if n == s.serial && last.map(str::trim) == Some(&result_line(n, s.settings.vertical.scale_nv)) => {}
++        Some(n)
++            if n == s.serial
++                && last.map(str::trim) == Some(&result_line(n, s.settings.vertical.scale_nv, &s.horizontal)) => {}
+         Some(n) if n == s.serial => {
+-            return Err("the last start's RESULT line names another scale than the hand-over".into())
++            return Err("the last start's RESULT line names another scale, time base or depth than the hand-over".into())
+         }
+         Some(_) => return Err("the hand-over is not of the last start".into()),
+         None => return Err("the last start handed nothing over (its RESULT line)".into()),
+@@ -459,6 +491,7 @@ pub fn take(path: &Path, boot: &str, result: &str, pid: u32) -> Result<State, St
+ 
+ #[cfg(test)]
+ mod tests {
++    use super::super::first_frame::FIRST_HORIZONTAL;
+     use super::*;
+     use std::os::unix::fs::PermissionsExt;
+ 
+@@ -487,6 +520,7 @@ mod tests {
+                 sweep: Sweep::Normal,
+                 vertical: super::super::first_frame::FIRST,
+             },
++            horizontal: FIRST_HORIZONTAL,
+             gain: 1.018_16,
+             dac: OffsetDac { key: 50_000_000, zero: 32_768, lsb: -1.0 / 16_384.0, input: 0 },
+             scope: scope_of(f, w),
+@@ -516,17 +550,33 @@ mod tests {
+         a.afe[3][10] = a.dac.code(a.settings.offset_nv);
+         a.gear[3] = Some(4);
+         assert_eq!(parse(&text(&a)).unwrap(), a, "another scale, coupling and bandwidth");
+-        assert!(text(&a).contains("settings -150000000 0 auto 100000000 gnd 20mhz\n"));
++        assert!(text(&a).contains("settings -150000000 0 auto 100000000 gnd 20mhz\nhorizontal 200000000000 10000 0\n"));
++        a.horizontal = Horizontal { timebase_fs: 2_000_000_000, depth: 1_000, delay_fs: 0 };
++        assert_eq!(parse(&text(&a)).unwrap(), a, "another time base and depth");
+         assert!(text(&a).contains(" 1\nfpga "), "the input gain last on the offset-dac line");
+-        assert_eq!(serial_of(&result_line(s.serial, 50_000_000)), Some(s.serial));
+-        assert_eq!(serial_of(&result_line(s.serial, 1_020_000)), Some(s.serial), "a fine scale");
+-        assert!(result_line(1, 10_000_000_000).contains("DC, 10000 mV/div, 200 us/div"));
+-        assert_eq!(serial_of(&result_line(s.serial, 50_000_001)), None, "off the grid");
++        assert_eq!(serial_of(&result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL)), Some(s.serial));
++        assert_eq!(serial_of(&result_line(s.serial, 1_020_000, &FIRST_HORIZONTAL)), Some(s.serial), "a fine scale");
++        assert!(result_line(1, 10_000_000_000, &FIRST_HORIZONTAL).contains("DC, 10000 mV/div, 200 us/div"));
++        assert_eq!(serial_of(&result_line(s.serial, 50_000_001, &FIRST_HORIZONTAL)), None, "off the grid");
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 12)"), None);
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 0123456789abcdef)"), None, "not the whole line");
+-        assert_eq!(serial_of(&result_line(5, 50_000_000).replace("0000000000000005", "+000000000000005")), None);
++        assert_eq!(
++            serial_of(&result_line(5, 50_000_000, &FIRST_HORIZONTAL).replace("0000000000000005", "+000000000000005")),
++            None
++        );
+         assert_eq!(serial_of("RESULT: IT MEASURES: the probe compensation signal on CH4"), None);
+-        assert!(result_line(1, 50_000_000).contains("own start 0000000000000001"));
++        assert!(result_line(1, 50_000_000, &FIRST_HORIZONTAL).contains("own start 0000000000000001"));
++        // other time bases and depths of the grid, by their screen's names
++        let fast = Horizontal { timebase_fs: 200_000_000, depth: 1_000, delay_fs: 0 };
++        assert!(result_line(1, 50_000_000, &fast).contains("50 mV/div, 200 ns/div, 1k points, edge"));
++        assert_eq!(serial_of(&result_line(7, 50_000_000, &fast)), Some(7));
++        let deep = Horizontal { timebase_fs: 20_000_000_000_000, depth: 1_000_000, delay_fs: 0 };
++        assert!(result_line(1, 50_000_000, &deep).contains("20 ms/div, 1M points"));
++        assert_eq!(serial_of(&result_line(7, 50_000_000, &deep)), Some(7));
++        let refused = Horizontal { timebase_fs: 1_000_000_000, depth: 10_000, delay_fs: 0 };
++        assert_eq!(serial_of(&result_line(7, 50_000_000, &refused)), None, "1 GSa/s: not covered");
++        assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("1k points", "1000 points")), None);
++        assert_eq!(serial_of(&result_line(7, 50_000_000, &fast).replace("200 ns/div", "0.2 us/div")), None);
+     }
+ 
+     // Break it catches: a malformed file taken (each form below), a word of the file in a message.
+@@ -560,6 +610,15 @@ mod tests {
+             (replace("settings", "settings -1000000001 0 auto 50000000 dc full"), "outside its limits"),
+             (replace("settings", "settings -150000000 375000001 auto 50000000 dc full"), "outside its limits"),
+             (replace("settings", "settings -150000000 0 normal 100000000 dc full"), "not of the setting's scale"),
++            (without("horizontal"), "missing: horizontal"),
++            (replace("horizontal", "horizontal 200000000000 10000"), "time base, depth and position"),
++            (replace("horizontal", "horizontal 2e11 10000 0"), "whole time base"),
++            (replace("horizontal", "horizontal 200000000000 10k 0"), "whole depth"),
++            (replace("horizontal", "horizontal 200000000000 10000 x"), "whole position"),
++            (replace("horizontal", "horizontal 1000000000 10000 0"), "horizontal setting is not one covered"),
++            (replace("horizontal", "horizontal 200000000000 5000000 0"), "horizontal setting is not one covered"),
++            (replace("horizontal", "horizontal 200000000000 10000 1000000000000000"), "not one covered"),
++            (replace("horizontal", "horizontal 200000000000 10000 -400000000000"), "position is not the start's 0"),
+             (without("offset-dac"), "missing: offset-dac"),
+             (replace("offset-dac", "offset-dac 50000000 32768 bf10000000000000"), "key, zero, coefficient and input"),
+             (replace("offset-dac", "offset-dac 5e7 32768 bf10000000000000 0"), "whole key"),
+@@ -606,13 +665,19 @@ mod tests {
+         write(&path, &s).unwrap();
+         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+         assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+-        let result = format!("RESULT: refused before\n{}\n", result_line(s.serial, 50_000_000));
++        let result = format!("RESULT: refused before\n{}\n", result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL));
+         let other = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+         assert!(take(&path, other, &result, 9).unwrap_err().contains("another boot"));
+-        assert!(take(&path, BOOT, &result_line(5, 50_000_000), 9).unwrap_err().contains("not of the last start"));
+-        let other_scale = format!("{}\n", result_line(s.serial, 100_000_000));
++        assert!(take(&path, BOOT, &result_line(5, 50_000_000, &FIRST_HORIZONTAL), 9)
++            .unwrap_err()
++            .contains("not of the last start"));
++        let other_scale = format!("{}\n", result_line(s.serial, 100_000_000, &FIRST_HORIZONTAL));
+         assert!(take(&path, BOOT, &other_scale, 9).unwrap_err().contains("names another scale"));
+-        let failed = format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial, 50_000_000));
++        let deep = Horizontal { depth: 100_000, ..FIRST_HORIZONTAL };
++        let other_depth = format!("{}\n", result_line(s.serial, 50_000_000, &deep));
++        assert!(take(&path, BOOT, &other_depth, 9).unwrap_err().contains("time base or depth"));
++        let failed =
++            format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial, 50_000_000, &FIRST_HORIZONTAL));
+         assert!(take(&path, BOOT, &failed, 9).unwrap_err().contains("handed nothing over"));
+         assert_eq!(take(&path, BOOT, &result, 9).unwrap(), s);
+         assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).unwrap().taken, Some(9));
+diff --git a/hal/src/mho/horizontal.rs b/hal/src/mho/horizontal.rs
+new file mode 100644
+index 00000000..fc2e4253
+--- /dev/null
++++ b/hal/src/mho/horizontal.rs
+@@ -0,0 +1,489 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! CH4's horizontal setting, as the stock timing preparation takes it (protocols/mho-acquisition.md, section 1.4): the
++//! time base (a step of the 1-2-5 grid), an explicit memory depth and the horizontal position, the sample rate the
++//! stock rate rule gives for them, and every count that follows (`View`): the sample period, the selected memory range,
++//! the transfer length, the pre- and post-trigger points with the post-fine delay, the allocation, the frame cap and the
++//! frames of a capture. `first_frame` composes the acquisition and horizontal configuration from a `View` (and
++//! re-exports this module). Arithmetic only; nothing here touches the board.
++//!
++//! **What is covered** (`view` refuses the rest, with the reason): CH4 alone (lane mode 1), Normal acquisition, the
++//! depths 1k, 10k, 100k and 1M points (`DEPTHS`, the stock depth selectors 1 to 4), rates up to 500 MSa/s (`RATE_MAX`),
++//! a whole number of 1 to 1000 samples per pixel over a full screen of 1000 pixels (so the stock preparation's Sinc
++//! factor is 1, its linear ratio 1:1 and its compression 1, and the transfer is the selected memory range itself),
++//! a capture whose record and AUTO timeout fit half the capture's limit (`FRAME_TIME_MAX_FS`), a read within one read
++//! of the card-to-host stream (`READ_MAX`), and the trigger point on the screen (`delay_limit_fs`). With 10k points
++//! that is 2 µs/div to 20 ms/div; the other depths shift the range by their factor (1k from 200 ns/div, 1M from
++//! 200 µs/div), less the time bases whose substituted rate gives no whole number of samples per pixel.
++
++use super::first_frame::{auto_ticks, CLOCK_CYCLE_FS, HOLDOFF_FS, TRIGGER_LIMIT_US};
++
++/// Lane mode 1's maximum rate and lane count in the stock board tables of series 900 (CH4 alone).
++pub const LANE_MAX_RATE: u64 = 4_000_000_000;
++pub const LANES: u32 = 1;
++/// The DDR burst-point count and memory budget of the stock tables.
++pub const BURST_POINTS: u32 = 32;
++pub const MEMORY_BUDGET: u32 = 0x0200_0000;
++/// The first target's time base (200 µs/div, in fs) and explicit depth (10,000 points).
++pub const TIMEBASE_FS: i64 = 200_000_000_000;
++pub const DEPTH: u32 = 10_000;
++/// The depths covered: the stock depth selectors 1 to 4 (points per lane). The larger ones (10M and up; 5M the series
++/// refuses) need the transfer's compression (more than 1000 samples per pixel) and frames beyond one read.
++pub const DEPTHS: [u32; 4] = [1_000, 10_000, 100_000, 1_000_000];
++/// The highest rate covered, Sa/s. Above it the stock acquisition configuration replaces the offset bypass that this
++/// module's configuration writes with the interleave (Stray) correction from the unit's stray files, which OOS does not
++/// read, and from 1 GSa/s its bandwidth rule selects FIR profiles; neither is implemented.
++pub const RATE_MAX: u64 = 500_000_000;
++/// The stock rate substitutions: the rate the formula gives, the rate programmed instead (Sa/s).
++pub const RATE_SUBSTITUTIONS: [(u64, u64); 8] = [
++    (20_000_000, 10_000_000),
++    (40_000_000, 25_000_000),
++    (100_000_000, 50_000_000),
++    (200_000_000, 125_000_000),
++    (400_000_000, 250_000_000),
++    (625_000_000, 500_000_000),
++    (1_250_000_000, 1_000_000_000),
++    (2_500_000_000, 2_000_000_000),
++];
++/// The pixels of the screen's ten divisions, and the samples a pixel may hold without the transfer's compression.
++pub const PIXELS: i64 = 1000;
++pub const PIXEL_POINTS_MAX: i64 = 1000;
++/// The longest a capture may take to its first readable frame in the worst case, the record's span and AUTO's timeout
++/// (fs): half the capture's limit (`TRIGGER_LIMIT_US`), so that a frame AUTO forces is read well within it.
++pub const FRAME_TIME_MAX_FS: i64 = TRIGGER_LIMIT_US as i64 * 1_000_000_000 / 2;
++/// The largest single read of the card-to-host stream (`first_frame::read_once`, the DMA buffer's largest read).
++pub const READ_MAX: usize = crate::dho::bus::MAX_READ;
++/// The time bases a screen's value may name: the 1-2-5 grid from 1 ns/div to 1000 s/div (fs/div).
++pub const TIMEBASE_MIN_FS: i64 = 1_000_000;
++pub const TIMEBASE_MAX_FS: i64 = 1_000_000_000_000_000_000;
++
++/// CH4's horizontal setting: the time base (fs/div, a step of the 1-2-5 grid), the explicit depth (points) and the
++/// horizontal position (fs: the time at the screen's centre relative to the trigger, positive shows more after it).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Horizontal {
++    pub timebase_fs: i64,
++    pub depth: u32,
++    pub delay_fs: i64,
++}
++
++/// The first target's horizontal setting: 200 µs/div, 10,000 points, position 0.
++pub const FIRST_HORIZONTAL: Horizontal = Horizontal { timebase_fs: TIMEBASE_FS, depth: DEPTH, delay_fs: 0 };
++
++/// Whether `fs` is a step of the 1-2-5 grid (1, 2 or 5 times a power of ten fs) from `TIMEBASE_MIN_FS` to
++/// `TIMEBASE_MAX_FS`.
++pub fn timebase_on_grid(fs: i64) -> bool {
++    timebase_grid().any(|s| s == fs)
++}
++
++fn timebase_grid() -> impl Iterator<Item = i64> {
++    (6..=18u32).flat_map(|e| [1, 2, 5].map(|m| m * 10i64.pow(e))).filter(|&s| s <= TIMEBASE_MAX_FS)
++}
++
++/// The step of the grid that a time base in s/div (a screen's binary32 value) stands for: the step within a millionth
++/// of it, None when no step is.
++pub fn timebase_key(s: f64) -> Option<i64> {
++    let fs = s * 1e15;
++    timebase_grid().find(|&k| (k as f64 - fs).abs() <= k as f64 * 1e-6)
++}
++
++/// A time base of the grid as the screen writes it: whole s, ms, us or ns per division in the largest of them that
++/// holds it whole (`200 us/div`); a value below 1 ns in fs.
++pub fn timebase_text(fs: i64) -> String {
++    for (unit, name) in
++        [(1_000_000_000_000_000, "s"), (1_000_000_000_000, "ms"), (1_000_000_000, "us"), (1_000_000, "ns")]
++    {
++        if fs >= unit && fs % unit == 0 {
++            return format!("{} {}/div", fs / unit, name);
++        }
++    }
++    format!("{} fs/div", fs)
++}
++
++/// The time base a `timebase_text` names, None for any other text.
++pub fn timebase_of_text(t: &str) -> Option<i64> {
++    let (n, unit) = t.strip_suffix("/div")?.split_once(' ')?;
++    let scale: i64 = match unit {
++        "s" => 1_000_000_000_000_000,
++        "ms" => 1_000_000_000_000,
++        "us" => 1_000_000_000,
++        "ns" => 1_000_000,
++        "fs" => 1,
++        _ => return None,
++    };
++    let fs = n.parse::<i64>().ok().filter(|&v| v > 0)?.checked_mul(scale)?;
++    (timebase_text(fs) == t).then_some(fs)
++}
++
++/// A depth as the screen's menu writes it: `1k`, `10k`, `100k`, `1M`.
++pub fn depth_text(points: u32) -> String {
++    if points >= 1_000_000 && points.is_multiple_of(1_000_000) {
++        format!("{}M", points / 1_000_000)
++    } else if points >= 1000 && points.is_multiple_of(1000) {
++        format!("{}k", points / 1000)
++    } else {
++        points.to_string()
++    }
++}
++
++/// The depth a `depth_text` names, None for any other text.
++pub fn depth_of_text(t: &str) -> Option<u32> {
++    let (n, k) = match t.strip_suffix('M').or_else(|| t.strip_suffix('k')) {
++        Some(n) => (n, if t.ends_with('M') { 1_000_000 } else { 1000 }),
++        None => (t, 1),
++    };
++    let points = n.parse::<u32>().ok()?.checked_mul(k)?;
++    (depth_text(points) == t).then_some(points)
++}
++
++/// The prepared rate for an explicit depth, Sa/s: `min(lane maximum, trunc(trunc(D * 10^15 / S) / 10))`, then the stock
++/// substitution (`RATE_SUBSTITUTIONS`); 0 for a time base that is not positive (the stock division by 0 gives 0).
++pub fn rate(depth: u32, timebase_fs: i64) -> u64 {
++    if timebase_fs <= 0 {
++        return 0;
++    }
++    let r = ((depth as u128 * 1_000_000_000_000_000 / timebase_fs as u128) / 10).min(LANE_MAX_RATE as u128) as u64;
++    RATE_SUBSTITUTIONS.iter().find(|s| s.0 == r).map_or(r, |s| s.1)
++}
++
++/// The sample period, fs (0 for a rate of 0).
++pub fn dt_fs(rate: u64) -> i64 {
++    1_000_000_000_000_000u64.checked_div(rate).unwrap_or(0) as i64
++}
++
++/// The allocation per frame in burst quanta (Normal mode).
++pub fn allocation(depth: u32, lanes: u32) -> u32 {
++    let aggregate = depth.wrapping_mul(lanes);
++    let quanta = (aggregate.wrapping_add(6 * BURST_POINTS + 64) / BURST_POINTS).max(32);
++    let q = if aggregate < 25_000_000 { quanta.next_power_of_two() } else { (quanta / 2048 + 1) * 2048 };
++    q.min(0x00f8_0000)
++}
++
++/// The frame cap of a capture bank, the first frame index of bank 1 (`MEMORY_BUDGET / 2 - 0x100000` quanta over `q`;
++/// 1 when none fits, as stock substitutes).
++pub fn frame_cap(q: u32) -> u32 {
++    let frames = (MEMORY_BUDGET / 2).wrapping_sub(0x10_0000).checked_div(q).unwrap_or(0);
++    if (frames as i32) > 0 {
++        frames
++    } else {
++        1
++    }
++}
++
++/// Frames of one continuous capture (the ordinary frame-count limits: a nonlimiting configured maximum, no mask, sweep
++/// not SINGLE, zoom off): the workload budget `4 x 10^13 / (dt x D x L + S x L x 4 x 10^7 / dt)`, the bank cap, the
++/// screen-points limit, halved for series 900, at least 1. In 128-bit arithmetic: `S x 4 x 10^7` exceeds 64 bits from
++/// 500 µs/div on (on the covered settings the result is the same either way); 1 for a sample period that is not
++/// positive.
++pub fn run_frames(dt: i64, timebase_fs: i64, depth: u32, lanes: u32, cap: u32) -> u32 {
++    if dt <= 0 {
++        return 1;
++    }
++    let (dt, s, l) = (dt as i128, timebase_fs as i128, lanes as i128);
++    let first = dt * depth as i128 * l;
++    let second = s * l * 40_000_000 / dt;
++    let budget = 40_000_000_000_000i128.checked_div(first + second).unwrap_or(0).clamp(1, u32::MAX as i128) as u32;
++    let mut n = budget.min(cap) as i128;
++    let screen = 10 * s / dt;
++    if screen > 0 && n * screen * l * 30 > 60_000_000 {
++        n = 60_000_000 / screen / l.max(1) / 30;
++    }
++    (n / 2).max(1) as u32
++}
++
++/// The transmit count of `points`: rounded up to a multiple of eight.
++pub fn tx8(points: u32) -> u32 {
++    points.wrapping_add(7) & !7
++}
++
++/// The acquisition-delay code by lane mode 1 and rate (Normal column; 13 for rates not in the stock table).
++pub fn delay_code(rate: u64) -> u32 {
++    match rate {
++        4_000_000_000 => 5,
++        2_000_000_000 | 1_000_000_000 | 500_000_000 => 6,
++        250_000_000 => 8,
++        _ => 13,
++    }
++}
++
++/// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
++pub fn frame_bytes(points: u32, lanes: u32) -> usize {
++    16 + 2 * points as usize * lanes as usize
++}
++
++/// The view of a horizontal setting `h`, as the stock preparation computes it: the rate and sample period; the screen
++/// span `T - 5 * S` to `T + 5 * S` at the position T and the record from `T0 = T - trunc(D * dt / 2)`, so that the
++/// selected memory range (whole points per pixel `S / 100 / dt`, 1000 pixels) starts at `(D - memory length) / 2`
++/// whatever the position, with no fraction; Sinc 1, linear 1:1, compression 1, transfer length P = the memory length;
++/// the post-trigger points `ceil((D * dt + T0) / dt)` (the span 0 taken as 1), the pre-trigger points the rest of D
++/// (at least 0), the post-fine delay `D * dt + T0 - post * dt`; the allocation, frame cap and frames of a capture.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct View {
++    pub h: Horizontal,
++    pub rate: u64,
++    pub dt: i64,
++    pub memory_start: u32,
++    pub memory_length: u32,
++    pub points: u32,
++    pub pre: u32,
++    pub post: u32,
++    pub post_fine: i64,
++    pub q: u32,
++    pub cap: u32,
++    pub run_frames: u32,
++}
++
++impl View {
++    /// The trigger point's sample in a frame: the pre-trigger points less the memory range's start.
++    pub fn trigger_index(&self) -> u32 {
++        self.pre.saturating_sub(self.memory_start)
++    }
++}
++
++/// The position's limit at the time base `timebase_fs` with the sample period `dt`, fs: the trigger point on the screen,
++/// a sample inside either edge (`5 * S - dt` either side of the centre).
++pub fn delay_limit_fs(timebase_fs: i64, dt: i64) -> i64 {
++    5 * timebase_fs - dt
++}
++
++/// The view of `h`, Err where it leaves what this module covers (the module's header), naming the setting and the
++/// limit (no unit data).
++pub fn view(h: &Horizontal) -> Result<View, String> {
++    let (s, d) = (h.timebase_fs, h.depth);
++    let what = || format!("{} at {} points", timebase_text(s), depth_text(d));
++    if !DEPTHS.contains(&d) {
++        return Err(format!("the depth {} points is not one covered (1k, 10k, 100k, 1M)", depth_text(d)));
++    }
++    if !timebase_on_grid(s) {
++        return Err(format!("{} is not a time base of the 1-2-5 grid", timebase_text(s)));
++    }
++    let rate = rate(d, s);
++    if rate > RATE_MAX {
++        return Err(format!("{}: {} MSa/s is above the 500 MSa/s covered", what(), rate / 1_000_000));
++    }
++    let dt = dt_fs(rate);
++    let pixel = s / 100;
++    if dt == 0 || s % 100 != 0 || pixel % dt != 0 || !(1..=PIXEL_POINTS_MAX).contains(&(pixel / dt)) {
++        return Err(format!(
++            "{}: {} MSa/s gives no whole number of 1 to 1000 samples per pixel",
++            what(),
++            rate as f64 / 1e6
++        ));
++    }
++    let memory_length = PIXELS * (pixel / dt);
++    if memory_length > d as i64 || (d as i64 - memory_length) % 2 != 0 {
++        return Err(format!("{}: the screen is not a centred part of the record", what()));
++    }
++    let (_, timeout) = auto_ticks(s, HOLDOFF_FS);
++    let worst = d as i128 * dt as i128 + timeout as i128 * CLOCK_CYCLE_FS as i128;
++    if worst > FRAME_TIME_MAX_FS as i128 {
++        return Err(format!(
++            "{}: the record and AUTO's timeout take longer than {} ms",
++            what(),
++            FRAME_TIME_MAX_FS / 1_000_000_000_000
++        ));
++    }
++    let span = d as i64 * dt;
++    let limit = delay_limit_fs(s, dt);
++    if h.delay_fs.unsigned_abs() > limit as u64 {
++        return Err(format!(
++            "{}: the position {} us is beyond ±{} us (the trigger point on the screen)",
++            what(),
++            h.delay_fs as f64 / 1e9,
++            limit as f64 / 1e9
++        ));
++    }
++    // pre and post from T0 (no external trigger, no Scan)
++    let t0 = h.delay_fs - span / 2;
++    let v = match span + t0 {
++        0 => 1,
++        v => v,
++    };
++    let post = (v + dt - 1) / dt;
++    let pre = (d as i64 - post).max(0);
++    let memory_start = (d as i64 - memory_length) / 2;
++    let q = allocation(d, LANES);
++    let cap = frame_cap(q);
++    let frames = run_frames(dt, s, d, LANES, cap);
++    let points = memory_length as u32;
++    if frames as usize * frame_bytes(points, LANES) > READ_MAX {
++        return Err(format!("{}: a capture's frames do not fit one read", what()));
++    }
++    Ok(View {
++        h: *h,
++        rate,
++        dt,
++        memory_start: memory_start as u32,
++        memory_length: points,
++        points,
++        pre: pre as u32,
++        post: post as u32,
++        post_fine: v - post * dt,
++        q,
++        cap,
++        run_frames: frames,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const US: i64 = 1_000_000_000;
++
++    fn h(timebase_fs: i64, depth: u32, delay_fs: i64) -> Horizontal {
++        Horizontal { timebase_fs, depth, delay_fs }
++    }
++
++    // Break it catches: the substitution not applied or applied before the lane cap, a rate rounded instead of
++    // truncated, a division by a zero time base or rate.
++    #[test]
++    fn the_rate_is_the_stock_rule() {
++        assert_eq!(rate(10_000, 200 * US), 5_000_000);
++        assert_eq!(rate(10_000, 2 * US), 500_000_000);
++        assert_eq!(rate(10_000, 10 * US), 50_000_000, "100 MSa/s substituted");
++        assert_eq!(rate(10_000, 5 * US), 125_000_000, "200 MSa/s substituted");
++        assert_eq!(rate(10_000, 50 * US), 10_000_000, "20 MSa/s substituted");
++        assert_eq!(rate(1_000_000, 500 * US), 125_000_000);
++        assert_eq!(rate(10_000, 1_000_000), LANE_MAX_RATE, "the lane's maximum");
++        assert_eq!(rate(1000, 3 * US), 33_333_333);
++        assert_eq!((rate(10_000, 0), dt_fs(0)), (0, 0));
++        // the frames of a capture: the stock worked example and products beyond 64 bits (500 µs/div, 20 ms/div)
++        assert_eq!(run_frames(200_000_000, 200 * US, 10_000, 1, 30_720), 9);
++        assert_eq!(run_frames(2_000_000, 2 * US, 10_000, 1, 30_720), 100);
++        assert_eq!(run_frames(500_000_000, 500 * US, 10_000, 1, 30_720), 3);
++        assert_eq!(run_frames(20_000_000_000, 20_000 * US, 10_000, 1, 30_720), 1);
++        assert_eq!(run_frames(0, 200 * US, 10_000, 1, 30_720), 1, "no sample period");
++    }
++
++    // Break it catches: a count of the view off (the memory range not centred or with a fraction, the transfer not the
++    // memory length, pre and post not from T0 with the position, the post-fine delay's sign, the frames of a capture),
++    // the trigger point's sample in the frame not the pre-trigger points less the range's start.
++    #[test]
++    fn the_view_of_each_setting_is_the_stock_formulas() {
++        let v = view(&h(2 * US, 10_000, 0)).unwrap();
++        assert_eq!((v.rate, v.dt, v.memory_start, v.points), (500_000_000, 2_000_000, 0, 10_000));
++        assert_eq!((v.pre, v.post, v.post_fine, v.q, v.cap, v.run_frames), (5000, 5000, 0, 512, 30_720, 100));
++        // the substituted 10 MSa/s at 50 µs/div: five samples per pixel, the screen the record's middle half
++        let v = view(&h(50 * US, 10_000, 0)).unwrap();
++        assert_eq!((v.rate, v.memory_start, v.memory_length, v.points), (10_000_000, 2500, 5000, 5000));
++        assert_eq!((v.pre, v.post, v.trigger_index()), (5000, 5000, 2500));
++        // 1M points at 500 µs/div: 125 MSa/s, 625 samples per pixel
++        let v = view(&h(500 * US, 1_000_000, 0)).unwrap();
++        assert_eq!((v.memory_start, v.memory_length, v.q, v.cap, v.run_frames), (187_500, 625_000, 32_768, 480, 1));
++        // 1k at 200 ns/div: one sample a pixel at 500 MSa/s, 1000 frames a capture
++        let v = view(&h(200_000_000, 1000, 0)).unwrap();
++        assert_eq!((v.rate, v.points, v.pre, v.q, v.run_frames), (500_000_000, 1000, 500, 64, 1000));
++        // the position -4 µs at 2 µs/div: the pre- and post-trigger points the stock system writes for it
++        let v = view(&h(2 * US, 10_000, -4 * US)).unwrap();
++        assert_eq!((v.pre, v.post, v.post_fine, v.memory_start, v.trigger_index()), (7000, 3000, 0, 0, 7000));
++        let v = view(&h(2 * US, 10_000, 4 * US)).unwrap();
++        assert_eq!((v.pre, v.post, v.trigger_index()), (3000, 7000, 3000));
++        // a position between two samples: the post points rounded up, the rest a negative post-fine delay
++        let v = view(&h(2 * US, 10_000, -4 * US - 1_000_000)).unwrap();
++        assert_eq!((v.pre, v.post, v.post_fine), (7000, 3000, -1_000_000));
++        // the position's limits: a sample inside the screen's edges, the memory range unchanged
++        let at = |d| view(&h(50 * US, 10_000, d));
++        let limit = delay_limit_fs(50 * US, 100_000_000);
++        assert_eq!(limit, 250 * US - 100_000_000);
++        assert_eq!(at(limit).map(|v| (v.memory_start, v.trigger_index())), Ok((2500, 1)));
++        assert_eq!(at(-limit).map(|v| (v.memory_start, v.trigger_index())), Ok((2500, 4999)));
++        for bad in [limit + 1, -limit - 1, 250 * US, i64::MIN, i64::MAX] {
++            assert!(at(bad).unwrap_err().contains("the trigger point on the screen"), "{}", bad);
++        }
++    }
++
++    // Break it catches: a setting outside what is covered taken (a depth beyond 1M or the series' refused 5M, a time
++    // base off the grid, a rate above 500 MSa/s, a substituted rate that gives a fraction of a sample per pixel, a
++    // record whose span and AUTO's timeout exceed half the capture's limit), a value of the unit in a message.
++    #[test]
++    fn what_is_not_covered_is_refused() {
++        for (bad, why) in [
++            (h(200 * US, 10_000_000, 0), "the depth 10M points is not one covered"),
++            (h(200 * US, 5_000_000, 0), "the depth 5M points"),
++            (h(200 * US, 0, 0), "the depth 0 points"),
++            (h(300 * US, 10_000, 0), "300 us/div is not a time base of the 1-2-5 grid"),
++            (h(0, 10_000, 0), "not a time base"),
++            (h(-200 * US, 10_000, 0), "not a time base"),
++            (h(US, 10_000, 0), "1 us/div at 10k points: 1000 MSa/s is above the 500 MSa/s covered"),
++            (h(100 * US, 1_000_000, 0), "100 us/div at 1M points: 1000 MSa/s"),
++            (h(5 * US, 10_000, 0), "125 MSa/s gives no whole number"),
++            (h(US, 1000, 0), "50 MSa/s gives no whole number"),
++            (h(500_000_000, 1000, 0), "500 ns/div at 1k points: 125 MSa/s gives no whole number"),
++            (
++                h(50_000 * US, 10_000, 0),
++                "50 ms/div at 10k points: the record and AUTO's timeout take longer than 1000 ms",
++            ),
++            (h(1_000_000_000 * US, 1_000_000, 0), "1000 s/div"),
++        ] {
++            assert!(view(&bad).unwrap_err().contains(why), "{:?}: {}", bad, view(&bad).unwrap_err());
++        }
++    }
++
++    // Break it catches: a covered setting whose frames do not fit one read, a capture beyond its bank, a memory range
++    // outside the record, a worst-case capture beyond half the limit, the trigger point off the frame at the position's
++    // limits; the covered time bases of each depth not the ones the module's header names.
++    #[test]
++    fn every_covered_setting_fits_the_read_the_bank_and_the_capture_limit() {
++        let ms = 1000 * US;
++        let covered = |d: u32| -> Vec<i64> { timebase_grid().filter(|&s| view(&h(s, d, 0)).is_ok()).collect() };
++        let from = |first: i64| -> Vec<i64> {
++            let all =
++                [1, 2, 5].iter().flat_map(|m| [m * US / 10, m * US, m * 10 * US, m * 100 * US, m * ms, m * 10 * ms]);
++            let mut v: Vec<i64> = all.filter(|&s| s >= first && s <= 20 * ms).collect();
++            v.sort();
++            v
++        };
++        let without = |v: Vec<i64>, gone: &[i64]| -> Vec<i64> { v.into_iter().filter(|s| !gone.contains(s)).collect() };
++        assert_eq!(covered(1000), without(from(200_000_000), &[500_000_000, US, 5 * US]));
++        assert_eq!(covered(10_000), without(from(2 * US), &[5 * US]));
++        assert_eq!(covered(100_000), without(from(20 * US), &[50 * US]));
++        assert_eq!(covered(1_000_000), without(from(200 * US), &[]));
++        for d in DEPTHS {
++            for s in covered(d) {
++                let v = view(&h(s, d, 0)).unwrap();
++                let bytes = v.run_frames as usize * frame_bytes(v.points, LANES);
++                assert!(bytes <= READ_MAX && frame_bytes(v.points, LANES) <= READ_MAX, "{} {}", s, d);
++                assert_eq!(tx8(v.points), v.points, "the transmit count is the read's");
++                assert!(v.run_frames >= 1 && v.run_frames <= v.cap && v.q * (2 * v.cap) <= MEMORY_BUDGET);
++                assert!(v.memory_start + v.memory_length <= d && v.pre + v.post == d);
++                assert_eq!((v.memory_length as i64 * v.dt, v.post_fine), (10 * s, 0), "the screen's ten divisions");
++                let limit = delay_limit_fs(s, v.dt);
++                for p in [limit, -limit] {
++                    let w = view(&h(s, d, p)).unwrap();
++                    assert!((1..w.points).contains(&w.trigger_index()), "{} {} {}", s, d, p);
++                    assert_eq!((w.memory_start, w.memory_length), (v.memory_start, v.memory_length));
++                }
++            }
++        }
++    }
++
++    // Break it catches: a screen's binary32 time base not taken as its step, a step's or depth's text that does not come
++    // back, a text that is not the screen's form taken.
++    #[test]
++    fn time_bases_and_depths_have_the_screens_names() {
++        assert_eq!(timebase_key(200e-6f32 as f64), Some(200 * US));
++        assert_eq!(timebase_key(2e-7f32 as f64), Some(200_000_000));
++        assert_eq!(timebase_key(1000.0), Some(1_000_000_000 * US));
++        assert_eq!((timebase_key(3e-6), timebase_key(1e-10)), (None, None));
++        for s in timebase_grid() {
++            assert_eq!(timebase_of_text(&timebase_text(s)), Some(s), "{}", s);
++            assert!(timebase_on_grid(s));
++        }
++        assert_eq!(
++            [200_000_000, 2 * US, 200 * US, 20_000 * US, 1_000_000 * US].map(timebase_text),
++            ["200 ns/div", "2 us/div", "200 us/div", "20 ms/div", "1 s/div"]
++        );
++        for bad in ["0.2 us/div", "2000 ns/div", "200 us", "x us/div", "-2 us/div", "200 ps/div"] {
++            assert_eq!(timebase_of_text(bad), None, "{}", bad);
++        }
++        assert_eq!(DEPTHS.map(depth_text), ["1k", "10k", "100k", "1M"]);
++        for d in DEPTHS {
++            assert_eq!(depth_of_text(&depth_text(d)), Some(d));
++        }
++        for bad in ["1000", "10K", "0.5M", "1000k", "k", "-1k"] {
++            assert_eq!(depth_of_text(bad), None, "{}", bad);
++        }
++        assert!(!timebase_on_grid(300 * US) && !timebase_on_grid(100_000));
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 7e5f8a9c..a633fcb6 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -48,6 +48,7 @@ pub mod counter;
+ pub mod datalines;
+ pub mod first_frame;
+ pub mod handover;
++pub mod horizontal;
+ pub mod la;
+ pub mod lmk04826;
+ pub mod lock;
+diff --git a/ui/src/board/mho/own.rs b/ui/src/board/mho/own.rs
+index 640a09e3..648cd782 100644
+--- a/ui/src/board/mho/own.rs
++++ b/ui/src/board/mho/own.rs
+@@ -192,7 +192,7 @@ impl Own {
+         }
+         Ok(Own {
+             scope: s.scope,
+-            view: ff::view()?,
++            view: ff::view(&s.horizontal)?,
+             settings: s.settings,
+             cal,
+             book,
+@@ -319,7 +319,7 @@ impl Own {
+         self.single_done = false;
+         let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
+         if sweep != self.settings.sweep {
+-            self.scope.sweep(io, sweep);
++            self.scope.sweep(io, sweep, &self.view);
+             self.settings.sweep = sweep;
+         }
+         if let Some(v) = now.vertical {
+@@ -381,8 +381,12 @@ impl Own {
+ /// ratio (volts at the probe tip), the sample interval, the trigger at the record's pre-trigger points, the range of
+ /// codes 0 to 65535 in those volts.
+ fn frame(f: &ff::Frame, v: &ff::View, ground: i64, inc: f32, probe: f64) -> Frame {
+-    let mut out =
+-        Frame { dt: v.dt as f64 / 1e15, pre: v.pre as usize, acq: (v.rate as f64, f.codes.len()), ..Frame::default() };
++    let mut out = Frame {
++        dt: v.dt as f64 / 1e15,
++        pre: v.trigger_index() as usize,
++        acq: (v.rate as f64, f.codes.len()),
++        ..Frame::default()
++    };
+     let p = probe as f32;
+     out.ch[ff::CHANNEL] = ff::volts(&f.codes, ground, inc).into_iter().map(|x| x * p).collect();
+     let lim = ff::volts(&[0, u16::MAX], ground, inc);
+@@ -814,7 +818,7 @@ mod tests {
+         afe[0x2e] = 0x1ecb;
+         Own {
+             scope,
+-            view: ff::view().unwrap(),
++            view: ff::view(&ff::FIRST_HORIZONTAL).unwrap(),
+             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
+             cal: book.cal(&ff::FIRST).unwrap(),
+             book,
+@@ -1101,6 +1105,7 @@ mod tests {
+             selector: 14,
+             cal: Vec::new(),
+             settings: ff::Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: ff::FIRST },
++            horizontal: ff::FIRST_HORIZONTAL,
+             gain: ff::wpu(cal.record.gain).effective,
+             dac: ff::OffsetDac::of(&cal),
+             scope: ff::Scope {

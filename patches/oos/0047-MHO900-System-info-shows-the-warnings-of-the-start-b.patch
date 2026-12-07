@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:47:57 +0100
+Subject: [PATCH] MHO900: System info shows the warnings of the start, beside
+ its result
+
+The own start reports a data line whose run at its applied tap is under
+OOS's margin of 9 taps as a WARNING line, not a failure: the stock
+training accepts the line. At boot nobody reads the start's report, and
+System info shows only a failed start's RESULT line, so such a warning
+went unseen whenever the start handed the board over.
+
+oos-mho-live writes the report's WARNING lines before the RESULT line
+into /tmp/oos-mho-start.result (the previous commit).
+acq::start_warnings takes them from that text; Board::start_warnings
+(default: none) gives them to System info, which shows them in amber
+under "Acquisition start", with a failed start's reason in red when
+there is one. start_failure and the hand-over's check still take the
+last RESULT line, so the warnings change neither. A failure of the
+screen's acquisition keeps them before its own RESULT line.
+
+Tests: the warnings taken from the text whether the start failed or not
+and the result unchanged by them; System info's rows for a warning; a
+failure of the screen's acquisition keeping them.
+
+Behaviour: System info lists the start's warnings. The DHO800/DHO900 are
+unchanged.
+---
+ changelog.d/mho-start-warnings.md |  4 ++++
+ hal/src/mho/acq.rs                | 10 ++++++++++
+ ui/src/board/mho/mod.rs           |  6 ++++++
+ ui/src/board/mho/own.rs           | 14 ++++++++++++--
+ ui/src/board/mod.rs               |  4 ++++
+ ui/src/ui/sysinfo.rs              | 26 ++++++++++++++++----------
+ 6 files changed, 52 insertions(+), 12 deletions(-)
+ create mode 100644 changelog.d/mho-start-warnings.md
+
+diff --git a/changelog.d/mho-start-warnings.md b/changelog.d/mho-start-warnings.md
+new file mode 100644
+index 00000000..2d695360
+--- /dev/null
++++ b/changelog.d/mho-start-warnings.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900: System info shows the warnings of the last start of the acquisition board under "Acquisition start", such
++  as a data line under OOS's margin of 9 taps, also when the start handed the board over ([MHO900](docs/mho.md)).
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 93f26203..4cab48c1 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -151,6 +151,12 @@ pub fn start_failure(text: &str) -> Option<String> {
+     (!taken).then(|| last.to_string())
+ }
+ 
++/// The warnings of the last start, from the text of `START_RESULT`: its `WARNING:` lines (the margin report of the
++/// own start's data lines, `adc_start::margin_lines`), whether or not it failed.
++pub fn start_warnings(text: &str) -> Vec<String> {
++    text.lines().map(str::trim).filter(|l| l.starts_with("WARNING:")).map(str::to_string).collect()
++}
++
+ /// Power and detect lines of the acquisition board the stock start script drives through sysfs, in its order:
+ /// (GPIO number, name, value written). The LA probe detect is an input. None of them is named in OOS's device tree.
+ pub const POWER_LINES: [(u32, &str, Option<u8>); 4] = [
+@@ -321,6 +327,10 @@ mod tests {
+         assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
+         assert_eq!(start_failure("no result\n"), None);
+         assert!(start_failure("RESULT: no acquisition was read; the lines above say how far it got").is_some());
++        let warned = "WARNING: ADC 1 data line(s) 7 (8 taps) hold ...\nRESULT: a frame was read\n";
++        assert_eq!(start_warnings(warned), ["WARNING: ADC 1 data line(s) 7 (8 taps) hold ..."]);
++        assert_eq!(start_failure(warned), None);
++        assert!(start_warnings(failed).is_empty());
+     }
+ 
+     #[test]
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index d32e1038..e903c8cc 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -316,6 +316,12 @@ impl Board for Mho {
+         oos_hal::mho::acq::start_failure(&text)
+     }
+ 
++    /// The warnings `oos-mho-live` left beside the start's result line (`acq::start_warnings`).
++    fn start_warnings(&self) -> Vec<String> {
++        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).unwrap_or_default();
++        oos_hal::mho::acq::start_warnings(&text)
++    }
++
+     fn temp_limits(&self) -> (f32, f32) {
+         // the SoC's (the same RK3399 as on the DHO800/DHO900); the FPGA's zone's hot trip (its device tree)
+         (85.0, 75.0)
+diff --git a/ui/src/board/mho/own.rs b/ui/src/board/mho/own.rs
+index 4ddd9587..cbdc4af3 100644
+--- a/ui/src/board/mho/own.rs
++++ b/ui/src/board/mho/own.rs
+@@ -209,8 +209,13 @@ fn fail<I: ff::Io>(
+     let line = format!("RESULT: the screen's acquisition stopped: {}; {}", why, off());
+     eprintln!("oos-ui mho: {}", line);
+     lock(out).status = format!("MHO900: the acquisition stopped: {}", why);
++    // the start's warnings stay, before the new result line
++    let before = std::fs::read_to_string(result).unwrap_or_default();
++    let mut text: String = oos_hal::mho::acq::start_warnings(&before).iter().map(|w| format!("{}\n", w)).collect();
++    text += &line;
++    text.push('\n');
+     let tmp = result.with_extension("new");
+-    let _ = std::fs::write(&tmp, line + "\n").and_then(|_| std::fs::rename(&tmp, result));
++    let _ = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, result));
+ }
+ 
+ /// The ADCs' and front ends' supplies switched off (`bringup::power_down`); what it did, or what failed.
+@@ -585,6 +590,7 @@ mod tests {
+         let e = o.pass(&mut b, &out, &mut ok).unwrap_err();
+         assert!(e.contains("returned 20014 bytes"), "{}", e);
+         let path = std::env::temp_dir().join(format!("oos-mho-own-result-{}", std::process::id()));
++        std::fs::write(&path, "WARNING: ADC 1 data line(s) 7 (8 taps)\nRESULT: acquiring CH4 (own start 1)\n").unwrap();
+         ACTIVE.store(true, Ordering::Relaxed);
+         let n = b.log.len();
+         let mut switched = false;
+@@ -596,7 +602,11 @@ mod tests {
+         assert!(b.log[n..].iter().any(|x| x.0 == 'w' && x.1 == 0x4004), "the stop sequence");
+         assert!(!ACTIVE.load(Ordering::Relaxed));
+         let text = std::fs::read_to_string(&path).unwrap();
+-        assert!(text.starts_with("RESULT: the screen's acquisition stopped: the read returned 20014 bytes"));
++        assert!(text.starts_with(
++            "WARNING: ADC 1 data line(s) 7 (8 taps)\nRESULT: the screen's acquisition stopped: the \
++                                  read returned 20014 bytes"
++        ));
++        assert_eq!(oos_hal::mho::acq::start_warnings(&text).len(), 1, "the start's warning kept");
+         assert!(text.trim_end().ends_with("; the supplies are off"), "{}", text);
+         assert!(oos_hal::mho::acq::start_failure(&text).is_some());
+         assert!(lock(&out).status.contains("the acquisition stopped"));
+diff --git a/ui/src/board/mod.rs b/ui/src/board/mod.rs
+index 26a3065e..77b87a31 100644
+--- a/ui/src/board/mod.rs
++++ b/ui/src/board/mod.rs
+@@ -191,6 +191,10 @@ pub trait Board: Sync + 'static {
+     fn start_failure(&self) -> Option<String> {
+         None
+     }
++    /// the warnings of the last start of the acquisition board (System info), whether or not it failed
++    fn start_warnings(&self) -> Vec<String> {
++        Vec::new()
++    }
+     /// alarm limits (degC): SoC, FPGA
+     fn temp_limits(&self) -> (f32, f32);
+     fn thermal_zones(&self) -> Vec<Zone>;
+diff --git a/ui/src/ui/sysinfo.rs b/ui/src/ui/sysinfo.rs
+index cd3e95d4..39c30d4a 100644
+--- a/ui/src/ui/sysinfo.rs
++++ b/ui/src/ui/sysinfo.rs
+@@ -82,13 +82,16 @@ fn bytes(b: u64) -> String {
+     si_short(b as f64, "B")
+ }
+ 
+-/// The rows of a failed start of the acquisition board (`Board::start_failure`): its reason, under its own heading;
+-/// none when it did not fail.
+-fn start_rows(failure: Option<String>) -> Vec<Row> {
+-    match failure {
+-        Some(why) => vec![Row::Head("Acquisition start".into()), Row::Note(format!("failed: {}", why), RED)],
+-        None => Vec::new(),
++/// The rows of the last start of the acquisition board: a failure's reason (`Board::start_failure`) and its warnings
++/// (`Board::start_warnings`), under their own heading; none when it neither failed nor warned.
++fn start_rows(failure: Option<String>, warnings: Vec<String>) -> Vec<Row> {
++    if failure.is_none() && warnings.is_empty() {
++        return Vec::new();
+     }
++    let mut rows = vec![Row::Head("Acquisition start".into())];
++    rows.extend(failure.map(|why| Row::Note(format!("failed: {}", why), RED)));
++    rows.extend(warnings.into_iter().map(|w| Row::Note(w, AMBER)));
++    rows
+ }
+ 
+ /// Colour of a temperature against a warning and a limit.
+@@ -252,7 +255,7 @@ impl Ui {
+             d.push(Row::Head("Warnings".into()));
+             d.extend(p.warnings.iter().map(|w| Row::Note(w.clone(), AMBER)));
+         }
+-        d.extend(start_rows(board().start_failure()));
++        d.extend(start_rows(board().start_failure(), board().start_warnings()));
+         d
+     }
+ 
+@@ -406,13 +409,16 @@ mod tests {
+     // Break it catches: a failed start of the board left out of System info, or a start that did not fail shown there.
+     #[test]
+     fn a_failed_start_of_the_board_shows_its_reason() {
+-        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()));
++        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()), Vec::new());
+         assert!(matches!(&rows[..], [Row::Head(h), Row::Note(n, c)]
+             if h == "Acquisition start" && n == "failed: the bring-up stopped at clock: PLL2 not locked" && *c == RED));
+-        assert!(start_rows(None).is_empty());
++        assert!(start_rows(None, Vec::new()).is_empty());
++        // a start that handed the board over with a warning of its margin report
++        let rows = start_rows(None, vec!["WARNING: ADC 1 data line(s) 7 (8 taps)".into()]);
++        assert!(matches!(&rows[..], [Row::Head(_), Row::Note(n, c)] if n.starts_with("WARNING: ADC 1") && *c == AMBER));
+         // the DHO800/DHO900 have no such start
+         #[cfg(oos_board = "dho")]
+-        assert_eq!(board().start_failure(), None);
++        assert!(board().start_failure().is_none() && board().start_warnings().is_empty());
+     }
+ 
+     #[test]

@@ -1,0 +1,320 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:18:48 +0100
+Subject: [PATCH] MHO900: one program drives the acquisition board at a time
+
+oos-fpgad's bring-up and first acquisition and oos-ui's acquisition
+thread all drive the MHO900's acquisition board, and nothing kept them
+apart but a convention of oos-mho-live (switch the screen to the demo,
+wait 4 s). Loading the FPGA while a screen read the board through the
+register window locked an MHO98 up (issue #491), and a bench run of
+`oos-fpgad bringup` over SSH while oos-ui acquires is the same hazard;
+two programs writing the board also compose their read-modify-writes
+from shadows the other one changed.
+
+oos_hal::mho::lock takes an advisory flock on /run/oos-mho/board.lock
+(the folder made 0700, the file 0600), without waiting, and writes the
+holder's name and process ID into it; a second program is refused with
+that name. The lock ends with its holder's process, however it ends, and
+a new boot has none. An existing folder must be a folder (not a link)
+that only its owner may write, and the lock file a file (opened without
+following a link). `oos-fpgad bringup` takes it before it requests its
+first line (the straps), `mho-start` after --yes, before anything is
+switched on, and both hold it for their run; oos-ui's MHO900 acquisition
+threads (the replay and `--fpga-live`) take it before they open the
+register window and hold it for their life. mho-poll, the read-only
+watcher run by hand beside another program, is left as it is: watching a
+driver at work is what it is for. A refusal switches nothing on and
+writes nothing; the thread shows it in its status line.
+
+Tests: a second taker refused while the first holds it, the holder
+named, the lock free again when the holder lets go, the folder and file
+modes, an existing folder kept as it is, a folder others may write, a
+link as the folder or the file and a folder as the file refused.
+
+Behaviour: bringup and mho-start refuse while oos-ui acquires from the
+board, and oos-ui's acquisition refuses while either runs. The
+DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-board-lock.md |   4 +
+ fpgad/src/mho/bringup.rs      |   2 +
+ fpgad/src/mho/mod.rs          |  13 ++++
+ fpgad/src/mho/start.rs        |   1 +
+ hal/src/mho/lock.rs           | 139 ++++++++++++++++++++++++++++++++++
+ hal/src/mho/mod.rs            |   1 +
+ ui/src/board/mho/hw.rs        |   1 +
+ ui/src/board/mho/live.rs      |   2 +
+ ui/src/board/mho/mod.rs       |  10 +++
+ 9 files changed, 173 insertions(+)
+ create mode 100644 changelog.d/mho-board-lock.md
+ create mode 100644 hal/src/mho/lock.rs
+
+diff --git a/changelog.d/mho-board-lock.md b/changelog.d/mho-board-lock.md
+new file mode 100644
+index 00000000..4e4c0008
+--- /dev/null
++++ b/changelog.d/mho-board-lock.md
+@@ -0,0 +1,4 @@
++Changed:
++
++- MHO900: one program drives the acquisition board at a time: `oos-fpgad bringup` and `mho-start` refuse while oos-ui
++  acquires from the board (and the other way round), naming the program that holds it ([MHO900](docs/mho.md)).
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index dcaec0c0..031f68cf 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -178,6 +178,8 @@ pub(super) fn run(args: &[String]) -> i32 {
+             return 1;
+         }
+     };
++    // the board's lock before the first line is requested (the straps): another driver's run is never touched
++    let Some(_lock) = super::take_board("oos-fpgad bringup", "bringup: refused") else { return 2 };
+     let straps = straps();
+     let cycles = plan.contains(&"cycle") || plan.contains(&"census");
+     if cycles || repeat > 0 {
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index a1025853..76ec8169 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -52,6 +52,9 @@
+ //!       with a unit's table FILE: equal, differs, or written by one only, with the documented reason, and the counts;
+ //!       never a value of the unit's table. Reads only.
+ //!
++//! `bringup` and `mho-start` take the board's lock (`oos_hal::mho::lock`) before they request a line or switch anything
++//! on, and hold it for their run; while another program holds it (oos-ui acquiring, another run) they refuse, naming it.
++//!
+ //! Every other command but `model` (answered by the neutral part) and `help` is refused.
+ 
+ #[cfg(target_os = "linux")]
+@@ -61,6 +64,16 @@ mod clocktable;
+ #[cfg(target_os = "linux")]
+ mod start;
+ 
++/// The board's lock (`oos_hal::mho::lock`) for `who`, held by the caller for its run; None after the refusal is
++/// printed after `prefix`, with nothing switched on or written.
++#[cfg(target_os = "linux")]
++fn take_board(who: &str, prefix: &str) -> Option<oos_hal::mho::lock::Lock> {
++    use oos_hal::mho::lock;
++    lock::take(std::path::Path::new(lock::LOCK), who)
++        .map_err(|e| println!("{}: {}; nothing switched on or written", prefix, e))
++        .ok()
++}
++
+ /// The value after option `k` in `args`.
+ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index aec1fc40..361a1064 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -150,6 +150,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         );
+         return 0;
+     }
++    let Some(_lock) = super::take_board("oos-fpgad mho-start", "RESULT: refused") else { return 2 };
+     if let Err(code) = bring_up(args, table, image) {
+         return code;
+     }
+diff --git a/hal/src/mho/lock.rs b/hal/src/mho/lock.rs
+new file mode 100644
+index 00000000..a5c96ffc
+--- /dev/null
++++ b/hal/src/mho/lock.rs
+@@ -0,0 +1,139 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! One program drives the MHO900's acquisition board at a time. Loading the FPGA while another program reads the
++//! board through the register window locked an MHO98 up (issue #491); two programs writing the same registers would
++//! each compose their words from shadows the other has changed. So every program that powers, loads, writes or reads
++//! the board takes this lock first and holds it for as long as it drives the board: `oos-fpgad bringup` and
++//! `mho-start` for their run, oos-ui's acquisition thread for its life. A program that finds it held refuses, naming
++//! the holder; nothing waits for it.
++//!
++//! The lock is an advisory `flock` on `LOCK` in a folder of its own in RAM (`RUN_DIR`, made 0700), so it ends with
++//! the process that holds it, whatever way that ends, and a new boot has none.
++
++use std::io::Write;
++use std::path::Path;
++
++/// The folder of the board's run-time files (the lock, the start's hand-over), root's alone.
++pub const RUN_DIR: &str = "/run/oos-mho";
++/// The lock file.
++pub const LOCK: &str = "/run/oos-mho/board.lock";
++
++/// The lock, held until it is dropped.
++#[derive(Debug)]
++pub struct Lock {
++    _file: std::fs::File,
++}
++
++/// Makes `dir` (and its parents) with mode 0700 when it is not there. An existing one must be a folder itself (not a
++/// link) that no group or other user may write, else Err: a folder others can change could swap the file a name
++/// stands for.
++pub fn run_dir(dir: &Path) -> Result<(), String> {
++    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
++    match std::fs::symlink_metadata(dir) {
++        Ok(m) if m.is_dir() && m.permissions().mode() & 0o022 == 0 => Ok(()),
++        Ok(_) => Err(format!("{}: not a folder only its owner may write", dir.display())),
++        Err(_) => std::fs::DirBuilder::new()
++            .recursive(true)
++            .mode(0o700)
++            .create(dir)
++            .map_err(|e| format!("{}: {}", dir.display(), e)),
++    }
++}
++
++/// Takes the lock at `path` for `who` (the program and what it does, for the refusal another program prints): its
++/// folder made first (`run_dir`), the file opened (0600 when new), the lock taken without waiting, then `who` and the
++/// process ID written into the file. Err names the holder when another program holds it, or the error.
++pub fn take(path: &Path, who: &str) -> Result<Lock, String> {
++    use std::os::unix::fs::OpenOptionsExt;
++    if let Some(d) = path.parent() {
++        run_dir(d)?;
++    }
++    let mut f = std::fs::OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create(true)
++        .truncate(false)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW)
++        .open(path)
++        .map_err(|e| format!("{}: {}", path.display(), e))?;
++    if !f.metadata().map_err(|e| format!("{}: {}", path.display(), e))?.is_file() {
++        return Err(format!("{}: not a file", path.display()));
++    }
++    match f.try_lock() {
++        Ok(()) => {
++            let name = format!("{} (pid {})\n", who, std::process::id());
++            f.set_len(0)
++                .and_then(|_| f.write_all(name.as_bytes()))
++                .map_err(|e| format!("{}: {}", path.display(), e))?;
++            Ok(Lock { _file: f })
++        }
++        Err(std::fs::TryLockError::WouldBlock) => {
++            let holder = std::fs::read_to_string(path).unwrap_or_default();
++            let holder = holder.trim();
++            Err(format!(
++                "{} drives the acquisition board (it holds {})",
++                if holder.is_empty() { "another program" } else { holder },
++                path.display()
++            ))
++        }
++        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {}", path.display(), e)),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt;
++
++    fn dir(name: &str) -> std::path::PathBuf {
++        let d = std::env::temp_dir().join(format!("oos-mho-lock-{}-{}", name, std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        d
++    }
++
++    // Break it catches: a second driver let in while the first holds the lock, a refusal that does not name the
++    // holder, a lock that outlives its holder, a folder others can read.
++    #[test]
++    fn one_driver_at_a_time() {
++        let d = dir("one");
++        let path = d.join("run/board.lock");
++        let first = take(&path, "oos-fpgad bringup").unwrap();
++        let mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
++        assert_eq!(mode, 0o700);
++        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++        let e = take(&path, "oos-ui").unwrap_err();
++        assert!(e.starts_with(&format!("oos-fpgad bringup (pid {}) drives", std::process::id())), "{}", e);
++        drop(first);
++        let second = take(&path, "oos-ui").unwrap();
++        assert!(std::fs::read_to_string(&path).unwrap().starts_with("oos-ui (pid "));
++        assert!(take(&path, "oos-fpgad").unwrap_err().contains("oos-ui"));
++        drop(second);
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++
++    // Break it catches: an existing folder's mode changed, a file that cannot be made taken as the lock, a folder
++    // others may write or a link taken as the lock's place, a link or a folder taken as the lock file.
++    #[test]
++    fn an_existing_folder_is_kept_and_a_bad_path_refused() {
++        let d = dir("keep");
++        std::fs::create_dir_all(&d).unwrap();
++        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let l = take(&d.join("board.lock"), "x").unwrap();
++        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o755);
++        drop(l);
++        assert!(take(&d.join("board.lock/x"), "x").is_err());
++        std::os::unix::fs::symlink(d.join("board.lock"), d.join("link.lock")).unwrap();
++        assert!(take(&d.join("link.lock"), "x").is_err(), "a link as the lock file");
++        std::fs::create_dir(d.join("dir.lock")).unwrap();
++        assert!(take(&d.join("dir.lock"), "x").is_err(), "a folder as the lock file");
++        let open = d.join("open");
++        std::fs::create_dir(&open).unwrap();
++        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
++        assert!(take(&open.join("board.lock"), "x").unwrap_err().contains("only its owner may write"));
++        std::os::unix::fs::symlink(&d, d.join("via")).unwrap();
++        assert!(take(&d.join("via/board.lock"), "x").unwrap_err().contains("not a folder"));
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 759b0542..33a36a8c 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -49,6 +49,7 @@ pub mod datalines;
+ pub mod first_frame;
+ pub mod la;
+ pub mod lmk04826;
++pub mod lock;
+ pub mod recipe;
+ pub mod settings;
+ pub mod snapshot;
+diff --git a/ui/src/board/mho/hw.rs b/ui/src/board/mho/hw.rs
+index 34726b4e..93c507b4 100644
+--- a/ui/src/board/mho/hw.rs
++++ b/ui/src/board/mho/hw.rs
+@@ -452,6 +452,7 @@ fn run(out: &HwShared) {
+         eprintln!("oos-ui mho: {}", s);
+         lock(out).status = s;
+     };
++    let Some(_lock) = super::board_lock(&status) else { return };
+     let Some((s, settings, mut bar, mut c2h)) = open(&status) else { return };
+     let (settings, mut afe) = with_afe(settings, &status);
+     adc_lines(&mut bar, &s, &status);
+diff --git a/ui/src/board/mho/live.rs b/ui/src/board/mho/live.rs
+index eb9366e7..5e3906e7 100644
+--- a/ui/src/board/mho/live.rs
++++ b/ui/src/board/mho/live.rs
+@@ -24,6 +24,8 @@ pub(super) fn spawn(file: String, n: u32, period_ms: u64) -> LiveShared {
+             eprintln!("oos-ui mho-live: {}", s);
+             lock(&out).2 = s;
+         };
++        // one driver of the board at a time, held for the loop's life (`oos_hal::mho::lock`)
++        let Some(_lock) = super::board_lock(&status) else { return };
+         let s =
+             match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| snapshot::Snapshot::parse(&t))
+             {
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index 32104a90..56ed5bbe 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -327,6 +327,16 @@ impl Board for Mho {
+     }
+ }
+ 
++/// The board's lock for an acquisition thread (`oos_hal::mho::lock`: one driver of the board at a time), held for the
++/// thread's life; None after the refusal went to its status line.
++#[cfg(target_os = "linux")]
++fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
++    use oos_hal::mho::lock;
++    lock::take(std::path::Path::new(lock::LOCK), "oos-ui")
++        .map_err(|e| status(format!("MHO900: {}: `oos-mho-live` again when it has ended", e)))
++        .ok()
++}
++
+ /// Where the frames of the panel MCU are written, for owners who try the panel (docs/mho.md); it stops at `LOG_MAX`.
+ #[cfg(all(target_os = "linux", not(test)))]
+ const PANEL_LOG: &str = "/tmp/oos-panel.log";

@@ -1,0 +1,142 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:35:38 +0100
+Subject: [PATCH] Boot image: the device tree may be raw in `second`, for
+ U-Boot
+
+U-Boot boots an Android boot image v0 and takes a device tree that stands
+alone in its `second` section; it does not read Rockchip's RSCE container.
+oos-bootimg.py build --raw-dtb puts the device tree there as it is, and
+info and unpack show it. The update reads the tree of an image through
+fdt::tree_of, which takes either form, so a kexec start compares trees the
+same way on both kinds of card.
+
+Behaviour: unchanged for images with an RSCE container.
+---
+ boot/oos-bootimg.py   | 19 ++++++++++++-------
+ hal/src/update/fdt.rs | 13 +++++++++++++
+ hal/src/update/mod.rs |  8 +++-----
+ 3 files changed, 28 insertions(+), 12 deletions(-)
+
+diff --git a/boot/oos-bootimg.py b/boot/oos-bootimg.py
+index 09688893..5fb666da 100755
+--- a/boot/oos-bootimg.py
++++ b/boot/oos-bootimg.py
+@@ -166,7 +166,7 @@ def dtb_bootargs(dtb):
+             return ""
+ 
+ 
+-def build(kernel, dtb, ramdisk, name=None, cmdline=None):
++def build(kernel, dtb, ramdisk, name=None, cmdline=None, raw_dtb=False):
+     name = name or DEFAULT_NAME
+     check_kernel(kernel)
+     # The loader hashes with the RK3399 crypto engine, which works on 32-bit words: a ramdisk whose length is not a
+@@ -176,7 +176,8 @@ def build(kernel, dtb, ramdisk, name=None, cmdline=None):
+     bootargs = dtb_bootargs(dtb)
+     if not bootargs:
+         print("warning: the DTB has no /chosen/bootargs; the loader builds the kernel command line from it", file=sys.stderr)
+-    second = rsce([("rk-kernel.dtb", dtb)])
++    # U-Boot takes a raw device tree from `second`; the stock loader wants its RSCE container
++    second = dtb + bytes(-len(dtb) % 4) if raw_dtb else rsce([("rk-kernel.dtb", dtb)])
+     if len(ramdisk) + len(second) > RAMDISK_SECOND_LIMIT:
+         raise SystemExit("ramdisk + DTB container too large for the loader")
+     cl = (cmdline if cmdline is not None else bootargs).encode()[:511]
+@@ -214,9 +215,12 @@ def info(path):
+     print(f"  page {f[7]}, header_version {f[8]}, name {name!r}")
+     print(f"  cmdline field: {cmdline!r}")
+     print(f"  id {blob[ID_OFFSET:ID_OFFSET + 20].hex()}  {'OK' if idok else 'WRONG (the loader would refuse this image)'}")
+-    for name, data in rsce_entries(s):
+-        extra = f", bootargs {dtb_bootargs(data)!r}" if name.endswith(".dtb") else ""
+-        print(f"  RSCE {name}: {len(data)} bytes{extra}")
++    if s[:4] == b"\xd0\x0d\xfe\xed":
++        print(f"  raw DTB: {len(s)} bytes, bootargs {dtb_bootargs(s)!r}")
++    else:
++        for name, data in rsce_entries(s):
++            extra = f", bootargs {dtb_bootargs(data)!r}" if name.endswith(".dtb") else ""
++            print(f"  RSCE {name}: {len(data)} bytes{extra}")
+     return idok
+ 
+ 
+@@ -229,6 +233,7 @@ def main():
+     b.add_argument("--ramdisk")
+     b.add_argument("--name", default=None)
+     b.add_argument("--cmdline")
++    b.add_argument("--raw-dtb", action="store_true", help="the DTB itself as `second` (U-Boot), not an RSCE container")
+     b.add_argument("--out", required=True)
+     sp.add_parser("info").add_argument("image")
+     u = sp.add_parser("unpack")
+@@ -238,7 +243,7 @@ def main():
+     a = ap.parse_args()
+     if a.cmd == "build":
+         rd = open(a.ramdisk, "rb").read() if a.ramdisk else mini_ramdisk()
+-        blob = build(open(a.kernel, "rb").read(), open(a.dtb, "rb").read(), rd, a.name, a.cmdline)
++        blob = build(open(a.kernel, "rb").read(), open(a.dtb, "rb").read(), rd, a.name, a.cmdline, a.raw_dtb)
+         open(a.out, "wb").write(blob)
+         info(a.out)
+     elif a.cmd == "info":
+@@ -249,7 +254,7 @@ def main():
+         os.makedirs(a.dir, exist_ok=True)
+         open(os.path.join(a.dir, "kernel"), "wb").write(k)
+         open(os.path.join(a.dir, "ramdisk"), "wb").write(r)
+-        for name, data in rsce_entries(s):
++        for name, data in ([("board.dtb", s)] if s[:4] == b"\xd0\x0d\xfe\xed" else rsce_entries(s)):
+             open(os.path.join(a.dir, name), "wb").write(data)
+         open(os.path.join(a.dir, "cmdline.txt"), "wb").write(blob[64:576].split(b"\0")[0] + b"\n")
+     elif a.cmd == "mini-ramdisk":
+diff --git a/hal/src/update/fdt.rs b/hal/src/update/fdt.rs
+index 66b904b2..eea5dfb6 100644
+--- a/hal/src/update/fdt.rs
++++ b/hal/src/update/fdt.rs
+@@ -205,6 +205,15 @@ impl Fdt {
+ }
+ 
+ /// A file of a Rockchip resource container (RSCE, the `second` section of an image).
++/// The device tree in the `second` section of an image: an RSCE container with `TREE` for the stock loader, or the
++/// device tree itself (magic 0xd00dfeed) for U-Boot, which takes a raw tree from there.
++pub fn tree_of(second: &[u8]) -> Result<&[u8], String> {
++    if second.get(..4) == Some(&[0xd0, 0x0d, 0xfe, 0xed]) {
++        return Ok(second);
++    }
++    rsce_file(second, TREE)
++}
++
+ pub fn rsce_file<'a>(blob: &'a [u8], name: &str) -> Result<&'a [u8], String> {
+     if blob.get(..4) != Some(b"RSCE") || blob.len() < 16 {
+         return Err("the device tree section is no RSCE container".into());
+@@ -549,6 +558,10 @@ mod tests {
+         b[512 + 264..512 + 268].copy_from_slice(&(dtb.len() as u32).to_le_bytes());
+         b.extend_from_slice(&dtb);
+         assert_eq!(rsce_file(&b, TREE).unwrap(), &dtb[..]);
++        assert_eq!(tree_of(&b).unwrap(), &dtb[..], "the stock loader's container");
++        if dtb.starts_with(&[0xd0, 0x0d, 0xfe, 0xed]) {
++            assert_eq!(tree_of(&dtb).unwrap(), &dtb[..], "U-Boot's raw tree");
++        }
+         assert!(rsce_file(&b, "other").is_err());
+         assert!(rsce_file(&dtb, TREE).is_err());
+     }
+diff --git a/hal/src/update/mod.rs b/hal/src/update/mod.rs
+index 9b258383..9fee0a3e 100644
+--- a/hal/src/update/mod.rs
++++ b/hal/src/update/mod.rs
+@@ -479,8 +479,7 @@ pub fn kexec_stage(
+         // reached into them and the started kernel found no root (seen on the unit). kexec-tools loads above them.
+         match running_tree {
+             Some(run) => {
+-                let old_dt = fdt::rsce_file(&booted, fdt::TREE)
+-                    .map_err(|e| format!("the running image's device tree: {}", e))?;
++                let old_dt = fdt::tree_of(&booted).map_err(|e| format!("the running image's device tree: {}", e))?;
+                 let (t, _) =
+                     fdt::with_loader_changes(old_dt, old_dt, run).map_err(|e| format!("the device tree: {}", e))?;
+                 Some(t)
+@@ -491,9 +490,8 @@ pub fn kexec_stage(
+         let Some(run) = running_tree else {
+             return Err("the image brings another device tree than the one this scope started with, and this build cannot start a kernel with another tree".into());
+         };
+-        let new_dt = fdt::rsce_file(dt, fdt::TREE).map_err(|e| format!("the new image's device tree: {}", e))?;
+-        let old_dt =
+-            fdt::rsce_file(&booted, fdt::TREE).map_err(|e| format!("the running image's device tree: {}", e))?;
++        let new_dt = fdt::tree_of(dt).map_err(|e| format!("the new image's device tree: {}", e))?;
++        let old_dt = fdt::tree_of(&booted).map_err(|e| format!("the running image's device tree: {}", e))?;
+         let (t, n) =
+             fdt::with_loader_changes(new_dt, old_dt, run).map_err(|e| format!("the new device tree: {}", e))?;
+         r.say(format!("device tree: another one; the kexec start tries it, with the {} changes the loader made to the running one", n));

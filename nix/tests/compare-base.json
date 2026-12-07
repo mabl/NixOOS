@@ -1,0 +1,6 @@
+{
+  "registers/plan-matrix": {
+    "patch": "0026",
+    "why": "the MHO900's `oos-fpgad help` names the new read-only commands `calfiles` (0025) and `clock-table` (0026) and bringup's `--clock-table FILE` (0026), bringup's steps `cycle` (0028) and `census` with `--census-twice` (0029), its step `afe` with `--values` (0030), its step `adc-start` (0033), `--afe-words FILE` for the first acquisition (0037) and `--line-check-seconds N` for the ADC start (0040); the plan matrix of this family is that help text and the refusal of `plan`, which stays"
+  }
+}

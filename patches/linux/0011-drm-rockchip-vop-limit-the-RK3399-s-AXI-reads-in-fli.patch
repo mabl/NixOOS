@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 11:46:48 +0100
+Subject: [PATCH] drm/rockchip: vop: limit the RK3399's AXI reads in flight to
+ 30
+
+VOP_SYS_CTRL1 bits 17:13 and 12 (axi_outstanding_max_num and
+axi_max_outstanding_en in the TRM) cap the number of AXI read
+transactions a VOP has in flight; both reset to 0, the cap off. The TRM
+gives the controller's own maximum as 32 reads with the MMU off and 31
+with it on (RK3288 TRM, VOP chapter; the RK3399's VOPs have the same
+register at the same offset).
+
+Rockchip's vendor kernel turns the cap on at 30 when it initialises a
+VOP of this generation (vop_initial() in rockchip_drm_vop.c, through the
+data it shares between the RK3288, RK3368, RK3366, RK322x and RK3399),
+and its U-Boot does the same; the boot loader of the Rigol MHO900
+(RK3399) leaves VOP-lit's SYS_CTRL1 at 0x3d000. This driver never writes
+the register, and the reset at bind clears whatever the boot loader set,
+so here the VOPs run without the cap.
+
+Describe the two fields for the RK3399 and set them as the vendor does
+when the VOP is initialised; vop_enable() writes them back from the
+register cache after a power cycle. Other SoCs are left as they are:
+their layouts are not checked and they are untested here.
+
+What the cap changes on the bus has not been measured; the vendor's
+drivers give no reason for it.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/gpu/drm/rockchip/rockchip_drm_vop.c | 6 ++++++
+ drivers/gpu/drm/rockchip/rockchip_drm_vop.h | 2 ++
+ drivers/gpu/drm/rockchip/rockchip_vop_reg.c | 2 ++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+index 0090d8f..153915b 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.c
+@@ -2066,6 +2066,12 @@ static int vop_initial(struct vop *vop)
+ 	VOP_REG_SET(vop, misc, global_regdone_en, 1);
+ 	VOP_REG_SET(vop, common, dsp_blank, 0);
+ 
++	/* At most 30 AXI reads in flight, as Rockchip's own drivers set it */
++	if (VOP_HAS_REG(vop, common, axi_max_outstanding_en)) {
++		VOP_REG_SET(vop, common, axi_outstanding_max_num, 30);
++		VOP_REG_SET(vop, common, axi_max_outstanding_en, 1);
++	}
++
+ 	for (i = 0; i < vop->data->win_size; i++) {
+ 		struct vop_win *vop_win = &vop->win[i];
+ 		const struct vop_win_data *win = vop_win->data;
+diff --git a/drivers/gpu/drm/rockchip/rockchip_drm_vop.h b/drivers/gpu/drm/rockchip/rockchip_drm_vop.h
+index f04c973..21f85b2 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_drm_vop.h
++++ b/drivers/gpu/drm/rockchip/rockchip_drm_vop.h
+@@ -125,6 +125,8 @@ struct vop_common {
+ 	struct vop_reg dma_stop;
+ 	struct vop_reg out_mode;
+ 	struct vop_reg standby;
++	struct vop_reg axi_outstanding_max_num;
++	struct vop_reg axi_max_outstanding_en;
+ };
+ 
+ struct vop_misc {
+diff --git a/drivers/gpu/drm/rockchip/rockchip_vop_reg.c b/drivers/gpu/drm/rockchip/rockchip_vop_reg.c
+index 72301e0..2b5b106 100644
+--- a/drivers/gpu/drm/rockchip/rockchip_vop_reg.c
++++ b/drivers/gpu/drm/rockchip/rockchip_vop_reg.c
+@@ -939,6 +939,8 @@ static const struct vop_common rk3399_common = {
+ 	.dsp_blank = VOP_REG(RK3399_DSP_CTRL0, 0x3, 18),
+ 	.out_mode = VOP_REG(RK3399_DSP_CTRL0, 0xf, 0),
+ 	.cfg_done = VOP_REG_SYNC(RK3399_REG_CFG_DONE, 0x1, 0),
++	.axi_outstanding_max_num = VOP_REG(RK3399_SYS_CTRL1, 0x1f, 13),
++	.axi_max_outstanding_en = VOP_REG(RK3399_SYS_CTRL1, 0x1, 12),
+ };
+ 
+ static const struct vop_yuv2yuv_phy rk3399_yuv2yuv_win01_data = {

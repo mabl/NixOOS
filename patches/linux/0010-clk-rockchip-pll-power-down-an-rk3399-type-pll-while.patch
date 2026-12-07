@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elaine Zhang <zhangqing@rock-chips.com>
+Date: Mon, 25 Jul 2016 10:31:58 +0800
+Subject: [PATCH] clk: rockchip: pll: power down an rk3399-type pll while its
+ parameters change
+
+On a Rigol MHO984 (RK3399), U-Boot handed over VPLL running at 68 MHz.
+Without this sequence the kernel's retune to 408 MHz at DRM probe
+failed. With the sequence the retune locks and the panel displays
+correctly. The PLL's power state immediately before the retune was not
+measured.
+
+Change the parameters of an rk3399-type pll (RK3399, RV1108) in the
+sequence Rockchip's IC designers give: with the pll in slow mode, assert
+its power down (PLLCON3 bit 0), write the parameters, release the power
+down, wait for the lock, return to normal mode. Until now set_params
+wrote the parameters into the running pll, as the TRM allows: "In most
+cases the PLL programming can be changed on-the-fly and the PLL will
+simply slew to the new frequency".
+
+Rockchip's own kernel has done this since 2016 and reports the same
+lock-timeout symptom: rockchip-linux/kernel commit 89fdf6df2855 ("clk:
+rockchip: rk3399: add pll up and down when change pll freq"), still in
+its develop-6.1 branch; it was posted to the list but not merged [1] [3].
+In mainline the rk3588 type has used the same sequence since it was
+added (commit 8f6594494b1c ("clk: rockchip: add pll type for RK3588")),
+and TF-A uses it for the RK3399's DPLL (ddr_set_pll() in the M0 code),
+as U-Boot does for the rk3036, rk3328 and rk3588 types.
+
+The failure on that board: the boot loader left VPLL running in normal
+mode at 68 MHz for the panel (CON0-3: 0x22 0x2601 0x8000031f 0x108,
+locked, power down clear). When the DRM driver probed, the kernel
+changed it to 408 MHz for the little VOP's assigned clock rate, and the
+lock timed out with the new and with the old parameters until the
+restore of the old ones overflowed the stack:
+
+  rockchip_rk3399_pll_wait_lock: timeout waiting for pll to lock
+  rockchip_rk3399_pll_set_params: pll update unsuccessful, trying to restore old params
+  [the two lines above, about 100 times]
+  Kernel panic - not syncing: kernel stack overflow
+
+With the restore bounded (a separate change) the kernel survived and
+the panel was garbled. With this change the same hand-over locks at the
+first attempt: no lock timeout in the log, and the panel shows the
+expected picture.
+
+The register writes the kernel made for that change (slow mode, the
+408 MHz parameters, no power down), typed at the boot loader's prompt on
+the same board, locked; and with VPLL put into slow mode at the prompt
+before the kernel started, the kernel's change locked as well. Which of
+two causes made it fail is not established:
+
+ - The pll was powered down when set_params ran. .disable asserts the
+   power down when the enable count drops to zero, which happens when a
+   clock below the mode mux is enabled and disabled again while the mux
+   is in normal mode (in slow mode those clocks hang below the
+   oscillator, which fits the start that worked). set_params neither
+   released the power down nor skipped the lock wait, so no parameter
+   set could lock. This is the cause Doug Anderson suspected in review
+   of an earlier posting [2].
+
+ - The lock after an on-the-fly change takes longer than the 1 ms the
+   lock wait polls.
+
+set_params now releases the power down in either case, so a pll that it
+finds powered down is powered up and polled for lock. This has a cost
+in power accounting: set_rate clears the power down without a clock
+framework enable reference, so an otherwise unused pll may stay powered
+until its next disable. The rk3588 type does the same.
+
+The power down is held for at least 1 us before it is released, as the
+TRM requires according to review of an earlier posting [2] (the public
+RK3399 TRM V1.3 states no minimum). The restore of the old parameters
+after a failed lock takes the same path.
+
+Link: https://lore.kernel.org/linux-rockchip/1470143599-8851-1-git-send-email-zhengxing@rock-chips.com/ [1]
+Link: https://lore.kernel.org/linux-rockchip/CAD=FV=XzDZHX7q-h7jAGpoqXyz_C5RJhbZuXo2gM=1kZeAwRUQ@mail.gmail.com/ [2]
+Link: https://lore.kernel.org/linux-rockchip/20201014022812.6733-5-zhangqing@rock-chips.com/ [3]
+Signed-off-by: Elaine Zhang <zhangqing@rock-chips.com>
+[mho900-build: ported onto the apply_params helper, power down held for
+ 1 us, commit message rewritten with the new evidence]
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+Notes (not part of the commit message):
+
+This is Elaine Zhang's patch from Rockchip's kernel (rockchip-linux/kernel
+commit 89fdf6df2855, 2016-07-25, as posted [1]), on top of the change
+that moves each type's register writes and lock wait into an
+apply_params helper. Versions on the list: 2016-08-02 (rk3399 only,
+posted by Xing Zheng [1]); v1 2019-04-03, v2 2019-05-16, v3 2019-09-27,
+v4 2020-10-14 (with the rk3036 type, in "clk: rockchip: Support for some
+new features" [3]; v2 added a udelay(1) after the power up). In 2016
+Doug Anderson asked how it fits the TRM's on-the-fly statement and
+Rockchip answered it would have the TRM updated; the thread ended there
+[1]. v3 got a request for a better commit message; v4 got no reply.
+Review of v1 [2] asked for (a) the rk3036 type's HIWORD_UPDATE fixed (done in v2;
+the rk3036 type is not touched here), (b) an explicit 1 us delay (here:
+before the release, where the quoted TRM sentence puts it), (c) not to
+power up a pll that was not enabled. (c) is not done: the rk3588 type
+already powers a pll up in set_params whatever its state, and leaving a
+disabled pll down would need set_params to skip the lock wait for it
+and .enable to report a lock timeout, which it ignores today; that is a
+separate change, and it would also cover the first cause above.
+
+On the MHO984 the sequence was run once (RAM boot, 2026-12-05), with the
+bounded restore and the register report of the two preceding patches;
+the failed-restore path was not exercised.
+
+ drivers/clk/rockchip/clk-pll.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/drivers/clk/rockchip/clk-pll.c b/drivers/clk/rockchip/clk-pll.c
+index a2e75bd..e33fd98 100644
+--- a/drivers/clk/rockchip/clk-pll.c
++++ b/drivers/clk/rockchip/clk-pll.c
+@@ -742,6 +742,11 @@ static int rockchip_rk3399_pll_apply_params(struct rockchip_clk_pll *pll,
+ {
+ 	u32 pllcon;
+ 
++	/* set pll power down */
++	writel(HIWORD_UPDATE(RK3399_PLLCON3_PWRDOWN,
++			     RK3399_PLLCON3_PWRDOWN, 0),
++	       pll->reg_base + RK3399_PLLCON(3));
++
+ 	/* update pll values */
+ 	writel_relaxed(HIWORD_UPDATE(rate->fbdiv, RK3399_PLLCON0_FBDIV_MASK,
+ 						  RK3399_PLLCON0_FBDIV_SHIFT),
+@@ -765,6 +770,11 @@ static int rockchip_rk3399_pll_apply_params(struct rockchip_clk_pll *pll,
+ 					    RK3399_PLLCON3_DSMPD_SHIFT),
+ 		       pll->reg_base + RK3399_PLLCON(3));
+ 
++	/* keep the pll powered down for at least 1us, then power it up */
++	udelay(1);
++	writel(HIWORD_UPDATE(0, RK3399_PLLCON3_PWRDOWN, 0),
++	       pll->reg_base + RK3399_PLLCON(3));
++
+ 	/* wait for the pll to lock */
+ 	return rockchip_rk3399_pll_wait_lock(pll);
+ }

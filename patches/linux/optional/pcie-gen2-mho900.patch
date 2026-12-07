@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:22:28 +0100
+Subject: [PATCH] PCI: rockchip: allow 5.0 GT/s on the Rigol MHO900 (local,
+ opt-in)
+
+NOT FOR UPSTREAM. Rockchip advises against 5.0 GT/s on the RK3399 (an
+undisclosed defect, see the series 'PCI: rockchip: 5.0 GT/s speed
+discouraged by Rockchip'). The stock firmware of the Rigol MHO900 trains
+its FPGA link at 5.0 GT/s x4 anyway.
+
+For boards compatible with rigol,mho900 whose device tree asks for
+max-link-speed = <2>, select Gen2 in the client and retrain to 5.0 GT/s
+after the 2.5 GT/s link is up, as the driver did before the limit. Every
+other board keeps the limit. A warning names the risk at every probe.
+
+Only applied when the image builder enables oos.hardware.pcie.allowGen2.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/pci/controller/pcie-rockchip-host.c | 24 ++++++++++++++++++---
+ drivers/pci/controller/pcie-rockchip.c      | 12 +++++++++--
+ drivers/pci/controller/pcie-rockchip.h      |  3 +++
+ 3 files changed, 34 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-rockchip-host.c b/drivers/pci/controller/pcie-rockchip-host.c
+index 92a42f5d2..c93c97cae 100644
+--- a/drivers/pci/controller/pcie-rockchip-host.c
++++ b/drivers/pci/controller/pcie-rockchip-host.c
+@@ -345,11 +345,29 @@ static int rockchip_pcie_host_init_port(struct rockchip_pcie *rockchip)
+ 		goto err_power_off_phy;
+ 	}
+ 
++	if (rockchip->link_gen == 2) {
++		/* Retrain at 5.0 GT/s; only allowed after the 2.5 GT/s link */
++		status = rockchip_pcie_read(rockchip, PCIE_RC_CONFIG_CR + PCI_EXP_LNKCTL2);
++		status &= ~PCI_EXP_LNKCTL2_TLS;
++		status |= PCI_EXP_LNKCTL2_TLS_5_0GT;
++		rockchip_pcie_write(rockchip, status, PCIE_RC_CONFIG_CR + PCI_EXP_LNKCTL2);
++		status = rockchip_pcie_read(rockchip, PCIE_RC_CONFIG_CR + PCI_EXP_LNKCTL);
++		status |= PCI_EXP_LNKCTL_RL;
++		rockchip_pcie_write(rockchip, status, PCIE_RC_CONFIG_CR + PCI_EXP_LNKCTL);
++
++		err = readl_poll_timeout(rockchip->apb_base + PCIE_CORE_CTRL,
++					 status, PCIE_LINK_IS_GEN2(status), 20,
++					 500 * USEC_PER_MSEC);
++		if (err)
++			dev_warn(dev, "no 5.0 GT/s link, staying at 2.5 GT/s\n");
++	}
++
+ 	/* Check the final link width from negotiated lane counter from MGMT */
+ 	status = rockchip_pcie_read(rockchip, PCIE_CORE_CTRL);
+-	status = 0x1 << ((status & PCIE_CORE_PL_CONF_LANE_MASK) >>
+-			  PCIE_CORE_PL_CONF_LANE_SHIFT);
+-	dev_info(dev, "link up at 2.5 GT/s, width x%d\n", status);
++	dev_info(dev, "link up at %s GT/s, width x%d\n",
++		 PCIE_LINK_IS_GEN2(status) ? "5.0" : "2.5",
++		 0x1 << ((status & PCIE_CORE_PL_CONF_LANE_MASK) >>
++			 PCIE_CORE_PL_CONF_LANE_SHIFT));
+ 
+ 	/* Power off unused lane(s) */
+ 	rockchip->lanes_map = rockchip_pcie_lane_map(rockchip);
+diff --git a/drivers/pci/controller/pcie-rockchip.c b/drivers/pci/controller/pcie-rockchip.c
+index 45cc888ac..38cdc23e4 100644
+--- a/drivers/pci/controller/pcie-rockchip.c
++++ b/drivers/pci/controller/pcie-rockchip.c
+@@ -66,7 +66,14 @@ int rockchip_pcie_parse_dt(struct rockchip_pcie *rockchip)
+ 	}
+ 
+ 	rockchip->link_gen = of_pci_get_max_link_speed(node);
+-	if (rockchip->link_gen < 0 || rockchip->link_gen >= 2) {
++	if (rockchip->link_gen == 2 && rockchip->is_rc &&
++	    of_machine_is_compatible("rigol,mho900")) {
++		/*
++		 * Local, not for upstream: the stock firmware of this board
++		 * runs its FPGA link at 5.0 GT/s. Rockchip advises against it.
++		 */
++		dev_warn(dev, "5.0 GT/s allowed for this board against Rockchip's advice; it may cause data loss or worse\n");
++	} else if (rockchip->link_gen < 0 || rockchip->link_gen >= 2) {
+ 		rockchip->link_gen = 1;
+ 		dev_warn(dev, "invalid max-link-speed, limited to 2.5 GT/s\n");
+ 	}
+@@ -149,7 +156,8 @@ int rockchip_pcie_init_port(struct rockchip_pcie *rockchip)
+ 		goto err_exit_phy;
+ 	}
+ 
+-	rockchip_pcie_write(rockchip, PCIE_CLIENT_GEN_SEL_1,
++	rockchip_pcie_write(rockchip, rockchip->link_gen == 2 ?
++			    PCIE_CLIENT_GEN_SEL_2 : PCIE_CLIENT_GEN_SEL_1,
+ 			    PCIE_CLIENT_CONFIG);
+ 
+ 	regs = PCIE_CLIENT_ARI_ENABLE |
+diff --git a/drivers/pci/controller/pcie-rockchip.h b/drivers/pci/controller/pcie-rockchip.h
+index b5da15601..dc25639eb 100644
+--- a/drivers/pci/controller/pcie-rockchip.h
++++ b/drivers/pci/controller/pcie-rockchip.h
+@@ -42,6 +42,7 @@
+ #define   PCIE_CLIENT_MODE_RC			HWORD_SET_BIT(0x0040)
+ #define   PCIE_CLIENT_MODE_EP			HWORD_CLR_BIT(0x0040)
+ #define   PCIE_CLIENT_GEN_SEL_1			HWORD_CLR_BIT(0x0080)
++#define   PCIE_CLIENT_GEN_SEL_2			HWORD_SET_BIT(0x0080)
+ #define PCIE_CLIENT_LEGACY_INT_CTRL	(PCIE_CLIENT_BASE + 0x0c)
+ #define   PCIE_CLIENT_INT_IN_ASSERT		HWORD_SET_BIT(0x0002)
+ #define   PCIE_CLIENT_INT_IN_DEASSERT		HWORD_CLR_BIT(0x0002)
+@@ -194,6 +195,8 @@
+ 	(((x) & PCIE_CLIENT_DEBUG_LTSSM_MASK) == PCIE_CLIENT_DEBUG_LTSSM_L2)
+ #define PCIE_LINK_TRAINING_DONE(x) \
+ 	(((x) & PCIE_CORE_PL_CONF_LS_MASK) == PCIE_CORE_PL_CONF_LS_READY)
++#define PCIE_LINK_IS_GEN2(x) \
++	(((x) & PCIE_CORE_PL_CONF_SPEED_MASK) == PCIE_CORE_PL_CONF_SPEED_5G)
+ #define PCIE_LINK_UP(x) \
+ 	(((x) & PCIE_CLIENT_LINK_STATUS_MASK) == PCIE_CLIENT_LINK_STATUS_UP)
+ 

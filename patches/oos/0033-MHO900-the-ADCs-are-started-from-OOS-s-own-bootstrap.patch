@@ -1,0 +1,2813 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 14:16:07 +0100
+Subject: [PATCH] MHO900: the ADCs are started from OOS's own bootstrap, the
+ unit's cal_adc and the stock training
+
+After the front ends the stock start writes the ADCs: a fixed table of
+110 raw words to both ADCs (unit 0, then unit 1, word by word) and a
+tail of three per-ADC words, the mode-0 corrections from cal_adc.hex, a
+SYNC-delay scan, a data-line scan and its 56 taps, a core alignment, the
+QADC handshake, data mode 4 and a second core alignment. It checks none
+of it and carries on after every failure. Known from the stock program's
+code and its starts. OOS had no such step: mho-start wrote the ADC words
+of a recording of the stock system.
+
+hal::mho::adc_start holds the start as OOS's own source. BOOTSTRAP and
+TAIL compose every word of fields, each with the meaning the stock
+software's names give it or with none, in five classes: named (data
+modes 1 and 4, the QADC enables off, the core delays and output codes 0,
+the input mux of ADC channel mode 3); replaced (offsets, gains, sample
+clocks, clock delay, SYNC delay, reference: the stock bootstrap's
+values, held until a later step of the start writes the field again);
+stock value (words and fields nothing explains, written at the stock
+value as the owner decided for needed, unexplained ADC words); OTP
+control (the group 0x5f to 0x65 exactly as stock writes it, the stock
+OTP helpers' bit roles as the meaning, as the owner decided); code (the
+per-ADC literals of register 0 bit 3 and register 9 bits 14:12, and
+register 8's cleared nibble). By entries (buckets, not counts of
+explained values): 29 with named and replaced fields only, 43 with a
+stock value set, 28 stock value 0, 10 OTP control. The words were
+compared with the stock table offline: 110 of 110 equal. Each field
+names the build's gap entry for its class.
+
+The ADCs' OTP may be permanent where it is programmed. The stock helpers
+program, commit and read it with sequences of their own, none of which
+runs in the stock start; OOS implements none of them. Every ADC transfer
+of OOS is encoded by acq::adc_write and acq::adc_read, which now refuse
+0x5f to 0x65 (acq::OTP_REGS, the one definition of the group, which the
+census uses too) for every caller (the bring-up, mho-start's recipes and
+replay, oos-ui); a recipe refuses adc and adcread there and raw words of
+the bridge register 0x3000, and tools/mho-check.py no longer reads the
+group; a snapshot's words for it are left out of mho-start's replay. The
+bootstrap's ten words go through an encoder only adc_start can call,
+each checked against stock's word at its place (OTP_WIRE, written apart
+from the fields that compose it); every bridge transfer of the start
+passes check_write and check_read: never 0x64 bit 13 or 14, 0x5f bit 12
+or 0x60 bit 4 or 12 set, never a read of 0x5f to 0x65. 0x60 bit 2, set
+by the bootstrap at the level the helpers leave, may be an edge after
+power-up: it may be a start strobe of unknown effect; stock writes it so
+at every start.
+
+A bridge write is the command, 100 us, the command without its strobe,
+with no wait after it, as stock's raw writer makes it. The rest follows
+the stock start step by step: the corrections in the stock order and
+encodings (references, the fine gains, core gains by quarters, the
+offset bypass and 20 ms, offsets, every intermediate sample-clock word
+from the stock software's starting words of registers 4 and 5, the clock
+delay with a read-back each, a synchronization), the SYNC-delay scan,
+the data-line scan with stock's reference and window search (including
+the window search's right-only and left-only branches) and its
+feedback combined by addition as stock does, the taps, the core
+alignment, QADC (run as stock runs it at every start: no irreversible
+step is established in it; its effect is not known). 0x1018 bits 31:30
+and 11:9, which stock takes from an uninitialized variable, are 1 in the
+scan's taps 1 to 31 and 0 elsewhere, as every stock start seen has
+them per phase. The 0x1000, 0x1014, 0x1020 and 0x1574 words are composed
+whole from named fields. The training's FPGA registers and delay words
+are those of datalines, which oos-ui's data-line calibration uses
+(SELECT, DELAY, CHECK, PREAMBLE, with_adc, load_all, load_line); the
+core alignment is datalines::core_align_with on the words as the stock
+start keeps them (AlignWords::Kept: one 0x1020 word for both ADCs,
+0x1014 left as it ends), so the steps and the selection rule
+(align_words) are the ones of the alignment oos-ui measures;
+adc_start::Io is a datalines Bus with waits and a clock.
+
+Where the stock start carries on, OOS stops with the reason: a
+cal_adc.hex that fails its checks or holds a field outside its setter's
+range is refused before anything is switched on; any read of the adc
+step before the start that is not valid refuses the start before its
+first ADC write; a bridge read without its valid bit stops at once; a
+SYNC scan without an edge stops before the codes; a training without a
+reference or with a line no window holds stops after the scan with no
+tap applied; QADC stops when more than 2 s have passed since the first
+enable at any poll, done or not, with the outstanding enables left set,
+as stock leaves them. Nothing is written to clean up; the step says to
+power the unit off.
+
+oos-fpgad bringup --until adc-start (hardware code 3, given and read
+from the straps) runs it after afe and adc, prints the counts, the SYNC
+delays, the reference and taps, the alignments and QADC's time, then
+reads every ADC register but the OTP group twice (census 3, stopping at
+the first read that is not valid, printed as the census's other passes
+are) and compares it with the words written (counts and register names).
+It arms no acquisition. Synthetic tests: the composition, stock's order,
+the OTP rules over a whole start, the corrections' sequence, the carried
+bits per phase, every failure path, the window search against fixed
+tap patterns and the taps they must give, the alignment's shared word
+(and in
+datalines the same words as the replay's for the same codes), per-line
+taps, the bridge waits, the encoders' and recipes' refusal of the OTP
+group, a census that stops at its first bad read.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --hw-code 3 --until
+adc-start --yes` sets the front ends up and starts both ADCs as the
+stock start does, from OOS's own bootstrap and the unit's cal_adc.hex,
+and stops where the stock start would carry on; without `--until
+adc-start` the bring-up is unchanged. No MHO900 path of OOS can read or
+write ADC registers 0x5f to 0x65 any more but the start's ten bootstrap
+words: mho-start refuses a recipe or capture that addresses them and
+leaves them out of its replay, and mho-check.py does not read them. The
+DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-adc-start.md      |   10 +
+ docs/mho.md                       |   10 +-
+ docs/protocols/mho-acquisition.md |   97 ++
+ fpgad/src/mho/bringup.rs          |  210 +++-
+ fpgad/src/mho/mod.rs              |    9 +-
+ fpgad/src/mho/start.rs            |    3 +
+ hal/src/mho/acq.rs                |   43 +-
+ hal/src/mho/adc_start.rs          | 1900 +++++++++++++++++++++++++++++
+ hal/src/mho/bringup.rs            |   11 +-
+ hal/src/mho/datalines.rs          |    6 +-
+ hal/src/mho/mod.rs                |    1 +
+ hal/src/mho/recipe.rs             |   27 +-
+ hal/src/mho/snapshot.rs           |    7 +-
+ tools/mho-check.py                |    9 +-
+ tools/tests/test_mho_check.py     |    6 +-
+ 15 files changed, 2307 insertions(+), 42 deletions(-)
+ create mode 100644 changelog.d/mho-adc-start.md
+ create mode 100644 hal/src/mho/adc_start.rs
+
+diff --git a/changelog.d/mho-adc-start.md b/changelog.d/mho-adc-start.md
+new file mode 100644
+index 00000000..f4a0b2a7
+--- /dev/null
++++ b/changelog.d/mho-adc-start.md
+@@ -0,0 +1,10 @@
++Added:
++
++- MHO900 bring-up: `--until adc-start` (hardware code 3, given and read from the straps) starts the ADCs as the stock
++  start does: OOS's own bootstrap of both ADCs (the OTP control group exactly as stock writes it, never another word
++  there and never a read), the mode-0 corrections from the unit's `cal_adc.hex`, the SYNC-delay scan, the data-line
++  training, the core alignment twice and QADC, stopping with a reason where the stock start carries on; it arms no
++  acquisition and reads every ADC register but the OTP group afterwards ([MHO900](docs/mho.md)).
++- MHO900: no OOS path reads or writes the ADCs' OTP control registers 0x5f to 0x65 any more but the ADC start's ten
++  bootstrap words: `mho-start` refuses recipes and captures that address them and leaves them out of its replay, and
++  `tools/mho-check.py` no longer reads them ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index e7c11d21..cc1a3e52 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -206,12 +206,14 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
++| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+-`--until power|clock|fpga|pcie|afe|adc|cycle|census` ends after that step (`adc` without it: `cycle` and `census` go
+-beyond the stock start and run only when named, and `afe` runs only as `--until afe`, which leaves `adc` out;
+-`--census-twice` only with `--until census`, `--values` only with `--until afe`); without `--yes` it only lists the
++`--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census` ends after that step (`adc` without it: `cycle` and
++`census` go beyond the stock start and run only when named, `afe` runs only as `--until afe`, which leaves `adc` out, or
++with `--until adc-start`, which runs `afe`, `adc` and `adc-start`; `--census-twice` only with `--until census`,
++`--values` only with `--until afe` or `adc-start`); without `--yes` it only lists the
+ steps, says what it would do and reads the hardware-code straps. The census's raw words are the unit's: like the `adc` step's,
+ they stay on the owner's terminal or log. With OOS's own clock table it first compares the unit's table with it, register by register and
+ without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
+@@ -222,7 +224,7 @@ own table is **verified on the unit** (an MHO984, hardware code 3): PLL2 locks a
+ The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
+ far); the straps are printed with the code they give (the stock `hdcode` driver packs GPIO12, GPIO11, GPIO8 and GPIO4,
+ `hd_code3` to `hd_code0` in OOS's device tree, as bits 0 to 3; an MHO984 of code 3 read `0 0 1 1`), and only the
+-`afe`, `cycle` and `census` steps require them to read the code given. The clock chip's frame is that of its data sheet (TI
++`afe`, `adc-start`, `cycle` and `census` steps require them to read the code given. The clock chip's frame is that of its data sheet (TI
+ SNAS605AS: 24 bits, MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The
+ five ID registers, the `sysref_reset` pulse, register 0 sent without bit 4 and the lock read-back are those of the
+ stock start (protocols/mho-acquisition.md, section 1). **Verified on the unit** (an MHO984, hardware code 3): the
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index f6deeea6..ef7efe0f 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -216,6 +216,103 @@ after (bits 15:1; it shows no set-up, section 8), a line per chip with its count
+ words only with `--values` (they are the unit's). **Verified on the unit** (an MHO984, hardware code 3): 4 of 4
+ front ends, each efuse read twice and agreeing.
+ 
++### 1.3 The ADCs' start: OOS's own bootstrap, the corrections, the training, QADC (hardware code 3)
++
++After the front ends the stock start writes the ADCs (step 12; known from the stock program's code and its starts;
++the order below is the stock start's):
++
++1. **the bootstrap**: 110 words, each written to ADC 0, then ADC 1, before the next, raw (without the logical XOR the
++   stock software applies elsewhere, section 4): a prologue of eight (0x63, 0x60, 0x5f, 0x00, 0x0a, 0x0e, 0x0f, 0x0d),
++   then a sweep up from register 0 to 0x6e that skips 0x5a, 0x5c, 0x5d and 0x68 to 0x6d (102 registers);
++2. **its tail**: register 0 raw per ADC (they differ in bit 3), register 9 with a selector code per ADC in bits 14:12
++   (5 and 4), register 8 with bits 3:0 cleared;
++3. (the stock start initializes its processing blocks and tests DDR here; OOS does not make that step);
++4. **the mode-0 corrections** from `cal_adc.hex`: the references (register 9), the FPGA's fine gains (0x1058), the
++   core gains by quarters, the offset bypass (0x1574 bit 0) and 20 ms, the core offsets, the sample clocks (registers
++   4 and 5, every intermediate word), the clock delay (register 1) with a read-back each, a synchronization (0x1000 bit
++   1: 0, 1, 0, 200 us apart);
++5. **the SYNC-delay scan**: per ADC the codes 0 to 7 into register 6 bits 10:8, each with 20 ms, a synchronization
++   and a read of register 7 bit 1; ADC 0 takes the code before its first 1-to-0 change, ADC 1 likewise from the code
++   after ADC 0's; both codes written, a synchronization;
++6. **the data-line scan**: both ADCs to data mode 2 (register 0x0d), output code 0 on every core (bit 15 of 0x16 +
++   8k), Gray off (0x1014 bit 3), a synchronization; per ADC its selection in 0x1014 bits 19:12, then per tap 0 to 31
++   the tap into every line (0x1018, three writes), the calibration pulse (0x1014 bit 2: 0, 1, 0) and the feedback
++   (0x1024, 0x1028, combined by adding the low halfwords, the second shifted by 14); both ADCs to data mode 4;
++7. **the taps**: the reference is the first run of ADC 0's feedback bit 2 that has a change at each end and is at
++   least 9 taps wide; for each group of 14 lines (two per ADC) every line must hold the reference's level at its
++   center, left or right tap, and takes the last matching tap less half the window (the stock window search); per ADC
++   its selection, then each line's tap (three writes);
++8. **the core alignment** (0x1014's configuration byte 0x14, data mode 4, a synchronization; per ADC the alignment
++   word 0x1020 disabled; per ADC four observations from 0x1030 at 0x1014 bits 9:8 = 0 to 3; selections from bytes 0
++   and 2 of the first, each modulo 4, a 2 that has a larger code than the other ADC's becoming 4 everywhere; per ADC
++   the selections, then the enables; one word of 0x1020 serves both ADCs): the steps and the rule of the core alignment
++   oos-ui measures (section 11, "ADC core alignment"; `datalines::core_align_with`), on the words as the stock start
++   keeps them;
++9. **QADC**: bit 14 of 0x13 + 8k on all 16 cores, then per core bit 6 of 0x16 + 8k polled until it reads 1 and the
++   enable cleared;
++10. data mode 4, the core alignment again, 1 ms.
++
++The stock start checks none of it and carries on whatever happens; failures of the SYNC scan, the training, the
++alignment and QADC are ignored, and the taps of a failed training are written anyway.
++
++**OOS's bootstrap** (`hal/src/mho/adc_start.rs`, `BOOTSTRAP`, `TAIL`) is its own source: every word is composed of
++fields, each with the meaning the stock software's names give it or with none, in five classes. It was compared with
++the stock table offline: 110 of 110 words equal.
++
++| class | fields | what OOS writes |
++|---|---|---|
++| named | data modes 1 and 4 of 0x0d's prologue and sweep, the QADC enables off, the core delays 0, the output codes 0, the input mux of ADC channel mode 3 (CH4) in 0x54 and 0x55 | the value the name gives |
++| replaced | core offsets and gains, sample clocks, clock delay, SYNC delay, reference, register 9's selector field | the stock bootstrap's value, a stock value without a meaning of its own, held until a later step of this start writes the field again (the corrections, the SYNC scan, the tail) |
++| stock value | words and fields without a known field or meaning (the per-core registers 0x10 to 0x12 and 0x17 + 8k, 0x02, 0x03, 0x0a to 0x0c, 0x0e, 0x0f, 0x50 to 0x53, 0x56 to 0x59, 0x5b, 0x5e, 0x66, 0x67, 0x6e, the rest of registers 0, 6 to 9, 0x0d and 0x16 + 8k) | the stock value: the owner's decision for ADC words that are needed and unexplained (the build's gap G-ACQ-1) |
++| OTP control | 0x5f to 0x65: 0x5f's commit-strobe candidate (bit 12) clear and its fuse type set; 0x60's access mode, start-strobe candidate (bit 2) and bit 3 at the levels the stock OTP helpers leave, its read-select candidates (bits 4, 12) clear and an operating code no helper explains; 0x61 (the helpers' read-only result) and 0x62 written 0; 0x63 with two set-up bits and address 0; 0x64's program enable and data load (bits 13, 14) clear; 0x65 clear | exactly the stock words in the stock order, with the helpers' bit roles as their meaning (the owner's decision; the build's G-ACQ-11) |
++| code | register 0 bit 3 (set for ADC 0 only), register 9 bits 14:12 (5 and 4), register 8 bits 3:0 cleared | the stock start's literals, meaning unknown |
++
++By entries (buckets, not counts of explained values): 29 with named and replaced fields only, 43 with a stock value
++set, 28 stock value 0, 10 OTP control. Every entry is written, as stock writes it; leaving one out waits for a
++necessity test at the bench.
++The sample-clock writes of the corrections keep a byte of the stock software's starting words of registers 4 and 5 (its
++shadow seeds), which differ from the bootstrap's (`SAMPLE_CLOCK_SEEDS`). 0x1018 bits 31:30 and 11:9, which the stock
++software takes from an uninitialized variable, are 1 in the scan's taps 1 to 31 and 0 at its tap 0 and in the taps'
++application: each phase as every stock start seen has it, no value of them qualified. The words of
++0x1000 (bit 1 only), 0x1014 (bit 0 and the lane flags [23:20] as the stock start's bit-range programming sets them,
++then the fields above), 0x1020 and 0x1574 are composed whole from the fields named.
++
++**The OTP group's rules** (the ADCs' OTP may be permanent where it is programmed): the stock software's OTP and fuse
++helpers program, commit and read with sequences of their own; none runs in its start. OOS implements none of them.
++The identified program, commit and read-select bits stay clear in every word OOS sends; the other words of the group
++are stock's, carried without a known meaning (0x61, 0x62, 0x63's set-up bits, 0x60's operating codes). Every ADC
++transfer of OOS is encoded by `acq::adc_write` and `acq::adc_read`, which refuse 0x5f to 0x65 for every caller (the
++bring-up, `mho-start`'s recipes and replay, oos-ui); the bootstrap's ten words go through an encoder only `adc_start`
++can call, each checked against stock's word at its place (`adc_start::OTP_WIRE`, written apart from the fields), and
++never with 0x64 bit 13 or 14, 0x5f bit 12 or 0x60 bit 4 or 12 set (`check_write`, `check_read`, run before every
++bridge transfer and tested). A recipe refuses `adc` and `adcread` to the group and a raw write of 0x3000, and
++`tools/mho-check.py` reads none of the group. Written first after power-up, 0x60 bit 2 may be an edge: it may be a
++start strobe whose effect is unknown; stock writes it so at every start.
++
++**QADC** is run as stock runs it at every start and every low-power exit: stock's names (QITRIM) suggest a
++calibration inside the ADC; no irreversible step in it is known (it is not the OTP helpers' sequence and uses other
++registers; re-sending its 32 writes on a running unit left every register read unchanged and changed the interleave
++pattern, as a restart does). Whether its effect is volatile, and what it does inside the ADC, are
++not known. OOS limits it to 2 s on a monotonic clock from the first enable, checked after every poll (stock checks its
++CPU time only on a poll that is not done).
++
++**What OOS adds** (decision of the build: stop where the stock start carries on): `cal_adc.hex` must pass its checks
++(`/rigol/data`, then `/rigol/data/default`, as the stock loader) and hold every mode-0 field within its setter's range
++before anything is switched on; every read of the `adc` step before it must come back valid, else no ADC word is
++written; a bridge read without its valid bit stops at once (the stock start takes it as 0); a SYNC scan without an edge
++stops before the codes; a training without a reference, or with a line no window holds, stops after the scan and data
++mode 4 with no tap applied; a QADC core not done within 2 s (monotonic) of the first enable stops with the outstanding
++enables left set, as stock leaves them. A bridge write is the command, 100 us, the command without its strobe, with
++no wait after it, as stock's raw writer makes it; a read waits 100 us after each of its two words. Nothing is written to clean up: the step says to
++power the unit off. The scan's writes never depend on its reads, so a training that fails has sent exactly the stock
++scan's words.
++
++`oos-fpgad bringup --hw-code 3 --until adc-start` runs it after `afe` and `adc` (docs/mho.md), then reads every
++register but the OTP group twice (census 3, as the `census` step reads) and compares it with the last word written to
++each register (without the status bits and the bits that read otherwise on a running unit: register 9 bits 10:8,
++0x0a bits 15 and 7), counts and register names only; the census stops at the first read that is not valid. **Verified on the unit** (an MHO984,
++hardware code 3, warm).
++
+ ## 2. Register window and read-out stream
+ 
+ The same devices as on the DHO800/DHO900 (acquisition-start.md, section "read rules"):
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 481d08f7..86fa21eb 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -15,10 +15,12 @@
+ //! the OTP/fuse group twice back to back before and after such a cycle, read only, and with `--census-twice` cycles
+ //! again and checks that a second census reads the same in every register that is not live (its two reads agreed);
+ //! `afe` (after `pcie`, hardware code 3 only) sets the four front ends up as the stock start does, from OOS's own image
+-//! and each chip's efuse read twice, with no ADC transaction.
++//! and each chip's efuse read twice, with no ADC transaction; `adc-start` (after `afe` and `adc`, hardware code 3
++//! only) starts the ADCs as the stock start does (`adc_start`: OOS's own bootstrap, the unit's cal_adc.hex, the
++//! training, the core alignment and QADC), then reads every ADC register but the OTP group twice; it arms nothing.
+ 
+ use oos_hal::dho::gpio::Line;
+-use oos_hal::mho::{acq, afe_init, bringup as b};
++use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles};
+ use std::time::{Duration, Instant};
+ 
+ /// A named step of the bring-up, for a list run in order.
+@@ -27,15 +29,24 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ /// The steps in order; `--until` ends after the named one. Without it the run ends after `adc` (`DEFAULT_UNTIL`): the
+ /// steps after it go beyond the stock start and run only when named. `afe` is where the stock start sets the front
+ /// ends up (after the PCIe mapping, before anything of the ADCs), and runs only when named too: it writes the front ends.
+-const STEPS: [&str; 8] = ["power", "clock", "fpga", "pcie", "afe", "adc", "cycle", "census"];
++///
++/// `adc-start` is where the stock start writes the ADCs after the front ends: it runs only when named, after `afe` and
++/// `adc` (the read-only reads of both ADCs and the clock meter), and writes the ADCs (OOS's own bootstrap, the mode-0
++/// corrections from the unit's `cal_adc.hex`, the training, the core alignment, QADC), then reads every ADC register but
++/// the OTP group twice (census 3). It arms no acquisition.
++const STEPS: [&str; 9] = ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "cycle", "census"];
+ const DEFAULT_UNTIL: &str = "adc";
+ 
+ /// The steps `--until until` runs, in order: those up to the named one, but `census` runs its own supply cycles, so
+-/// with it the `cycle` step is left out, and `afe` runs only as the last step, `--until afe`. None for a name that is
+-/// no step.
++/// with it the `cycle` step is left out; `afe` runs only with `--until afe` or `--until adc-start`, and `adc-start` only
++/// as the last step. None for a name that is no step.
+ fn steps_for(until: &str) -> Option<Vec<&'static str>> {
+     let last = STEPS.iter().position(|s| *s == until)?;
+-    let keep = |s: &&str| !(until == "census" && *s == "cycle") && (*s != "afe" || until == "afe");
++    let keep = |s: &&str| {
++        !(until == "census" && *s == "cycle")
++            && (*s != "afe" || until == "afe" || until == "adc-start")
++            && (*s != "adc-start" || until == "adc-start")
++    };
+     Some(STEPS[..=last].iter().copied().filter(keep).collect())
+ }
+ 
+@@ -54,8 +65,8 @@ pub(super) fn run(args: &[String]) -> i32 {
+     };
+     let twice = args.iter().any(|a| a == "--census-twice");
+     let values = args.iter().any(|a| a == "--values");
+-    if values && until != "afe" {
+-        eprintln!("oos-fpgad bringup: --values needs --until afe");
++    if values && until != "afe" && until != "adc-start" {
++        eprintln!("oos-fpgad bringup: --values needs --until afe or --until adc-start");
+         return 2;
+     }
+     if twice && until != "census" {
+@@ -89,6 +100,21 @@ pub(super) fn run(args: &[String]) -> i32 {
+             return 2;
+         }
+     }
++    let starts_adcs = plan.contains(&"adc-start");
++    let cal = if starts_adcs {
++        match cal_adc(&[calfiles::DATA_DIR, calfiles::DEFAULT_DIR]) {
++            Ok((m, from)) => {
++                println!("bringup: {}: passed, its mode-0 fields within their setters' ranges", from);
++                Some(m)
++            }
++            Err(e) => {
++                println!("bringup: the ADC start is refused: {}; nothing switched on or written", e);
++                return 2;
++            }
++        }
++    } else {
++        None
++    };
+     if !args.iter().any(|a| a == "--yes") {
+         println!("bringup: steps {}", plan.join(", "));
+         println!(
+@@ -97,6 +123,12 @@ pub(super) fn run(args: &[String]) -> i32 {
+             if cycles {
+                 ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode \
+                  does, and writes the clock chip again (twice with --census-twice)"
++            } else if starts_adcs {
++                ", then sets the four front ends up as the stock start does (each chip's efuse read twice), reads both \
++                 ADCs, and starts the ADCs as the stock start does: OOS's own bootstrap (the OTP control group exactly as \
++                 stock writes it), the mode-0 corrections from cal_adc.hex, the SYNC-delay scan, the data-line \
++                 training, the core alignment twice and QADC; then reads every ADC register but the OTP group; no \
++                 acquisition is armed"
+             } else if front_ends {
+                 ", then sets the four front ends up as the stock start does, from OOS's own image, each chip's efuse read \
+                  twice through its register 0 (the stock start's read, which writes no efuse) and its correction words; \
+@@ -107,13 +139,18 @@ pub(super) fn run(args: &[String]) -> i32 {
+         );
+         return 0;
+     }
+-    let steps: [Stage; 8] = [
++    let steps: [Stage; 9] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+         ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+         ("afe", &|| afe(&mut afe_init::GpioBus::open()?, values)),
+-        ("adc", &|| adc(code)),
++        ("adc", &|| adc(code, starts_adcs)),
++        ("adc-start", &|| {
++            let m = cal.as_ref().ok_or("no cal_adc.hex was read")?;
++            let mut io = AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++            adc_start_step(&mut io, m, values)
++        }),
+         ("cycle", &|| cycle(&mut Hw::open(&words, &source)?, code).map(|_| ())),
+         ("census", &|| census(&mut Hw::open(&words, &source)?, twice, code)),
+     ];
+@@ -406,8 +443,9 @@ pub(super) fn pcie() -> Result<(), String> {
+ /// register): the ADC clock count (`bringup::ADC_CLOCK_COUNT`, a ratio of two clocks) and what it says for hardware code
+ /// `code`, then registers `ADC_READ_REGS` of ADC 0 and ADC 1 as raw words, each with whether the bridge marked it valid.
+ /// The step fails when the meter never latched or reads a wrong ratio (`bringup::check_clock_meter`), after the reads,
+-/// which tell a silent bridge from a missing clock; or when no read came back valid.
+-fn adc(code: u32) -> Result<(), String> {
++/// which tell a silent bridge from a missing clock; or when no read came back valid. Before the ADC start
++/// (`before_start`) every read must be valid (`adc_start::check_prerequisite`), and a failure says to power off.
++fn adc(code: u32, before_start: bool) -> Result<(), String> {
+     let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+     let meter = clock_meter(&mut bar, code);
+     let reads = read_both(&mut bar, "raw")?;
+@@ -415,6 +453,9 @@ fn adc(code: u32) -> Result<(), String> {
+     if valid(&reads) == 0 {
+         return Err("no read came back marked valid (bit 16 of 0x3004): the bridge or the ADCs did not answer".into());
+     }
++    if before_start {
++        adc_start::check_prerequisite(&reads).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    }
+     Ok(())
+ }
+ 
+@@ -523,6 +564,90 @@ fn count(class: afe_init::Class) -> usize {
+     all.filter(|f| f.class == class).count()
+ }
+ 
++/// The unit's `cal_adc.hex` from the first of `dirs` where it passes its checks (the stock loader tries
++/// `/rigol/data`, then `/rigol/data/default`), its mode-0 fields checked against their setters' ranges
++/// (`adc_start::mode0`): the fields and where they came from. Err names each file and why it failed, never a value.
++fn cal_adc(dirs: &[&str]) -> Result<(adc_start::Mode0, String), String> {
++    let file = calfiles::FILES.iter().find(|f| f.name == "cal_adc.hex").ok_or("no cal_adc.hex in calfiles::FILES")?;
++    let mut why = Vec::new();
++    for d in dirs {
++        let path = format!("{}/{}", d, file.name);
++        match std::fs::read(&path) {
++            Ok(bytes) => match calfiles::check(file, &bytes) {
++                Ok(c) => return adc_start::mode0(c.payload).map(|m| (m, path)),
++                Err(e) => why.push(format!("{}: {}", path, e)),
++            },
++            Err(e) => why.push(format!("{}: {}", path, e)),
++        }
++    }
++    Err(format!("no cal_adc.hex passed ({})", why.join("; ")))
++}
++
++/// The ADC start's access to the FPGA: the register window, waits, a monotonic clock.
++struct AdcIo {
++    bar: oos_hal::dho::bus::Bar1,
++    t0: Instant,
++}
++
++impl AdcIo {
++    fn open() -> Result<AdcIo, String> {
++        Ok(AdcIo { bar: crate::pcie::pcie_up(false).map_err(|e| e.to_string())?, t0: Instant::now() })
++    }
++}
++
++impl oos_hal::dho::bus::Bus for AdcIo {
++    fn wr(&mut self, off: u32, v: u32) {
++        self.bar.wr(off, v)
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.bar.rd(off)
++    }
++}
++
++impl adc_start::Io for AdcIo {
++    fn sleep_us(&mut self, us: u64) {
++        std::thread::sleep(Duration::from_micros(us));
++    }
++    fn now_us(&mut self) -> u64 {
++        self.t0.elapsed().as_micros() as u64
++    }
++}
++
++/// The ADC start (`adc_start::run`) with the mode-0 fields `m`, its report printed (`adc_start::report_lines`), then
++/// census 3 of both ADCs, compared with the words the start wrote (`adc_start::after_start`, counts and the registers
++/// that differ, no words). A failure of the start ends the step with `bringup::POWER_OFF`; so does a census read not
++/// valid.
++fn adc_start_step(io: &mut impl adc_start::Io, m: &adc_start::Mode0, values: bool) -> Result<(), String> {
++    let [named, stock, zero, otp] = adc_start::counts();
++    println!(
++        "bringup: OOS's own ADC bootstrap: 110 words to both ADCs in the stock start's order, raw: {} named, {} at the \
++         stock value (G-ACQ-1), {} stock value 0, {} the OTP control group exactly as stock writes it (G-ACQ-11); \
++         then its tail (registers 0, 9, 8)",
++        named, stock, zero, otp
++    );
++    let (report, result) = adc_start::run(io, m);
++    for l in adc_start::report_lines(&report, values) {
++        println!("bringup: {}", l);
++    }
++    result.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    println!("bringup: ADC start done: the ADCs in data mode 4 with the taps, the alignment and QADC; nothing armed");
++    println!("bringup: {}", b::status_bits_line());
++    census_header(3, "after the ADC start");
++    let reads = adc_start::census_after(io).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    census_report(3, &reads).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    let c = adc_start::after_start(&report.shadows.written, &reads)?;
++    println!(
++        "bringup: census 3 against the words written: {} of {} registers written and not live read as written ({} \
++         live, {} not written; the status bits and the bits known to read otherwise left out){}",
++        c.equal,
++        c.equal + c.differ.len(),
++        c.live,
++        c.not_written,
++        if c.differ.is_empty() { String::new() } else { format!("; differ: {}", c.differ.join(", ")) }
++    );
++    Ok(())
++}
++
+ /// What the supply cycle drives besides the FPGA's registers, so that its order can be checked off the scope.
+ trait CycleIo: oos_hal::dho::bus::Bus {
+     /// DONE as it reads.
+@@ -709,6 +834,14 @@ fn census(io: &mut impl CycleIo, twice: bool, code: u32) -> Result<(), String> {
+ /// owner's terminal or log only), with the OTP/fuse group named as not read and the live registers named; Err when a
+ /// read came back not valid.
+ fn census_pass(bar: &mut impl oos_hal::dho::bus::Bus, pass: u32, what: &str) -> Result<[b::CensusReads; 2], String> {
++    census_header(pass, what);
++    let reads = [read_census(bar, 0)?, read_census(bar, 1)?];
++    census_report(pass, &reads)?;
++    Ok(reads)
++}
++
++/// The line that opens census `pass`, before its first read, `what` saying when.
++fn census_header(pass: u32, what: &str) {
+     println!(
+         "bringup: census {} ({}): registers {:#04x} to {:#04x} of both ADCs, each read twice back to back; {:#04x} to \
+          {:#04x} not read (the OTP/fuse group)",
+@@ -716,10 +849,14 @@ fn census_pass(bar: &mut impl oos_hal::dho::bus::Bus, pass: u32, what: &str) ->
+         what,
+         b::ADC_REGS.start,
+         b::ADC_REGS.end - 1,
+-        b::OTP_FUSE_REGS.start(),
+-        b::OTP_FUSE_REGS.end()
++        acq::OTP_REGS.start(),
++        acq::OTP_REGS.end()
+     );
+-    let reads = [read_census(bar, 0)?, read_census(bar, 1)?];
++}
++
++/// Census `pass` as read: its `census <pass> ADC <n>: ...` lines, then Err when a read came back not valid or a
++/// register is missing (`bringup::check_census`), else the count of reads and the live registers.
++fn census_report(pass: u32, reads: &[b::CensusReads; 2]) -> Result<(), String> {
+     for (a, r) in reads.iter().enumerate() {
+         for l in b::census_lines(pass, a as u32, r) {
+             println!("bringup: {}", l);
+@@ -732,8 +869,8 @@ fn census_pass(bar: &mut impl oos_hal::dho::bus::Bus, pass: u32, what: &str) ->
+         return Err(format!("census {}: {}", pass, errs.join("; ")));
+     }
+     println!("bringup: census {}: {} of {} reads valid (every register read twice, back to back)", pass, n, n);
+-    println!("bringup: census {}: {}", pass, b::census_live(&reads));
+-    Ok(reads)
++    println!("bringup: census {}: {}", pass, b::census_live(reads));
++    Ok(())
+ }
+ 
+ /// The census of ADC `adc`: each register of `bringup::census_regs` read twice, the second read right after the first.
+@@ -1106,6 +1243,45 @@ mod tests {
+         assert_eq!(ch1[1], Some((0x20, afe_init::image_word(0x20))), "the image first");
+     }
+ 
++    // Break it catches: `adc-start` in a run that does not name it, without the front ends' set-up and the reads
++    // before it, or before `afe` (the stock start sets the front ends up first).
++    #[test]
++    fn the_adcs_are_started_only_when_named_after_the_front_ends() {
++        assert_eq!(steps_for("adc-start").unwrap(), ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start"]);
++        for until in ["afe", "adc", "cycle", "census"] {
++            assert!(!steps_for(until).unwrap().contains(&"adc-start"), "{}", until);
++        }
++    }
++
++    // Break it catches: a cal_adc.hex that fails its CRC taken, the default directory not tried after the preferred
++    // fails, a field out of range taken, a value in the message.
++    #[test]
++    fn cal_adc_is_read_as_the_stock_loader_reads_it_and_checked() {
++        let dir = |n: &str| {
++            let d = std::env::temp_dir().join(format!("oos-adc-start-{}-{}", n, std::process::id()));
++            let _ = std::fs::remove_dir_all(&d);
++            std::fs::create_dir_all(&d).unwrap();
++            d.to_string_lossy().into_owned()
++        };
++        let (pref, def) = (dir("data"), dir("default"));
++        let file = |d: &str, p: &[u8]| {
++            std::fs::write(format!("{}/cal_adc.hex", d), oos_hal::dho::calfile::build(p, (2026, 12, 6, 0, 0, 0))).unwrap()
++        };
++        let mut p = vec![0u8; 1936];
++        p[0x050] = 32;
++        file(&def, &p);
++        std::fs::write(format!("{}/cal_adc.hex", pref), b"short").unwrap();
++        let (m, from) = cal_adc(&[&pref, &def]).unwrap();
++        assert_eq!((m.refs[0], from), (32, format!("{}/cal_adc.hex", def)));
++        p[0x020] = 200;
++        file(&pref, &p);
++        let e = cal_adc(&[&pref, &def]).unwrap_err();
++        assert!(e.contains("core gain 0 outside -64 to 63") && !e.contains("200"), "{}", e);
++        std::fs::remove_file(format!("{}/cal_adc.hex", def)).unwrap();
++        std::fs::write(format!("{}/cal_adc.hex", pref), b"short").unwrap();
++        assert!(cal_adc(&[&pref, &def]).unwrap_err().starts_with("no cal_adc.hex passed"));
++    }
++
+     // Break it catches: a failed access passed over, a later chip touched after a failure, no power-off instruction.
+     #[test]
+     fn a_failed_front_end_ends_the_step_before_the_next() {
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 25ddbf02..e84f4d1e 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -4,8 +4,8 @@
+ //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+ //! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+-//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|cycle|census] [--census-twice]
+-//!                     [--values] [--clock-table FILE] [--yes]
++//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census]
++//!                     [--census-twice] [--values] [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+@@ -15,7 +15,10 @@
+ //!       census` every ADC register but the OTP/fuse group read twice back to back before and after such a cycle
+ //!       (`--census-twice`: a second cycle and census that must read the same in every register whose two reads agreed
+ //!       in both); with `--until afe` (hardware code 3), after `pcie`, the four front ends set up from OOS's own image
+-//!       and each chip's efuse read twice (`--values`: the efuse words, the unit's own). Run on an MHO984 (hardware code 3).
++//!       and each chip's efuse read twice (`--values`: the efuse words, the unit's own); with `--until adc-start`
++//!       (hardware code 3) then the ADCs started from OOS's own bootstrap, the unit's cal_adc.hex, the training, the
++//!       core alignment and QADC as the stock start does, and every ADC register but the OTP group read after it; no
++//!       acquisition is armed. Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index a80f5ae8..aec1fc40 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -350,6 +350,9 @@ fn run_recipe(bar: &mut Bar1, afe: &Afe, c: &Ctx, items: &[Item]) -> Option<Stri
+ /// One step of the plan.
+ fn apply(bar: &mut Bar1, afe: &Afe, st: &Step) -> Result<(), String> {
+     match st {
++        Step::Wr(a, _) if *a == acq::ADC_SPI => {
++            return Err("a raw word of the ADC bridge: ADC registers go through `adc` and `adcread`".into())
++        }
+         Step::Wr(a, v) => bar.wr(*a, *v),
+         Step::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms as u64)),
+         Step::Adc(n, r, d) => {
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 9b2897b0..94377f00 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -75,17 +75,41 @@ pub const ADC_SPI_WAIT_US: u64 = 100;
+ const ADC_STROBE: u32 = 1 << 26;
+ const ADC_READ: u32 = 1 << 23;
+ 
++/// The ADC registers of the OTP control group: the registers the stock software's OTP and fuse helpers program,
++/// commit and read the ADCs' OTP through, which may be permanent where it is programmed. None
++/// of those helpers runs in the stock start, and the start reads none of the group. Every transfer OOS makes to an ADC
++/// is encoded here, and `adc_write` and `adc_read` refuse the group, for every caller; the only words OOS sends there are
++/// the stock bootstrap's ten, through `adc_write_otp`, which only this crate's `adc_start` calls.
++pub const OTP_REGS: std::ops::RangeInclusive<u32> = 0x5f..=0x65;
++
+ /// The two words of one ADC register write: data in bits 15:0, register address in bits 22:16, the ADC select in bit
+ /// 24 (ADC 0) or 25 (ADC 1), the strobe in bit 26 (first word only). The stock system XORs the data with a fixed mask
+-/// per register before it writes it; that mask is the caller's. `None` for an ADC other than 0 or 1, or an address
+-/// that does not fit 7 bits.
++/// per register before it writes it; that mask is the caller's. `None` for an ADC other than 0 or 1, an address that
++/// does not fit 7 bits, or one of `OTP_REGS`.
+ pub fn adc_write(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
++    if OTP_REGS.contains(&addr) {
++        return None;
++    }
++    adc_write_any(adc, addr, data)
++}
++
++/// `adc_write` for a register of `OTP_REGS` only: the encoding of the bootstrap's ten words there (`adc_start`, which
++/// checks each against the stock word at its place first).
++pub(crate) fn adc_write_otp(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
++    OTP_REGS.contains(&addr).then(|| adc_write_any(adc, addr, data))?
++}
++
++fn adc_write_any(adc: u32, addr: u32, data: u16) -> Option<[(u32, u32); 2]> {
+     let w = adc_select(adc)? | adc_addr(addr)? << 16 | data as u32;
+     Some([(ADC_SPI, w | ADC_STROBE), (ADC_SPI, w)])
+ }
+ 
+-/// The two words of one ADC register read (bit 23 set); the data is read from `ADC_SPI_READ` after the second.
++/// The two words of one ADC register read (bit 23 set); the data is read from `ADC_SPI_READ` after the second. `None`
++/// for an ADC other than 0 or 1, an address that does not fit 7 bits, or one of `OTP_REGS` (never read).
+ pub fn adc_read(adc: u32, addr: u32) -> Option<[(u32, u32); 2]> {
++    if OTP_REGS.contains(&addr) {
++        return None;
++    }
+     let w = adc_select(adc)? | adc_addr(addr)? << 16 | ADC_READ;
+     Some([(ADC_SPI, w | ADC_STROBE), (ADC_SPI, w)])
+ }
+@@ -258,6 +282,19 @@ mod tests {
+         assert_eq!(adc_write(0, 0x80, 0), None);
+     }
+ 
++    // Break it catches (G-ACQ-11): a transfer to the OTP control group through the public encoders, by
++    // any caller (the bring-up, mho-start's recipes and replay, oos-ui).
++    #[test]
++    fn no_public_transfer_reaches_the_otp_group() {
++        for r in OTP_REGS {
++            assert_eq!(adc_write(0, r, 0), None);
++            assert_eq!(adc_read(1, r), None);
++            assert!(adc_write_otp(0, r, 0).is_some());
++        }
++        assert!(adc_write(0, 0x5e, 0).is_some() && adc_read(0, 0x66).is_some());
++        assert_eq!(adc_write_otp(0, 0x5e, 0), None, "the OTP encoder only for the group");
++    }
++
+     #[test]
+     fn an_adc_read_sets_bit_23() {
+         assert_eq!(adc_read(0, 0x05), Some([(0x3000, 0x0585_0000), (0x3000, 0x0185_0000)]));
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+new file mode 100644
+index 00000000..3bbcb17c
+--- /dev/null
++++ b/hal/src/mho/adc_start.rs
+@@ -0,0 +1,1900 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The ADCs' start (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap of both ADCs, its tail, the
++//! mode-0 corrections from the unit's `cal_adc.hex`, the SYNC-delay scan, the data-line training and its taps, the
++//! core alignment, the QADC handshake, data mode 4 and the second core alignment, in the order the stock start makes
++//! them. The pure parts and the sequence over an `Io`; `oos-fpgad bringup --until adc-start` runs it, only when an
++//! owner starts it by hand. Nothing here arms an acquisition.
++//!
++//! **The bootstrap is OOS's own source.** Its 110 words go to the ADCs in the stock start's order, raw (the stock
++//! start writes this table without its logical XOR), each composed of fields (`BOOTSTRAP`) with the meaning the stock
++//! software's names give them, or none: a word or field the start needs and nothing explains is written at the stock
++//! value, as the owner decided (gap G-ACQ-1; `Class::Stock`), and the OTP control group 0x5f to 0x65 exactly as the
++//! stock start writes it, with the bit roles of the stock software's OTP helpers as its meaning (the owner's rule,
++//! G-ACQ-11; `Class::Otp`). The safety rules of that group hold for every bridge transfer of this module:
++//! no write to 0x5f to 0x65 other than the bootstrap's ten, never 0x64 bits 13 or 14, 0x5f bit 12 or 0x60 bits 4 or 12
++//! set, never a read of 0x5f to 0x65 (`check_write`, `check_read`, tested; `acq::adc_write` and `acq::adc_read` refuse
++//! the group for every other caller).
++//!
++//! **What OOS adds** (stop where the stock start carries on): a cal_adc.hex that fails its checks or holds
++//! a field outside its setter's range stops the step before the first ADC write; a bridge read without its valid bit
++//! stops at once; a SYNC scan without an edge, a data-line training without a reference or with a group that fails, and
++//! a QADC that is not done in 2 s stop the step, where the stock start ignores each. No step writes anything to clean
++//! up after a failure: the owner powers the unit off.
++//!
++//! **Verified on the unit** (an MHO984, hardware code 3, warm starts). The
++//! sequence is the stock program's.
++
++use super::bringup as b;
++use super::bus::Bus;
++use super::datalines::{self as dl, GROUP, LINES, TAPS};
++use super::{acq, calfiles};
++
++/// The ADCs, unit 0 first; the stock start writes every word to unit 0, then unit 1.
++pub const UNITS: usize = 2;
++/// Cores per ADC; core k has the registers 0x10 + 8k to 0x17 + 8k.
++pub const CORES: usize = 8;
++
++/// How OOS's source comes by a field's value.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Class {
++    /// A value the stock software's names give a meaning (a data mode, an enable off, a mux code, a code kept 0).
++    Named,
++    /// A named field at the stock bootstrap's value, which a later step of this start writes again (core offsets and
++    /// gains, sample clocks, clock delay and reference by the mode-0 corrections, the SYNC delay by its scan, the
++    /// selector by the tail); until then the field holds that value, a stock value without a meaning of its own
++    /// (G-ACQ-1).
++    Replaced,
++    /// The stock value of a word or field nothing explains: the owner's rule, gap G-ACQ-1.
++    Stock,
++    /// The OTP control group 0x5f to 0x65, exactly as the stock start writes it, the stock OTP helpers' bit roles as
++    /// the meaning: the owner's rule, gap G-ACQ-11.
++    Otp,
++    /// A literal of the stock start's code that differs per ADC, meaning unknown (register 0 bit 3, register 9 bits
++    /// 14:12) or that it clears (register 8 bits 3:0): G-ACQ-1.
++    Code,
++}
++
++impl Class {
++    /// The gap entry of the build (docs/mainline-gaps.md) that records the class, None when nothing is given up.
++    pub fn gap(self) -> Option<&'static str> {
++        match self {
++            Class::Named => None,
++            Class::Replaced | Class::Stock | Class::Code => Some("G-ACQ-1"),
++            Class::Otp => Some("G-ACQ-11"),
++        }
++    }
++}
++
++/// A field of an ADC register: bits `hi` to `lo`, the value OOS writes there, its class and what it is. The value is
++/// in the stock software's logical frame of the register (`invert`).
++#[derive(Clone, Copy, Debug)]
++pub struct Field {
++    pub hi: u8,
++    pub lo: u8,
++    pub value: u16,
++    pub class: Class,
++    pub meaning: &'static str,
++}
++
++impl Field {
++    /// The field's bits in its register.
++    pub fn mask(&self) -> u16 {
++        (((1u32 << (self.hi - self.lo + 1)) - 1) << self.lo) as u16
++    }
++    /// The field's value in place.
++    pub fn bits(&self) -> u16 {
++        self.value << self.lo & self.mask()
++    }
++}
++
++const fn f(hi: u8, lo: u8, value: u16, class: Class, meaning: &'static str) -> Field {
++    Field { hi, lo, value, class, meaning }
++}
++
++/// The bits the stock software's logical layer inverts between its logical word and the wire word (its XOR mask), for
++/// the registers whose named fields the mask touches: the sample-clock codes (0x04, 0x05), the reference and selector
++/// of 0x09, the data mode's 0x0d, the input mux (0x54, 0x55) and the OTP controls the helpers name in their logical
++/// frame (0x60, 0x63). Every other register OOS describes in the wire frame (0 here): it uses no logical word there.
++pub fn invert(reg: u8) -> u16 {
++    match reg {
++        0x04 | 0x05 => 0x8080,
++        0x09 => 0x2720,
++        0x0d => 0x3000,
++        0x54 => 0x1041,
++        0x55 => 0x0004,
++        0x60 => 0x0805,
++        0x63 => 0x0c00,
++        _ => 0,
++    }
++}
++
++/// One write of the bootstrap: the register and the fields its word is composed of (every bit in one field).
++#[derive(Clone, Copy, Debug)]
++pub struct Entry {
++    pub reg: u8,
++    pub fields: &'static [Field],
++}
++
++impl Entry {
++    /// The word in the stock software's logical frame.
++    pub fn logical(&self) -> u16 {
++        self.fields.iter().fold(0, |w, x| w | x.bits())
++    }
++    /// The word on the wire: the logical word with `invert`'s bits inverted.
++    pub fn wire(&self) -> u16 {
++        self.logical() ^ invert(self.reg)
++    }
++}
++
++use Class::{Code, Named, Otp, Replaced, Stock};
++
++/// The registers of the OTP control group (`acq::OTP_REGS`, the stock OTP and fuse helpers' registers). The bootstrap
++/// writes each as stock does (`OTP_WIRE`); nothing else in OOS writes or reads them.
++pub const OTP_REGS: std::ops::RangeInclusive<u8> = (*acq::OTP_REGS.start() as u8)..=(*acq::OTP_REGS.end() as u8);
++
++/// The bootstrap's ten words to the OTP control group as stock writes them on the wire, by their index in
++/// `BOOTSTRAP`: (index, register, wire word). Written down apart from the fields that compose them, so that a field
++/// changed by mistake does not change what goes to the group: `check_write` lets a word into the group only when it is
++/// this one at this index, and the composed words are tested against these.
++pub const OTP_WIRE: [(usize, u8, u16); 10] = [
++    (0, 0x63, 0x0000),
++    (1, 0x60, 0x0c08),
++    (2, 0x5f, 0x0800),
++    (100, 0x5f, 0x0800),
++    (101, 0x60, 0x0008),
++    (102, 0x61, 0x0000),
++    (103, 0x62, 0x0000),
++    (104, 0x63, 0x0000),
++    (105, 0x64, 0x0000),
++    (106, 0x65, 0x0000),
++];
++
++const NO_FIELD: &str = "no field known; stock value";
++const fn zero(meaning: &'static str) -> [Field; 1] {
++    [f(15, 0, 0, Stock, meaning)]
++}
++const W0: [Field; 1] = zero(NO_FIELD);
++const FUSE_IMAGE: &str =
++    "no field known; stock value (part of the fuse image the stock OTP helpers read and write, never at the start)";
++
++const OTP63: [Field; 4] = [
++    f(9, 0, 0, Otp, "the field the OTP helpers write an OTP address into (whole word); 0, no helper sequence follows"),
++    f(11, 10, 0b11, Otp, "set: the helpers set bit 11 and clear bit 10 before addressing; carried, meaning unknown"),
++    f(12, 12, 0, Otp, "clear, as the helpers clear it before addressing"),
++    f(15, 13, 0, Otp, "no helper role; clear"),
++];
++const fn otp60(code: u16, code_meaning: &'static str) -> [Field; 8] {
++    [
++        f(1, 0, 1, Otp, "access mode 1, the helpers' value for both an OTP read and a program"),
++        f(
++            2,
++            2,
++            1,
++            Otp,
++            "start-strobe candidate, at the level both helpers leave set; written first at power-up a candidate start \
++             edge, effect unknown",
++        ),
++        f(3, 3, 1, Otp, "set, the level both helpers leave"),
++        f(4, 4, 0, Otp, "read-select candidate: never set (G-ACQ-11)"),
++        f(5, 5, 0, Otp, "read set-up bit: clear"),
++        f(7, 6, 0, Otp, "no helper role; clear"),
++        f(11, 8, code, Otp, code_meaning),
++        f(15, 12, 0, Otp, "bit 12 a read-select candidate, never set (G-ACQ-11); bits 15:13 no helper role"),
++    ]
++}
++const OTP60_FIRST: [Field; 8] = otp60(0b0100, "operating code no helper writes: carried, meaning unknown");
++const OTP60_SECOND: [Field; 8] =
++    otp60(0b1000, "the operating code stock's OTP programming sets and its shadow holds: carried, meaning unknown");
++const OTP5F: [Field; 5] = [
++    f(8, 0, 0, Otp, "no helper role; clear"),
++    f(10, 9, 0, Otp, "clear, as the fuse setters keep them around a commit"),
++    f(11, 11, 1, Otp, "the fuse register type, as the stock fuse helpers name it (a name only); set"),
++    f(12, 12, 0, Otp, "fuse-commit strobe candidate: never set (G-ACQ-11)"),
++    f(15, 13, 0, Otp, "no helper role; clear"),
++];
++const OTP61: [Field; 1] = [f(
++    15,
++    0,
++    0,
++    Otp,
++    "the helpers' read-only OTP result register: written 0 as stock writes it at every start, never read (G-ACQ-11)",
++)];
++const OTP62: [Field; 1] = [f(15, 0, 0, Otp, "no helper role: carried, meaning unknown")];
++const OTP64: [Field; 4] = [
++    f(8, 0, 0, Otp, "the OTP program data field: 0"),
++    f(12, 9, 0, Otp, "no helper role; clear"),
++    f(14, 13, 0, Otp, "bit 13 the program-enable candidate, bit 14 the data-load candidate: never set (G-ACQ-11)"),
++    f(15, 15, 0, Otp, "no helper role; clear"),
++];
++const OTP65: [Field; 3] = [
++    f(0, 0, 0, Otp, "post-program state bit: clear, the level the stock OTP read leaves"),
++    f(2, 1, 0, Otp, "set-up bits: clear"),
++    f(15, 3, 0, Otp, "no helper role; clear"),
++];
++
++const REG0_FIRST: [Field; 1] =
++    zero("no field known; stock value (stock's synchronization setters, never run at its start, change bits 7:6)");
++const REG0_SECOND: [Field; 2] = [
++    f(3, 0, 0b0101, Stock, "no field known; stock value (the tail writes the per-ADC word)"),
++    f(15, 4, 0, Stock, NO_FIELD),
++];
++const REG1: [Field; 3] = [
++    f(9, 0, 0, Replaced, "clock delay, fine code; the mode-0 corrections write cal_adc.hex's"),
++    f(12, 10, 0, Replaced, "clock delay, coarse code; the mode-0 corrections write cal_adc.hex's"),
++    f(15, 13, 0, Stock, "kept by stock's clock-delay setter; stock value"),
++];
++const fn sample_clock(low: &'static str, high: &'static str) -> [Field; 2] {
++    [f(7, 0, 128, Replaced, low), f(15, 8, 128, Replaced, high)]
++}
++const REG4: [Field; 2] = sample_clock(
++    "sample-clock code A: 128, the code stock's delay calibration starts each code from; the mode-0 corrections write \
++     cal_adc.hex's",
++    "sample-clock code B: 128, as code A",
++);
++const REG5: [Field; 2] = sample_clock("sample-clock code C: 128, as code A", "sample-clock code D: 128, as code A");
++const REG6: [Field; 3] = [
++    f(7, 0, 0xc3, Stock, "no field known; stock value (the SYNC-delay scan keeps these bits)"),
++    f(10, 8, 6, Replaced, "SYNC delay code; the SYNC-delay scan writes its own"),
++    f(15, 11, 0, Stock, NO_FIELD),
++];
++const REG7: [Field; 1] = zero("no field known; stock value (bit 1 is the SYNC-delay scan's feedback, read)");
++const REG8: [Field; 1] = [f(15, 0, 0x000b, Stock, "no field known; stock value (the tail clears bits 3:0)")];
++const REG9: [Field; 6] = [
++    f(5, 0, 33, Replaced, "reference code; the mode-0 corrections write cal_adc.hex's"),
++    f(7, 6, 0, Stock, NO_FIELD),
++    f(10, 8, 7, Stock, "no field known; stock value (reads back otherwise on a running unit)"),
++    f(11, 11, 0, Stock, NO_FIELD),
++    f(14, 12, 6, Replaced, "the selector field the tail writes per ADC (5 and 4, meaning unknown)"),
++    f(15, 15, 0, Stock, NO_FIELD),
++];
++const REG0A: [Field; 1] = [f(15, 0, 0x00f8, Stock, FUSE_IMAGE)];
++const REG0C: [Field; 1] = [f(15, 0, 0x3fff, Stock, NO_FIELD)];
++const fn data_mode(code: u16, meaning: &'static str) -> [Field; 6] {
++    [
++        f(4, 0, 0x0f, Stock, "forced by stock's mode setter before it checks the mode; purpose unknown, stock value"),
++        f(7, 5, 0, Stock, "kept by stock's mode setter; stock value"),
++        f(11, 8, code, Named, meaning),
++        f(12, 12, 0, Stock, "carried by stock's mode setter (it goes out inverted); stock value"),
++        f(14, 13, 0b11, Stock, "forced by stock's mode setter before it checks the mode; purpose unknown, stock value"),
++        f(15, 15, 0, Stock, "kept by stock's mode setter; stock value"),
++    ]
++}
++const MODE1: [Field; 6] =
++    data_mode(0b0001, "data mode 1 (bits 9:8 = 1, 11:10 = 0, as stock's setter composes it); no other stock use known");
++const MODE4: [Field; 6] =
++    data_mode(0b0010, "data mode 4, the mode of normal data (bits 9:8 = 2, 11:10 = 0, as stock's setter composes it)");
++const REG0E: [Field; 1] = [f(15, 0, 0x00f8, Stock, FUSE_IMAGE)];
++const REG0F_FIRST: [Field; 1] = [f(
++    15,
++    0,
++    0x0800,
++    Stock,
++    "no field known; stock value (stock's uncalled setters name a power code, an output level and an LVDS code in \
++     its logical frame; names only)",
++)];
++const REG0F_SECOND: [Field; 1] = zero("no field known; stock value (written a second time, as stock does)");
++const CORE10: [Field; 1] = [f(15, 0, 0x0204, Stock, "per-core register without a known field; stock value")];
++const CORE11: [Field; 1] = [f(15, 0, 0x0403, Stock, "per-core register without a known field; stock value")];
++const CORE12: [Field; 1] = zero("per-core register without a known field; stock value");
++const CORE13: [Field; 3] = [
++    f(13, 0, 0, Stock, "the rest of stock's QITRIM word goes out 0; stock value"),
++    f(14, 14, 0, Named, "QADC enable (QITRIM) off; the QADC handshake sets and clears it"),
++    f(15, 15, 0, Stock, "the rest of stock's QITRIM word goes out 0; stock value"),
++];
++const fn core14(offset: u16) -> [Field; 2] {
++    [
++        f(10, 0, offset, Replaced, "core offset; the mode-0 corrections write cal_adc.hex's"),
++        f(15, 11, 0, Stock, "kept by stock's core-offset setter; stock value"),
++    ]
++}
++const fn core15(gain: u16) -> [Field; 3] {
++    [
++        f(6, 0, gain, Replaced, "core gain; the mode-0 corrections write cal_adc.hex's"),
++        f(7, 7, 0, Stock, "kept by stock's core-gain setter; stock value"),
++        f(15, 8, 0, Named, "core delay 0, as stock's gain setter keeps it"),
++    ]
++}
++const CORE16: [Field; 5] = [
++    f(1, 0, 0, Stock, NO_FIELD),
++    f(5, 2, 0b0001, Stock, NO_FIELD),
++    f(6, 6, 0, Stock, "the bit QADC polls as done (a status); written 0, stock value"),
++    f(14, 7, 0, Stock, NO_FIELD),
++    f(15, 15, 0, Named, "output code 0 (the field of stock's output-code setter), as the data-line training sets it"),
++];
++const CORE17: [Field; 1] =
++    zero("per-core register without a known field; stock value (0x37 settles on ADC 0 at power-up, G-ACQ-13)");
++const REG50: [Field; 1] = [f(15, 0, 0x0010, Stock, FUSE_IMAGE)];
++const REG51: [Field; 1] = [f(15, 0, 0x0010, Stock, NO_FIELD)];
++const MUX54: [Field; 1] = [f(
++    15,
++    0,
++    0x1084,
++    Named,
++    "input mux code of ADC channel mode 3 (CH4 on both ADCs), as stock's single-input setter writes it",
++)];
++const MUX55: [Field; 1] = [f(15, 0, 0x0002, Named, "input mux code of ADC channel mode 3 (CH4), as 0x54")];
++const REG56: [Field; 1] = [f(15, 0, 0x0007, Stock, FUSE_IMAGE)];
++const REG57: [Field; 1] = [f(15, 0, 0x0080, Stock, NO_FIELD)];
++const REG5B: [Field; 1] = [f(15, 0, 0x07de, Stock, NO_FIELD)];
++const REG6E: [Field; 1] = zero("no field known; stock value (reads live afterwards, G-ACQ-13)");
++
++const fn e(reg: u8, fields: &'static [Field]) -> Entry {
++    Entry { reg, fields }
++}
++
++/// The core offsets the stock bootstrap writes before the mode-0 corrections replace them, core 0 first.
++const OFFSETS: [u16; CORES] = [0x061, 0x0aa, 0x094, 0x0aa, 0x062, 0x0ac, 0x0bd, 0x0ca];
++/// The core gains likewise.
++const GAINS: [u16; CORES] = [0x00, 0x58, 0x69, 0x6e, 0x7e, 0x4d, 0x5c, 0x4b];
++const C14: [[Field; 2]; CORES] = [
++    core14(OFFSETS[0]),
++    core14(OFFSETS[1]),
++    core14(OFFSETS[2]),
++    core14(OFFSETS[3]),
++    core14(OFFSETS[4]),
++    core14(OFFSETS[5]),
++    core14(OFFSETS[6]),
++    core14(OFFSETS[7]),
++];
++const C15: [[Field; 3]; CORES] = [
++    core15(GAINS[0]),
++    core15(GAINS[1]),
++    core15(GAINS[2]),
++    core15(GAINS[3]),
++    core15(GAINS[4]),
++    core15(GAINS[5]),
++    core15(GAINS[6]),
++    core15(GAINS[7]),
++];
++
++macro_rules! core {
++    ($k:expr) => {
++        [
++            e(0x10 + 8 * $k, &CORE10),
++            e(0x11 + 8 * $k, &CORE11),
++            e(0x12 + 8 * $k, &CORE12),
++            e(0x13 + 8 * $k, &CORE13),
++            e(0x14 + 8 * $k, &C14[$k as usize]),
++            e(0x15 + 8 * $k, &C15[$k as usize]),
++            e(0x16 + 8 * $k, &CORE16),
++            e(0x17 + 8 * $k, &CORE17),
++        ]
++    };
++}
++
++const fn cat<const N: usize>(head: [Entry; 24], cores: [[Entry; 8]; CORES], tail: [Entry; 22]) -> [Entry; N] {
++    let mut out = [e(0, &W0); N];
++    let mut i = 0;
++    while i < 24 {
++        out[i] = head[i];
++        i += 1;
++    }
++    let mut k = 0;
++    while k < CORES {
++        let mut j = 0;
++        while j < 8 {
++            out[24 + 8 * k + j] = cores[k][j];
++            j += 1;
++        }
++        k += 1;
++    }
++    let mut t = 0;
++    while t < 22 {
++        out[88 + t] = tail[t];
++        t += 1;
++    }
++    out
++}
++
++/// OOS's bootstrap of both ADCs, in the stock start's order: an eight-write prologue (0x63, 0x60, 0x5f, 0x00, 0x0a,
++/// 0x0e, 0x0f, 0x0d), then a sweep up from register 0 to 0x6e that skips 0x5a, 0x5c, 0x5d and 0x68 to 0x6d: 110 writes
++/// to 102 registers, each written raw to unit 0, then unit 1, before the next. Every word is composed of its fields
++/// here; it was compared with the stock table offline, 110 of 110 equal.
++pub const BOOTSTRAP: [Entry; 110] = cat(
++    [
++        e(0x63, &OTP63),
++        e(0x60, &OTP60_FIRST),
++        e(0x5f, &OTP5F),
++        e(0x00, &REG0_FIRST),
++        e(0x0a, &REG0A),
++        e(0x0e, &REG0E),
++        e(0x0f, &REG0F_FIRST),
++        e(0x0d, &MODE1),
++        e(0x00, &REG0_SECOND),
++        e(0x01, &REG1),
++        e(0x02, &W0),
++        e(0x03, &W0),
++        e(0x04, &REG4),
++        e(0x05, &REG5),
++        e(0x06, &REG6),
++        e(0x07, &REG7),
++        e(0x08, &REG8),
++        e(0x09, &REG9),
++        e(0x0a, &REG0A),
++        e(0x0b, &W0),
++        e(0x0c, &REG0C),
++        e(0x0d, &MODE4),
++        e(0x0e, &REG0E),
++        e(0x0f, &REG0F_SECOND),
++    ],
++    [core!(0), core!(1), core!(2), core!(3), core!(4), core!(5), core!(6), core!(7)],
++    [
++        e(0x50, &REG50),
++        e(0x51, &REG51),
++        e(0x52, &REG51),
++        e(0x53, &REG51),
++        e(0x54, &MUX54),
++        e(0x55, &MUX55),
++        e(0x56, &REG56),
++        e(0x57, &REG57),
++        e(0x58, &W0),
++        e(0x59, &W0),
++        e(0x5b, &REG5B),
++        e(0x5e, &W0),
++        e(0x5f, &OTP5F),
++        e(0x60, &OTP60_SECOND),
++        e(0x61, &OTP61),
++        e(0x62, &OTP62),
++        e(0x63, &OTP63),
++        e(0x64, &OTP64),
++        e(0x65, &OTP65),
++        e(0x66, &W0),
++        e(0x67, &W0),
++        e(0x6e, &REG6E),
++    ],
++);
++
++/// The bootstrap's tail, after the 110 words, per ADC: register 0 raw, then register 9, then register 8 (each to unit
++/// 0, then unit 1). Register 9 is stock's logical word with its selector field set per ADC; register 8 is the
++/// bootstrap's word with bits 3:0 cleared, as the stock start makes them.
++pub const TAIL: [[Entry; 3]; UNITS] = [
++    [e(0x00, &TAIL0[0]), e(0x09, &TAIL9[0]), e(0x08, &TAIL8)],
++    [e(0x00, &TAIL0[1]), e(0x09, &TAIL9[1]), e(0x08, &TAIL8)],
++];
++const TAIL0: [[Field; 3]; UNITS] = [tail0(1), tail0(0)];
++const fn tail0(bit3: u16) -> [Field; 3] {
++    [
++        f(2, 0, 0b101, Stock, "no field known; stock value, the same in both ADCs' word"),
++        f(3, 3, bit3, Code, "set for ADC 0 and clear for ADC 1 by the stock start; meaning unknown"),
++        f(15, 4, 0, Stock, NO_FIELD),
++    ]
++}
++const TAIL9: [[Field; 6]; UNITS] = [tail9(5), tail9(4)];
++const fn tail9(selector: u16) -> [Field; 6] {
++    [
++        f(5, 0, 33, Replaced, "reference code; the mode-0 corrections write cal_adc.hex's"),
++        f(7, 6, 0, Stock, NO_FIELD),
++        f(10, 8, 7, Stock, "no field known; stock value (reads back otherwise on a running unit)"),
++        f(11, 11, 0, Stock, NO_FIELD),
++        f(
++            14,
++            12,
++            selector,
++            Code,
++            "selector code, 5 for ADC 0 and 4 for ADC 1, as the stock start writes it; meaning unknown",
++        ),
++        f(15, 15, 0, Stock, NO_FIELD),
++    ]
++}
++const TAIL8: [Field; 2] = [
++    f(3, 0, 0, Code, "cleared by the stock start"),
++    f(15, 4, 0, Stock, "no field known; stock value (the bootstrap's word without bits 3:0)"),
++];
++
++/// Stock's starting words (its shadow seeds, logical) of the two sample-clock registers, from which the mode-0
++/// corrections' first writes keep a byte: they are not the bootstrap's words (128 in every code). Register 4: codes A 0
++/// and B 128; register 5: codes C and D 0. Only the code D byte of the first register-5 write reaches the wire before it
++/// is replaced; stock value (G-ACQ-1).
++pub const SAMPLE_CLOCK_SEEDS: [(u8, u16); 2] = [(0x04, 0x8000), (0x05, 0x0000)];
++
++/// The bucket a bootstrap entry counts in for the report: OTP control (`Class::Otp`), stock value (a field of
++/// `Class::Stock` or `Class::Code` with bits set), stock value 0 (only fields of those classes, all 0), or named
++/// fields (every bit set lies in a field of `Class::Named` or `Class::Replaced`, the rest 0). A count of buckets, not
++/// of explained values: a replaced field's value is stock's.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Count {
++    Named,
++    StockValue,
++    StockZero,
++    Otp,
++}
++
++/// How `entry` counts (`Count`).
++pub fn count(entry: &Entry) -> Count {
++    let unexplained = |c: Class| matches!(c, Stock | Code);
++    if entry.fields.iter().any(|x| x.class == Otp) {
++        Count::Otp
++    } else if entry.fields.iter().any(|x| unexplained(x.class) && x.bits() != 0) {
++        Count::StockValue
++    } else if entry.fields.iter().all(|x| unexplained(x.class)) {
++        Count::StockZero
++    } else {
++        Count::Named
++    }
++}
++
++/// The bootstrap's counts for the log: named, stock value, stock value 0, OTP control.
++pub fn counts() -> [usize; 4] {
++    let n = |c: Count| BOOTSTRAP.iter().filter(|x| count(x) == c).count();
++    [n(Count::Named), n(Count::StockValue), n(Count::StockZero), n(Count::Otp)]
++}
++
++/// Whether a write of `wire` to register `reg` keeps the OTP group's rules: a register of `OTP_REGS` only as the
++/// bootstrap's word `at` (its index in `BOOTSTRAP`) and only with stock's word there (`OTP_WIRE`), and never with 0x64
++/// bit 13 or 14, 0x5f bit 12 or 0x60 bit 4 or 12 set (wire bits; stock's logical layer does not invert those).
++pub fn check_write(reg: u8, wire: u16, at: Option<usize>) -> Result<(), String> {
++    if OTP_REGS.contains(&reg) && !at.is_some_and(|i| OTP_WIRE.contains(&(i, reg, wire))) {
++        return Err(format!(
++            "register {:#04x} is in the OTP control group: written only by the bootstrap, with stock's word at its place",
++            reg
++        ));
++    }
++    let forbidden = match reg {
++        0x64 => 1 << 13 | 1 << 14,
++        0x5f => 1 << 12,
++        0x60 => 1 << 4 | 1 << 12,
++        _ => 0,
++    };
++    if wire & forbidden != 0 {
++        return Err(format!("a write to register {:#04x} would set a bit the OTP rules forbid", reg));
++    }
++    Ok(())
++}
++
++/// Whether register `reg` may be read: never one of `OTP_REGS`.
++pub fn check_read(reg: u8) -> Result<(), String> {
++    if OTP_REGS.contains(&reg) {
++        Err(format!("register {:#04x} is in the OTP control group: never read", reg))
++    } else {
++        Ok(())
++    }
++}
++
++/// The mode-0 fields of `cal_adc.hex` the start applies: payload offsets
++/// 0x000, 0x020, 0x040, 0x050, 0x200, 0x4d0. Core arrays by `8 * unit + core`.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Mode0 {
++    pub offsets: [i16; 16],
++    pub gains: [i16; 16],
++    /// Sample-clock codes in the file's order A, C, B, D, unit 0 then unit 1.
++    pub clocks: [i16; 8],
++    pub refs: [i16; 2],
++    /// Clock delay: fine 0, coarse 0, fine 1, coarse 1.
++    pub delay: [i16; 4],
++    pub fine_gain: [u32; 16],
++}
++
++/// The mode-0 fields of a checked `cal_adc.hex` payload (`calfiles::check`), each within its setter's range: offsets
++/// -1024 to 1023 and gains -64 to 63 (stock's setters skip a write outside it), sample clocks 0 to 255, references 0 to
++/// 63, fine delays 0 to 1023, coarse delays 0 to 7, fine-gain codes 0 to 3 (the fields' widths). Err names the field
++/// and its index, never a value.
++pub fn mode0(payload: &[u8]) -> Result<Mode0, String> {
++    let file = calfiles::FILES.iter().find(|x| x.name == "cal_adc.hex").map_or(0, |x| x.payload);
++    if payload.len() != file {
++        return Err(format!("cal_adc.hex: a payload of {} bytes, not {}", payload.len(), file));
++    }
++    let s16 = |o: usize, i: usize| i16::from_le_bytes([payload[o + 2 * i], payload[o + 2 * i + 1]]);
++    let u32_at = |o: usize, i: usize| {
++        u32::from_le_bytes([payload[o + 4 * i], payload[o + 4 * i + 1], payload[o + 4 * i + 2], payload[o + 4 * i + 3]])
++    };
++    let m = Mode0 {
++        offsets: std::array::from_fn(|i| s16(0x000, i)),
++        gains: std::array::from_fn(|i| s16(0x020, i)),
++        clocks: std::array::from_fn(|i| s16(0x040, i)),
++        refs: std::array::from_fn(|i| s16(0x050, i)),
++        delay: std::array::from_fn(|i| s16(0x200, i)),
++        fine_gain: std::array::from_fn(|i| u32_at(0x4d0, i)),
++    };
++    let check = |name: &str, v: &[i64], lo: i64, hi: i64| -> Result<(), String> {
++        match v.iter().position(|x| !(lo..=hi).contains(x)) {
++            Some(i) => Err(format!("cal_adc.hex: {} {} outside {} to {}", name, i, lo, hi)),
++            None => Ok(()),
++        }
++    };
++    let wide = |v: &[i16]| v.iter().map(|&x| x as i64).collect::<Vec<i64>>();
++    check("core offset", &wide(&m.offsets), -1024, 1023)?;
++    check("core gain", &wide(&m.gains), -64, 63)?;
++    check("sample-clock code", &wide(&m.clocks), 0, 255)?;
++    check("reference code", &wide(&m.refs), 0, 63)?;
++    check("fine clock delay", &[m.delay[0] as i64, m.delay[2] as i64], 0, 1023)?;
++    check("coarse clock delay", &[m.delay[1] as i64, m.delay[3] as i64], 0, 7)?;
++    check("fine-gain code", &m.fine_gain.iter().map(|&x| x as i64).collect::<Vec<i64>>(), 0, 3)?;
++    Ok(m)
++}
++
++/// What the start drives: the FPGA's registers (the ADC bridge among them, `Bus`), waits and a monotonic clock.
++pub trait Io: Bus {
++    fn sleep_us(&mut self, us: u64);
++    /// Microseconds on a monotonic clock.
++    fn now_us(&mut self) -> u64;
++}
++
++/// FPGA registers of the start (the ADC bridge, the training and the DDR) beside those of `datalines` (0x1014 its
++/// `SELECT`, 0x1018 `DELAY`, the line feedback `CHECK`, the alignment observation `PREAMBLE`) and `settings::ALIGN`:
++/// the reset and synchronization word, the fine gains, the per-core adjustment control.
++pub const SYNC: u32 = 0x1000;
++pub const FINE_GAIN: u32 = 0x1058;
++pub const ADJUST: u32 = 0x1574;
++
++/// 0x1000 bit 1: the ADCs' synchronization, written 0, 1, 0 with 200 µs after the first and second write. Every other
++/// bit of the word is 0: stock's word at this point of its start (its resets have ended), and the
++/// bring-up has written no other.
++const SYNC_BIT: u32 = 1 << 1;
++const SYNC_WAIT_US: u64 = 200;
++/// 0x1014 as the stock start has it before the training: bit 0 forced high and the four lane bit-range flags [23:20]
++/// set by its bit-range programming (all four channels' flags 1 at the start); every other field 0.
++pub const SELECT_START: u32 = 1 | 0xf << 20;
++/// 0x1574 bit 0: the offset bypass the mode-0 corrections set below 500 MSa/s (the start's prepared rate is 0), then
++/// 20 ms.
++const OFFSET_BYPASS: u32 = 1;
++const BYPASS_WAIT_US: u64 = 20_000;
++
++/// 0x1018 (`datalines::DELAY`): bits 31:30 and 11:9 carry no known field: stock builds them from an uninitialized
++/// variable. OOS writes them as every stock write seen of the same phase has them (the owner's rule for the one place
++/// where every such write has 1): 1 in the scan's taps 1 to 31, 0 at its tap 0 and in the application of the taps
++/// (G-ACQ-3).
++pub const CARRY_SCAN: u32 = 0xc000_0e00;
++
++/// Data mode words (register 0x0d, `datalines::ADC_MODE`, logical): stock's mode setter keeps `0x90e0` of its shadow
++/// and sets the rest; mode 2 is the test pattern, mode 4 the normal data.
++const MODE_KEEP: u16 = 0x90e0;
++const MODE_2: u16 = 0x650f;
++const MODE_4: u16 = 0x620f;
++/// The SYNC-delay field of register 6 and the scan's feedback, bit 1 of register 7; the scan waits 20 ms per code.
++const SYNC_DELAY: u16 = 0x7 << 8;
++const SYNC_FEEDBACK: u16 = 1 << 1;
++const SYNC_SCAN_WAIT_US: u64 = 20_000;
++/// QADC: enable bit 14 of 0x13 + 8k, done bit 6 of 0x16 + 8k, at most 2 s (stock: 2 s of its process's CPU time;
++/// OOS: on a monotonic clock).
++const QADC_ENABLE: u16 = 1 << 14;
++const QADC_DONE: u16 = 1 << 6;
++pub const QADC_LIMIT_US: u64 = 2_000_000;
++/// The output code, bit 15 of 0x16 + 8k.
++const OUTPUT_CODE: u16 = 1 << 15;
++/// The wait after the second core alignment.
++const AFTER_ALIGN_US: u64 = 1000;
++
++/// The ADCs' words as the start leaves them: per unit the logical words the later steps edit, and the last wire word
++/// written to each register (None: not written).
++#[derive(Clone, Debug)]
++pub struct Shadows {
++    pub logical: [[u16; 0x80]; UNITS],
++    pub written: [[Option<u16>; 0x80]; UNITS],
++}
++
++/// The reference of the data-line training (stock's search on unit 0's feedback bit 2): the first run of one level
++/// bounded by a change on both sides and at least `datalines::MIN_RUN` taps wide.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Reference {
++    pub center: usize,
++    pub polarity: bool,
++    pub left: usize,
++    pub right: usize,
++    pub width: usize,
++    pub end: usize,
++}
++
++/// The data-line feedback of one tap as stock combines it (the training's line judgements): the low halfwords of
++/// 0x1024 and 0x1028, the second shifted by 14, added (not ORed), modulo 2^32.
++pub fn feedback(r1024: u32, r1028: u32) -> u32 {
++    (r1024 & 0xffff).wrapping_add((r1028 & 0xffff) << 14)
++}
++
++/// Stock's reference search on bit `bit` of 32 feedback words: the first run of one level with a change at each
++/// end (a run at
++/// either end of the scan does not count) and at least `datalines::MIN_RUN` wide. None without one.
++pub fn reference(words: &[u32; TAPS], bit: u32) -> Option<Reference> {
++    let bits: Vec<bool> = words.iter().map(|w| w >> bit & 1 != 0).collect();
++    let edges: Vec<usize> = (1..TAPS).filter(|&i| bits[i] != bits[i - 1]).collect();
++    edges.windows(2).find_map(|p| {
++        let (start, end) = (p[0], p[1]);
++        let width = end - start;
++        (width >= dl::MIN_RUN).then(|| {
++            let center = end - width.div_ceil(2);
++            Reference { center, polarity: bits[center], left: start + 1, right: end - 1, width, end }
++        })
++    })
++}
++
++/// A line's tap and the window it was taken from: the reference's width (left-only) or the count of matching taps.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Window {
++    pub tap: u32,
++    pub width: usize,
++}
++
++/// Stock's window search for the 14 lines from bit `base` (0 or 14) of 32 feedback words, against `r`: each line must
++/// hold the reference's level at its center, else its left, else its right; a line with none fails the group, which
++/// then gives no tap at all. A center match (and a right-only one) counts back from the center and forward from the
++/// next tap; a left-only one forward from the left. The tap is the last matching tap less half the window (the
++/// reference's width for left-only, the count otherwise), at least 0. Err names the first line that fails.
++pub fn windows(words: &[u32; TAPS], base: usize, r: &Reference) -> Result<[Window; GROUP], usize> {
++    let mut taps = [Window { tap: 0, width: 0 }; GROUP];
++    for (i, tap) in taps.iter_mut().enumerate() {
++        let line = base + i;
++        let bits: Vec<bool> = words.iter().map(|w| w >> line & 1 != 0).collect();
++        let at = |t: usize| bits[t] == r.polarity;
++        if !(at(r.center) || at(r.left) || at(r.right)) {
++            return Err(line);
++        }
++        let left_only = !at(r.center) && at(r.left);
++        let (mut last, mut count) = (if left_only { r.left } else { r.center }, 0usize);
++        if !left_only {
++            for t in (0..=r.center).rev() {
++                if !at(t) {
++                    break;
++                }
++                count += 1;
++            }
++        }
++        for t in (if left_only { r.left } else { r.center + 1 })..TAPS {
++            if !at(t) {
++                break;
++            }
++            count += 1;
++            last = t;
++        }
++        let width = if left_only { r.width } else { count };
++        *tap = Window { tap: last.saturating_sub(width / 2) as u32, width };
++    }
++    Ok(taps)
++}
++
++/// The SYNC delays from the scans' feedback (bit 1 of register 7 at codes 0 to 7, per unit): unit 0 the code before its
++/// first 1-to-0 change, unit 1 likewise from the code after unit 0's. Err names the unit without an edge.
++pub fn sync_delays(seen: &[[bool; 8]; UNITS]) -> Result<[u16; UNITS], usize> {
++    let mut out = [0u16; UNITS];
++    let mut from = 1;
++    for (u, s) in seen.iter().enumerate() {
++        let i = (from..8).find(|&i| s[i - 1] && !s[i]).ok_or(u)?;
++        out[u] = (i - 1) as u16;
++        from = i;
++    }
++    Ok(out)
++}
++
++/// A core alignment's selections per unit: fields 3:0 and 11:8 of the word it wrote to the unit.
++pub fn selections(a: &dl::CoreAlign) -> [[u32; 2]; UNITS] {
++    a.words.map(|w| [w & 0xf, w >> 8 & 0xf])
++}
++
++/// Per unit whether bytes 0 and 2 of its first observation differ (stock warns of a preamble mismatch and goes on).
++pub fn mismatch(a: &dl::CoreAlign) -> [bool; UNITS] {
++    a.codes.map(|o| o[0] & 0xff != o[0] >> 16 & 0xff)
++}
++
++/// What the data-line training saw and chose.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Lines {
++    /// Per unit and tap the reads of 0x1024 and 0x1028.
++    pub reads: [[(u32, u32); TAPS]; UNITS],
++    pub reference: Option<Reference>,
++    /// Per unit and group (lines 0 to 13, 14 to 27) the windows; None for a group that failed.
++    pub taps: [[Option<[Window; GROUP]>; 2]; UNITS],
++}
++
++/// What the start did: counts, the results of each step, the words it left.
++#[derive(Clone, Debug)]
++pub struct Report {
++    /// ADC bridge writes and reads, FPGA register writes (the bridge's included) and reads.
++    pub adc_writes: usize,
++    pub adc_reads: usize,
++    pub fpga_writes: usize,
++    pub fpga_reads: usize,
++    /// The clock-delay read-back after the mode-0 corrections, per unit (valid reads only; diagnostic only).
++    pub clock_delay: [Option<u16>; UNITS],
++    pub sync_seen: [[bool; 8]; UNITS],
++    pub sync: Option<[u16; UNITS]>,
++    pub lines: Option<Lines>,
++    /// What each core alignment read (`codes`) and wrote (`words`).
++    pub align: Vec<dl::CoreAlign>,
++    /// QADC: the time to the last core done, and the polls.
++    pub qadc_us: Option<u64>,
++    pub qadc_polls: usize,
++    pub shadows: Shadows,
++}
++
++/// The start in progress over an `Io`.
++struct Start<'a, I: Io> {
++    io: &'a mut I,
++    s: Shadows,
++    /// 0x1014 and 0x1020 as last written: the stock start keeps one word of each, for both units.
++    select: u32,
++    align: u32,
++    adjust: u32,
++    r: Report,
++}
++
++/// The FPGA as `datalines` drives it, every access counted.
++impl<I: Io> Bus for Start<'_, I> {
++    fn wr(&mut self, off: u32, v: u32) {
++        self.fpga(off, v)
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.fpga_rd(off)
++    }
++}
++
++impl<'a, I: Io> Start<'a, I> {
++    fn fpga(&mut self, off: u32, v: u32) {
++        self.io.wr(off, v);
++        self.r.fpga_writes += 1;
++    }
++
++    fn fpga_rd(&mut self, off: u32) -> u32 {
++        self.r.fpga_reads += 1;
++        self.io.rd(off)
++    }
++
++    /// One bridge write of `wire` to register `reg` of unit `unit`, after `check_write` (`at`: the bootstrap's index):
++    /// the command, 100 µs, the command without its strobe, as stock's raw writer makes it (no wait after it).
++    fn adc(&mut self, unit: usize, reg: u8, wire: u16, at: Option<usize>) -> Result<(), String> {
++        check_write(reg, wire, at)?;
++        let words = if OTP_REGS.contains(&reg) {
++            acq::adc_write_otp(unit as u32, reg as u32, wire)
++        } else {
++            acq::adc_write(unit as u32, reg as u32, wire)
++        };
++        let [first, second] =
++            words.ok_or_else(|| format!("no bridge transfer for ADC {} register {:#04x}", unit, reg))?;
++        self.fpga(first.0, first.1);
++        self.io.sleep_us(acq::ADC_SPI_WAIT_US);
++        self.fpga(second.0, second.1);
++        self.s.written[unit][reg as usize] = Some(wire);
++        self.r.adc_writes += 1;
++        Ok(())
++    }
++
++    /// Sets the logical word of `reg` on unit `unit` and writes it (its `invert` bits inverted).
++    fn logical(&mut self, unit: usize, reg: u8, word: u16) -> Result<(), String> {
++        self.s.logical[unit][reg as usize] = word;
++        self.adc(unit, reg, word ^ invert(reg), None)
++    }
++
++    /// One bridge read of register `reg` of unit `unit`, after `check_read`: its 16 bits; Err without the valid bit.
++    fn adc_rd(&mut self, unit: usize, reg: u8) -> Result<u16, String> {
++        check_read(reg)?;
++        let words = acq::adc_read(unit as u32, reg as u32)
++            .ok_or_else(|| format!("no bridge transfer for ADC {} register {:#04x}", unit, reg))?;
++        for (o, w) in words {
++            self.fpga(o, w);
++            self.io.sleep_us(acq::ADC_SPI_WAIT_US);
++        }
++        let answer = self.fpga_rd(acq::ADC_SPI_READ);
++        let v = b::bridge_value(answer).ok_or_else(|| {
++            format!("the read of ADC {} register {:#04x} came back not valid ({:#010x})", unit, reg, answer)
++        })?;
++        self.r.adc_reads += 1;
++        Ok(v)
++    }
++
++    fn sync(&mut self) {
++        self.fpga(SYNC, 0);
++        self.io.sleep_us(SYNC_WAIT_US);
++        self.fpga(SYNC, SYNC_BIT);
++        self.io.sleep_us(SYNC_WAIT_US);
++        self.fpga(SYNC, 0);
++    }
++
++    fn set_select(&mut self, v: u32) {
++        self.select = v;
++        self.fpga(dl::SELECT, v);
++    }
++
++    /// Unit `unit` selected in 0x1014 (bits 19:12: 1 for unit 0, 2 for unit 1), every other bit kept.
++    fn select_unit(&mut self, unit: usize) {
++        self.set_select(dl::with_adc(self.select, unit));
++    }
++
++    /// Both units to data mode `mode` (2 or 4), one shared logical word as stock keeps it.
++    fn data_mode(&mut self, set: u16) -> Result<(), String> {
++        let word = (self.s.logical[0][dl::ADC_MODE as usize] & MODE_KEEP) | set;
++        for u in 0..UNITS {
++            self.logical(u, dl::ADC_MODE as u8, word)?;
++        }
++        Ok(())
++    }
++
++    fn bootstrap(&mut self) -> Result<(), String> {
++        for (i, x) in BOOTSTRAP.iter().enumerate() {
++            for u in 0..UNITS {
++                self.adc(u, x.reg, x.wire(), Some(i)).map_err(|e| format!("bootstrap word {}: {}", i, e))?;
++                self.s.logical[u][x.reg as usize] = x.logical();
++            }
++        }
++        for k in 0..3 {
++            for (u, t) in TAIL.iter().enumerate() {
++                self.adc(u, t[k].reg, t[k].wire(), None)?;
++                self.s.logical[u][t[k].reg as usize] = t[k].logical();
++            }
++        }
++        for (reg, seed) in SAMPLE_CLOCK_SEEDS {
++            for u in 0..UNITS {
++                self.s.logical[u][reg as usize] = seed;
++            }
++        }
++        Ok(())
++    }
++
++    /// The mode-0 corrections from `m`, in the stock order: references, fine gains, core gains by
++    /// quarters, the offset bypass and 20 ms, core offsets, sample clocks (A, C, B, D, every intermediate word), clock
++    /// delay with a read-back each, synchronization.
++    fn mode0(&mut self, m: &Mode0) -> Result<(), String> {
++        for u in 0..UNITS {
++            let w = (self.s.logical[u][0x09] & 0xffc0) | (m.refs[u] as u16 & 0x3f);
++            self.logical(u, 0x09, w)?;
++        }
++        let fine = m.fine_gain.iter().enumerate().fold(0u32, |w, (i, &c)| w | (c & 3) << (2 * i));
++        self.fpga(FINE_GAIN, fine);
++        for q in 0..4 {
++            for (u, c) in [(0, q), (0, q + 4), (1, q), (1, q + 4)] {
++                let reg = (0x15 + 8 * c) as u8;
++                let w = (self.s.logical[u][reg as usize] & 0xff80) | (m.gains[8 * u + c] as u16 & 0x7f);
++                self.logical(u, reg, w)?;
++            }
++        }
++        self.adjust |= OFFSET_BYPASS;
++        self.fpga(ADJUST, self.adjust);
++        self.io.sleep_us(BYPASS_WAIT_US);
++        for (i, &o) in m.offsets.iter().enumerate() {
++            let (u, c) = (i / CORES, i % CORES);
++            let reg = (0x14 + 8 * c) as u8;
++            let w = (self.s.logical[u][reg as usize] & 0xf800) | (o as u16 & 0x7ff);
++            self.logical(u, reg, w)?;
++        }
++        for u in 0..UNITS {
++            for (k, reg) in [0x04u8, 0x05, 0x04, 0x05].into_iter().enumerate() {
++                let code = m.clocks[4 * u + k] as u16 & 0xff;
++                let shift = if k < 2 { 0 } else { 8 };
++                let w = (self.s.logical[u][reg as usize] & (0xff00 >> shift)) | code << shift;
++                self.logical(u, reg, w)?;
++            }
++        }
++        for u in 0..UNITS {
++            let (fine, coarse) = (m.delay[2 * u] as u16, m.delay[2 * u + 1] as u16);
++            let w = (self.s.logical[u][0x01] & 0xe000) | (coarse & 7) << 10 | (fine & 0x3ff);
++            self.logical(u, 0x01, w)?;
++            self.r.clock_delay[u] = Some(self.adc_rd(u, 0x01)?);
++        }
++        self.sync();
++        Ok(())
++    }
++
++    /// The SYNC-delay scan: per unit codes 0 to 7 into register 6, 20 ms, synchronization,
++    /// bit 1 of register 7; then each unit's code, then synchronization. Without an edge it stops before the codes.
++    fn sync_scan(&mut self) -> Result<(), String> {
++        for u in 0..UNITS {
++            for d in 0..8u16 {
++                let w = (self.s.logical[u][0x06] & !SYNC_DELAY) | d << 8;
++                self.logical(u, 0x06, w)?;
++                self.io.sleep_us(SYNC_SCAN_WAIT_US);
++                self.sync();
++                self.r.sync_seen[u][d as usize] = self.adc_rd(u, 0x07)? & SYNC_FEEDBACK != 0;
++            }
++        }
++        let codes = sync_delays(&self.r.sync_seen)
++            .map_err(|u| format!("the SYNC-delay scan found no 1-to-0 edge on ADC {}; no SYNC delay written", u))?;
++        for (u, &d) in codes.iter().enumerate() {
++            let w = (self.s.logical[u][0x06] & !SYNC_DELAY) | d << 8;
++            self.logical(u, 0x06, w)?;
++        }
++        self.sync();
++        self.r.sync = Some(codes);
++        Ok(())
++    }
++
++    /// The data-line scan (the data-line training): data mode 2, output code 0
++    /// on every core, Gray off, synchronization; per unit its selection, then per tap 0 to 31 the tap into all lines,
++    /// the calibration pulse and the two feedback reads; data mode 4. The writes never depend on the reads.
++    fn line_scan(&mut self) -> Result<[[(u32, u32); TAPS]; UNITS], String> {
++        self.data_mode(MODE_2)?;
++        for u in 0..UNITS {
++            for c in 0..CORES {
++                let reg = (0x16 + 8 * c) as u8;
++                let w = self.s.logical[u][reg as usize] & !OUTPUT_CODE;
++                self.logical(u, reg, w)?;
++            }
++        }
++        self.set_select(self.select & !dl::GRAY);
++        self.sync();
++        let mut reads = [[(0u32, 0u32); TAPS]; UNITS];
++        for (u, row) in reads.iter_mut().enumerate() {
++            self.select_unit(u);
++            for (t, read) in row.iter_mut().enumerate() {
++                let carry = if t == 0 { 0 } else { CARRY_SCAN };
++                self.fpga(dl::DELAY, carry | t as u32);
++                for (o, w) in dl::load_all(t as u32) {
++                    self.fpga(o, w | carry);
++                }
++                self.set_select(self.select & !dl::LATCH);
++                self.set_select(self.select | dl::LATCH);
++                self.set_select(self.select & !dl::LATCH);
++                *read = (self.fpga_rd(dl::CHECK[0]), self.fpga_rd(dl::CHECK[1]));
++            }
++        }
++        self.data_mode(MODE_4)?;
++        Ok(reads)
++    }
++
++    /// The taps into every line of both units: per unit its selection, then lines 0 to 27, each with the stock
++    /// setter's three writes (tap, then `datalines::load_line`: tap with the line's selection, tap), bits 31:30 and
++    /// 11:9 0.
++    fn load_taps(&mut self, taps: &[[u32; LINES]; UNITS]) {
++        for (u, t) in taps.iter().enumerate() {
++            self.select_unit(u);
++            for (line, &tap) in t.iter().enumerate() {
++                self.fpga(dl::DELAY, tap & 0x1ff);
++                for (o, w) in dl::load_line(line, tap) {
++                    self.fpga(o, w);
++                }
++            }
++        }
++    }
++
++    /// One core alignment as the stock start calls it (synchronization requested, alignment enabled): 0x1014's
++    /// configuration byte (`datalines::ALIGN_MODE`), data mode 4,
++    /// synchronization, then `datalines::core_align_with` on the words the stock start keeps (`AlignWords::Kept`: one
++    /// 0x1020 word for both units, 0x1014 left as it ends).
++    fn core_align(&mut self) -> Result<(), String> {
++        self.set_select((self.select & 0x00ff_ffff) | dl::ALIGN_MODE);
++        self.data_mode(MODE_4)?;
++        self.sync();
++        let (mut select, mut align) = (self.select, self.align);
++        let a = dl::core_align_with(self, dl::AlignWords::Kept { select: &mut select, align: &mut align });
++        (self.select, self.align) = (select, align);
++        self.r.align.push(a);
++        Ok(())
++    }
++
++    /// The QADC handshake as the stock start makes it: bit 14 of 0x13 + 8k set
++    /// on all 16 cores (unit 0 first), then per core bit 6 of 0x16 + 8k polled until it reads 1 and its enable cleared.
++    /// After every poll, done or not, more than 2 s since the first enable stops it (stock tests its time only on a
++    /// poll that is not done), with that core's enable and the later ones left set, as stock leaves them on its
++    /// timeout; nothing here clears them.
++    fn qadc(&mut self) -> Result<(), String> {
++        let start = self.io.now_us();
++        for u in 0..UNITS {
++            for c in 0..CORES {
++                let reg = (0x13 + 8 * c) as u8;
++                let w = self.s.logical[u][reg as usize] | QADC_ENABLE;
++                self.logical(u, reg, w)?;
++            }
++        }
++        for u in 0..UNITS {
++            for c in 0..CORES {
++                loop {
++                    self.r.qadc_polls += 1;
++                    let done = self.adc_rd(u, (0x16 + 8 * c) as u8)? & QADC_DONE != 0;
++                    if self.io.now_us().saturating_sub(start) > QADC_LIMIT_US {
++                        return Err(format!(
++                            "QADC: ADC {} core {} not done within 2 s of the first enable; its enable and those after \
++                             it stay set",
++                            u, c
++                        ));
++                    }
++                    if done {
++                        break;
++                    }
++                }
++                let reg = (0x13 + 8 * c) as u8;
++                let w = self.s.logical[u][reg as usize] & !QADC_ENABLE;
++                self.logical(u, reg, w)?;
++            }
++        }
++        self.r.qadc_us = Some(self.io.now_us().saturating_sub(start));
++        Ok(())
++    }
++}
++
++/// The ADCs' start, in the stock start's order: the bootstrap and its tail, the mode-0 corrections from `m`, the
++/// SYNC-delay scan, the data-line scan, its taps, the core alignment, QADC, data mode 4, the core alignment again, 1
++/// ms. The report (so far, after a failure) and Err with the reason (the step's message adds `bringup::POWER_OFF`). Between the
++/// bootstrap and the mode-0 corrections the stock start initializes its processing blocks and tests DDR; this start
++/// does not.
++pub fn run(io: &mut impl Io, m: &Mode0) -> (Report, Result<(), String>) {
++    let r = Report {
++        adc_writes: 0,
++        adc_reads: 0,
++        fpga_writes: 0,
++        fpga_reads: 0,
++        clock_delay: [None; UNITS],
++        sync_seen: [[false; 8]; UNITS],
++        sync: None,
++        lines: None,
++        align: Vec::new(),
++        qadc_us: None,
++        qadc_polls: 0,
++        shadows: Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] },
++    };
++    let mut st = Start { io, s: r.shadows.clone(), select: SELECT_START, align: 0, adjust: 0, r };
++    let res = steps(&mut st, m);
++    st.r.shadows = st.s.clone();
++    (st.r, res)
++}
++
++fn steps<I: Io>(st: &mut Start<I>, m: &Mode0) -> Result<(), String> {
++    st.bootstrap().map_err(|e| format!("bootstrap: {}", e))?;
++    st.mode0(m).map_err(|e| format!("mode-0 corrections: {}", e))?;
++    st.sync_scan().map_err(|e| format!("SYNC-delay scan: {}", e))?;
++    let reads = st.line_scan().map_err(|e| format!("data-line scan: {}", e))?;
++    let words = reads.map(|row| {
++        let mut w = [0u32; TAPS];
++        for (t, &(a, bb)) in row.iter().enumerate() {
++            w[t] = feedback(a, bb);
++        }
++        w
++    });
++    let reference = reference(&words[0], 2);
++    let mut lines = Lines { reads, reference, taps: [[None; 2]; UNITS] };
++    let mut failed = Vec::new();
++    if let Some(r) = reference {
++        for (u, w) in words.iter().enumerate() {
++            for (g, base) in [0, GROUP].into_iter().enumerate() {
++                match windows(w, base, &r) {
++                    Ok(t) => lines.taps[u][g] = Some(t),
++                    Err(line) => failed.push(format!("ADC {} line {}", u, line)),
++                }
++            }
++        }
++    }
++    st.r.lines = Some(lines.clone());
++    if reference.is_none() {
++        return Err("data-line training: no reference (no run of at least 9 taps bounded on both sides on ADC 0's \
++                    feedback bit 2); no tap written"
++            .into());
++    }
++    if !failed.is_empty() {
++        return Err(format!(
++            "data-line training: no window for {} (the reference's level at none of its center, left and right); no \
++             tap written",
++            failed.join(", ")
++        ));
++    }
++    let taps: [[u32; LINES]; UNITS] =
++        std::array::from_fn(|u| std::array::from_fn(|l| lines.taps[u][l / GROUP].map_or(0, |g| g[l % GROUP].tap)));
++    st.load_taps(&taps);
++    st.core_align().map_err(|e| format!("core alignment 1: {}", e))?;
++    st.qadc()?;
++    st.data_mode(MODE_4).map_err(|e| format!("data mode 4: {}", e))?;
++    st.core_align().map_err(|e| format!("core alignment 2: {}", e))?;
++    st.io.sleep_us(AFTER_ALIGN_US);
++    Ok(())
++}
++
++/// The report's lines for the log: counts, the clock-delay read-back (its words only with `values`, they come from
++/// the unit's calibration), the SYNC delays, the reference and the taps, the alignments' selections (their observations
++/// only with `values`), QADC; with `values` also every unit's 32 feedback reads. What a step that did not run did not
++/// see is left out.
++pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
++    let mut out = vec![format!(
++        "{} ADC writes and {} ADC reads through the bridge; {} FPGA writes and {} FPGA reads in all",
++        r.adc_writes, r.adc_reads, r.fpga_writes, r.fpga_reads
++    )];
++    if r.clock_delay.iter().all(Option::is_some) {
++        let same: Vec<String> = (0..UNITS)
++            .map(|u| {
++                let (w, got) = (r.shadows.written[u][0x01].unwrap_or(0), r.clock_delay[u].unwrap_or(0));
++                let v = if values { format!(" {:#06x} (written {:#06x})", got, w) } else { String::new() };
++                format!("ADC {}{}: {}", u, v, if got == w { "as written" } else { "not as written" })
++            })
++            .collect();
++        out.push(format!("clock delay read back (diagnostic, as stock logs it): {}", same.join(", ")));
++    }
++    if let Some([a, c]) = r.sync {
++        out.push(format!("SYNC delay: ADC 0 code {}, ADC 1 code {}", a, c));
++    }
++    if let Some(l) = &r.lines {
++        if let Some(rf) = l.reference {
++            out.push(format!(
++                "data lines: reference on ADC 0's feedback bit 2: {} run of {} taps from {} to {} (center {})",
++                if rf.polarity { "high" } else { "low" },
++                rf.width,
++                rf.left - 1,
++                rf.end - 1,
++                rf.center
++            ));
++        }
++        for (u, groups) in l.taps.iter().enumerate() {
++            let t: Vec<String> = groups
++                .iter()
++                .map(|g| g.map_or("(no window)".to_string(), |g| g.map(|x| x.tap.to_string()).join(" ")))
++                .collect();
++            out.push(format!("data lines: ADC {} taps, lines 0 to 27: {}", u, t.join(" | ")));
++            if let Some(n) = groups.iter().flatten().flat_map(|g| g.iter().map(|x| x.width)).min() {
++                out.push(format!("data lines: ADC {} narrowest window {} taps", u, n));
++            }
++        }
++        if values {
++            for (u, row) in l.reads.iter().enumerate() {
++                let w: Vec<String> = row.iter().map(|(a, c)| format!("{:08x}/{:08x}", a, c)).collect();
++                out.push(format!("data lines: ADC {} 0x1024/0x1028 at taps 0 to 31: {}", u, w.join(" ")));
++            }
++        }
++    }
++    for (k, a) in r.align.iter().enumerate() {
++        let (m, sel) = (mismatch(a), selections(a));
++        let warn: Vec<String> = (0..UNITS).filter(|&u| m[u]).map(|u| format!("ADC {}", u)).collect();
++        let mut s = format!(
++            "core alignment {}: selections ADC 0 {}/{}, ADC 1 {}/{}; {}",
++            k + 1,
++            sel[0][0],
++            sel[0][1],
++            sel[1][0],
++            sel[1][1],
++            if warn.is_empty() {
++                "preamble bytes equal on both ADCs".to_string()
++            } else {
++                format!("preamble bytes differ on {} (stock warns and goes on)", warn.join(", "))
++            }
++        );
++        if values {
++            s += &format!("; observations {:08x?} {:08x?}", a.codes[0], a.codes[1]);
++        }
++        out.push(s);
++    }
++    if r.align.len() == 2 {
++        let same = selections(&r.align[0]) == selections(&r.align[1]);
++        out.push(format!("the two core alignments chose {} selections", if same { "the same" } else { "other" }));
++    }
++    if let Some(us) = r.qadc_us {
++        out.push(format!("QADC: 16 of 16 cores done in {} ms ({} polls)", us / 1000, r.qadc_polls));
++    }
++    out
++}
++
++/// The `adc` step's reads before the start (registers of both ADCs as `(register, answer word)`): Ok only when every
++/// read came back valid. The start writes 226 words before its first read, so an ADC that does not answer is refused
++/// before them. Err names the reads that were not valid.
++pub fn check_prerequisite(reads: &[(u32, u32)]) -> Result<(), String> {
++    let bad: Vec<String> =
++        reads.iter().filter(|r| b::bridge_value(r.1).is_none()).map(|r| format!("{:#04x}", r.0)).collect();
++    if reads.is_empty() {
++        Err("no read before the ADC start".into())
++    } else if bad.is_empty() {
++        Ok(())
++    } else {
++        Err(format!(
++            "{} of {} reads before the ADC start came back not valid ({}): no ADC word written",
++            bad.len(),
++            reads.len(),
++            bad.join(" ")
++        ))
++    }
++}
++
++/// The census after the start (census 3): every register of `bringup::census_regs` of ADC 0, then ADC 1, read twice
++/// back to back, each read after `check_read` and stopped at the first answer without its valid bit (Err names it).
++pub fn census_after(io: &mut impl Io) -> Result<[b::CensusReads; UNITS], String> {
++    let mut read = |unit: usize, reg: u32| -> Result<u32, String> {
++        check_read(reg as u8)?;
++        let words = acq::adc_read(unit as u32, reg)
++            .ok_or_else(|| format!("no bridge transfer for ADC {} register {:#04x}", unit, reg))?;
++        for (o, w) in words {
++            io.wr(o, w);
++            io.sleep_us(acq::ADC_SPI_WAIT_US);
++        }
++        let answer = io.rd(acq::ADC_SPI_READ);
++        b::bridge_value(answer)
++            .map(|_| answer)
++            .ok_or_else(|| format!("census 3: the read of ADC {} register {:#04x} came back not valid", unit, reg))
++    };
++    let mut out: [b::CensusReads; UNITS] = [Vec::new(), Vec::new()];
++    for (u, reads) in out.iter_mut().enumerate() {
++        for reg in b::census_regs() {
++            let first = read(u, reg)?;
++            let second = read(u, reg)?;
++            reads.push(b::CensusRead { reg, words: [first, second] });
++        }
++    }
++    Ok(out)
++}
++
++/// Bits that read otherwise than written on a running unit under stock, left out when the
++/// census after the start is compared with the words written: register 9 bits 10:8 (written 0, read 1) and register
++/// 0x0a bits 15 and 7 (its read differs in exactly those).
++pub const READS_OTHERWISE: [(u32, u16); 2] = [(0x09, 0x0700), (0x0a, 0x8080)];
++
++/// The census after the start against the words it wrote: registers equal, those that differ (named), live, not
++/// written, of the OTP group (never read).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct AfterStart {
++    pub equal: usize,
++    pub differ: Vec<String>,
++    pub live: usize,
++    pub not_written: usize,
++}
++
++/// Compares a census of both ADCs (`bringup::census_regs`, each read twice) with the last word written to each
++/// register: over the registers written and live in neither read, without the status bits (`bringup::status_mask`) and
++/// `READS_OTHERWISE`. Err when a read is not valid or the census does not hold the census's registers.
++pub fn after_start(written: &[[Option<u16>; 0x80]; UNITS], census: &[b::CensusReads; 2]) -> Result<AfterStart, String> {
++    let mut out = AfterStart::default();
++    for (a, reads) in census.iter().enumerate() {
++        b::check_census(a as u32, reads)?;
++        for r in reads {
++            let Some(w) = written[a][r.reg as usize] else {
++                out.not_written += 1;
++                continue;
++            };
++            if r.live() {
++                out.live += 1;
++                continue;
++            }
++            let otherwise = READS_OTHERWISE.iter().filter(|x| x.0 == r.reg).fold(0, |m, x| m | x.1);
++            let mask = !(b::status_mask(r.reg) | otherwise);
++            match b::bridge_value(r.words[0]) {
++                Some(v) if (v ^ w) & mask == 0 => out.equal += 1,
++                _ => out.differ.push(format!("ADC {} {:#04x}", a, r.reg)),
++            }
++        }
++    }
++    Ok(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Break it catches: a field over another's bits, a value wider than its field, a word with bits in no field.
++    #[test]
++    fn every_word_is_its_fields_and_every_bit_in_one_field() {
++        let all = BOOTSTRAP.iter().chain(TAIL.iter().flatten());
++        for x in all {
++            let mut covered = 0u16;
++            for fl in x.fields {
++                assert!(fl.hi >= fl.lo && fl.hi < 16, "{:#04x}", x.reg);
++                assert_eq!(covered & fl.mask(), 0, "{:#04x}: fields overlap", x.reg);
++                assert_eq!(fl.value as u32 >> (fl.hi - fl.lo + 1), 0, "{:#04x}: {} too wide", x.reg, fl.meaning);
++                covered |= fl.mask();
++            }
++            assert_eq!(covered, 0xffff, "{:#04x}: bits in no field", x.reg);
++        }
++    }
++
++    // Break it catches: the order of the stock table (prologue, sweep, skipped registers) changed, a register twice in
++    // the sweep, the OTP group's entries other than stock's ten.
++    #[test]
++    fn the_bootstrap_has_stocks_order() {
++        let regs: Vec<u8> = BOOTSTRAP.iter().map(|x| x.reg).collect();
++        assert_eq!(regs[..8], [0x63, 0x60, 0x5f, 0x00, 0x0a, 0x0e, 0x0f, 0x0d]);
++        assert!(regs[8..].windows(2).all(|w| w[0] < w[1]), "the sweep goes up");
++        let mut set = regs.clone();
++        set.sort_unstable();
++        set.dedup();
++        assert_eq!(set.len(), 102);
++        for skipped in [0x5a, 0x5c, 0x5d, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d] {
++            assert!(!regs.contains(&skipped));
++        }
++        let otp: Vec<usize> = (0..110).filter(|&i| OTP_REGS.contains(&regs[i])).collect();
++        assert_eq!(otp, [0, 1, 2, 100, 101, 102, 103, 104, 105, 106]);
++        assert_eq!(regs[109], 0x6e);
++        assert_eq!(counts().iter().sum::<usize>(), 110);
++        assert_eq!(counts(), [29, 43, 28, 10], "named, stock value, stock value 0, OTP control");
++    }
++
++    // Break it catches (G-ACQ-11): a forbidden OTP bit set by the bootstrap, a bootstrap word in the group that is
++    // not the helpers' idle level in the logical frame (0x60 bits 2 and 3 set, 4 and 12 clear; 0x5f bit 12 clear;
++    // 0x64 bits 13 and 14 clear).
++    #[test]
++    fn the_otp_group_keeps_its_rules() {
++        for &(i, reg, w) in &OTP_WIRE {
++            assert_eq!((BOOTSTRAP[i].reg, BOOTSTRAP[i].wire()), (reg, w), "the fields compose stock's word at {}", i);
++            check_write(reg, w, Some(i)).unwrap();
++            assert!(check_write(reg, w ^ 1, Some(i)).is_err(), "another word at {}", i);
++            assert!(check_write(reg, w, Some(i + 3)).is_err() || OTP_WIRE.contains(&(i + 3, reg, w)));
++            assert!(check_write(reg, w, None).is_err(), "outside the bootstrap");
++        }
++        for x in BOOTSTRAP.iter().filter(|x| OTP_REGS.contains(&x.reg)) {
++            assert!(x.fields.iter().all(|f| f.class == Otp));
++            let l = x.logical();
++            match x.reg {
++                0x60 => assert_eq!(l & (1 << 4 | 1 << 12 | 0b1111), 0b1101),
++                0x5f => assert_eq!(l & (1 << 12 | 1 << 11 | 3 << 9), 1 << 11),
++                0x64 => assert_eq!(l, 0),
++                _ => {}
++            }
++        }
++        assert!(check_write(0x64, 1 << 13, Some(105)).is_err());
++        assert!(check_write(0x64, 1 << 14, Some(105)).is_err());
++        assert!(check_write(0x5f, 0x0800 | 1 << 12, Some(2)).is_err());
++        assert!(check_write(0x60, 0x0c08 | 1 << 4, Some(1)).is_err());
++        assert!(check_write(0x60, 0x0c08 | 1 << 12, Some(1)).is_err());
++        assert!(check_write(0x5e, 0xffff, None).is_ok());
++        for r in OTP_REGS {
++            assert!(check_read(r).is_err());
++        }
++        assert!(check_read(0x5e).is_ok() && check_read(0x66).is_ok());
++    }
++
++    // Break it catches: a word that went out with the logical layer's inversion where stock writes raw, or without it
++    // where its named fields are logical; the tail's per-ADC words swapped.
++    #[test]
++    fn named_words_have_the_stock_wire_words() {
++        let at = |i: usize| BOOTSTRAP[i].wire();
++        assert_eq!(BOOTSTRAP[21].reg, 0x0d);
++        assert_eq!(at(21), 0x520f, "data mode 4 is (0x620f) ^ 0x3000");
++        assert_eq!(BOOTSTRAP[92].reg, 0x54);
++        assert_eq!((at(92), at(93)), (0x00c5, 0x0006), "the mode-3 mux's wire words");
++        assert_eq!(BOOTSTRAP[27].wire(), 0, "QITRIM goes out 0");
++        assert_eq!((TAIL[0][0].wire(), TAIL[1][0].wire()), (0x0d, 0x05));
++        assert_eq!((TAIL[0][1].logical(), TAIL[1][1].logical()), (0x5721, 0x4721), "stock's final CPU words");
++        assert_eq!((TAIL[0][2].wire(), TAIL[1][2].wire()), (0, 0));
++    }
++
++    /// A fake board: per unit the ADC registers as written, the bridge's answer, a SYNC feedback edge, a line window,
++    /// QADC done after a number of polls, the FPGA writes and reads in order.
++    struct Board {
++        regs: [[u16; 0x80]; UNITS],
++        log: Vec<(char, u32, u32)>,
++        answer: u32,
++        control: u32,
++        delay: u32,
++        now: u64,
++        /// Codes of register 6 at which bit 1 of register 7 reads 1, per unit.
++        sync_high: [std::ops::Range<u16>; UNITS],
++        /// Taps at which every line's feedback bit is set (the rest clear).
++        window: std::ops::Range<u32>,
++        qadc_after: usize,
++        polls: usize,
++        /// A stall of 3 s before the answer of this QADC poll (counted from 1).
++        stall_at_poll: Option<usize>,
++        /// Per unit and line a shift of `window`.
++        shift: [[u32; LINES]; UNITS],
++        invalid_at: Option<u8>,
++        adc_reads: Vec<(usize, u8)>,
++        adc_writes: Vec<(usize, u8, u16)>,
++    }
++
++    impl Board {
++        fn new() -> Board {
++            Board {
++                regs: [[0; 0x80]; UNITS],
++                log: Vec::new(),
++                answer: 0,
++                control: 0,
++                delay: 0,
++                now: 0,
++                sync_high: [0..3, 0..5],
++                window: 8..20,
++                qadc_after: 2,
++                polls: 0,
++                stall_at_poll: None,
++                shift: [[0; LINES]; UNITS],
++                invalid_at: None,
++                adc_reads: Vec::new(),
++                adc_writes: Vec::new(),
++            }
++        }
++    }
++
++    impl Bus for Board {
++        fn wr(&mut self, off: u32, v: u32) {
++            self.log.push(('w', off, v));
++            match off {
++                0x3000 if v & 1 << 26 == 0 => {
++                    let unit = if v & 1 << 24 != 0 { 0 } else { 1 };
++                    let reg = (v >> 16 & 0x7f) as u8;
++                    if v & 1 << 23 != 0 {
++                        self.adc_reads.push((unit, reg));
++                        let val = match reg {
++                            0x07 => {
++                                let code = self.regs[unit][6] >> 8 & 7;
++                                if self.sync_high[unit].contains(&code) {
++                                    2
++                                } else {
++                                    0
++                                }
++                            }
++                            r if r >= 0x16 && (r - 0x16) % 8 == 0 => {
++                                self.polls += 1;
++                                if self.stall_at_poll == Some(self.polls) {
++                                    self.now += 3_000_000;
++                                }
++                                if self.polls > self.qadc_after {
++                                    0x44
++                                } else {
++                                    0x04
++                                }
++                            }
++                            r => self.regs[unit][r as usize],
++                        };
++                        let valid = if self.invalid_at == Some(reg) { 0 } else { 1 << 16 };
++                        self.answer = valid | val as u32;
++                    } else {
++                        self.adc_writes.push((unit, reg, v as u16));
++                        self.regs[unit][reg as usize] = v as u16;
++                    }
++                }
++                0x1014 => self.control = v,
++                0x1018 => self.delay = v,
++                _ => {}
++            }
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            self.log.push(('r', off, 0));
++            match off {
++                0x3004 => self.answer,
++                0x1024 | 0x1028 => {
++                    let unit = if self.control >> 12 & 0xff == 2 { 1 } else { 0 };
++                    let first = if off == 0x1024 { 0 } else { GROUP };
++                    let tap = self.delay & 0x1ff;
++                    (0..GROUP).fold(0, |w, j| {
++                        let s = self.shift[unit][first + j];
++                        w | ((tap >= s && self.window.contains(&(tap - s))) as u32) << j
++                    })
++                }
++                0x1030 => 0x0065_0065,
++                _ => 0,
++            }
++        }
++    }
++
++    impl Io for Board {
++        fn sleep_us(&mut self, us: u64) {
++            self.log.push(('s', us as u32, 0));
++            self.now += us;
++        }
++        fn now_us(&mut self) -> u64 {
++            self.now += 1;
++            self.now
++        }
++    }
++
++    fn cal() -> Mode0 {
++        Mode0 {
++            offsets: std::array::from_fn(|i| i as i16 * 3 - 20),
++            gains: std::array::from_fn(|i| i as i16 - 8),
++            clocks: [100, 101, 102, 103, 110, 111, 112, 113],
++            refs: [31, 30],
++            delay: [500, 1, 0, 0],
++            fine_gain: std::array::from_fn(|i| i as u32 % 4),
++        }
++    }
++
++    fn started(board: &mut Board) -> Report {
++        let (r, res) = run(board, &cal());
++        res.unwrap();
++        r
++    }
++
++    fn failed(board: &mut Board) -> (Report, String) {
++        let (r, res) = run(board, &cal());
++        (r, res.unwrap_err())
++    }
++
++    // Break it catches: a write to the OTP group outside the bootstrap, a read of the group, a forbidden bit set by
++    // any step; the bootstrap not to both ADCs in pair order; the tail not after it.
++    #[test]
++    fn a_whole_start_keeps_the_otp_rules_and_stocks_order() {
++        let mut board = Board::new();
++        let r = started(&mut board);
++        assert!(board.adc_reads.iter().all(|&(_, reg)| !OTP_REGS.contains(&reg)), "no read of the group");
++        let otp: Vec<usize> =
++            board.adc_writes.iter().enumerate().filter(|(_, w)| OTP_REGS.contains(&w.1)).map(|(i, _)| i).collect();
++        assert_eq!(otp.len(), 20, "the bootstrap's ten, to both ADCs");
++        assert!(otp.iter().all(|&i| i < 220), "all in the bootstrap");
++        for (k, &(_, reg, w)) in board.adc_writes.iter().enumerate() {
++            check_write(reg, w, (k < 220).then_some(k / 2)).unwrap();
++        }
++        for (i, x) in BOOTSTRAP.iter().enumerate() {
++            assert_eq!(board.adc_writes[2 * i], (0, x.reg, x.wire()));
++            assert_eq!(board.adc_writes[2 * i + 1], (1, x.reg, x.wire()));
++        }
++        let tail: Vec<(usize, u8)> = board.adc_writes[220..226].iter().map(|w| (w.0, w.1)).collect();
++        assert_eq!(tail, [(0, 0), (1, 0), (0, 9), (1, 9), (0, 8), (1, 8)]);
++        assert_eq!(r.sync, Some([2, 4]));
++        assert_eq!(r.align.len(), 2);
++        assert!(r.qadc_us.is_some());
++        assert_eq!(r.adc_writes, board.adc_writes.len());
++    }
++
++    // Break it catches: the mode-0 corrections in another order or encoding (references XOR 0x2720, gains by quarters,
++    // the bypass before the offsets, the sample clocks' intermediate words from stock's seeds, the clock delay with a
++    // read each).
++    #[test]
++    fn the_mode0_corrections_are_stocks_sequence() {
++        let mut board = Board::new();
++        started(&mut board);
++        let w = &board.adc_writes[226..226 + 2 + 16 + 16 + 8 + 2];
++        assert_eq!(w[0], (0, 0x09, (0x5700 | 31) ^ 0x2720));
++        assert_eq!(w[1], (1, 0x09, (0x4700 | 30) ^ 0x2720));
++        let gains: Vec<(usize, u8)> = w[2..18].iter().map(|x| (x.0, x.1)).collect();
++        assert_eq!(gains[..4], [(0, 0x15), (0, 0x35), (1, 0x15), (1, 0x35)]);
++        assert_eq!(w[2].2, (-8i16 as u16) & 0x7f);
++        assert_eq!(w[18], (0, 0x14, (-20i16 as u16) & 0x7ff));
++        let clocks: Vec<u16> = w[34..42].iter().map(|x| x.2).collect();
++        // unit 0: A into the seed 0x8000, C into the seed 0, B, D; every word XOR 0x8080
++        assert_eq!(
++            clocks[..4],
++            [(0x8000 | 100) ^ 0x8080, 101 ^ 0x8080, (102 << 8 | 100) ^ 0x8080, (103 << 8 | 101) ^ 0x8080]
++        );
++        assert_eq!(w[42], (0, 0x01, 1 << 10 | 500));
++        let bypass = board.log.iter().position(|x| x.1 == ADJUST).unwrap();
++        let first_offset = board
++            .log
++            .iter()
++            .position(|x| {
++                x.1 == 0x3000
++                    && x.2 >> 16 & 0x7f == 0x14
++                    && x.2 & 1 << 23 == 0
++                    && x.2 & 0xffff == ((-20i16 as u16) & 0x7ff) as u32
++            })
++            .unwrap();
++        assert!(bypass < first_offset);
++        assert_eq!(board.log[bypass].2, 1);
++        assert!(board.log.contains(&('w', FINE_GAIN, 0xe4e4_e4e4)));
++    }
++
++    // Break it catches: the scan's carried bits at tap 0 or in the application, a tap written before the scan of both
++    // units ended, the all-line selection wrong, the taps not each line's.
++    #[test]
++    fn the_line_training_carries_bits_only_in_the_scans_taps_1_to_31() {
++        let mut board = Board::new();
++        let r = started(&mut board);
++        let delays: Vec<u32> = board.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1018).map(|x| x.2).collect();
++        assert_eq!(delays.len(), 2 * 32 * 3 + 2 * 28 * 3);
++        for (i, d) in delays[..192].iter().enumerate() {
++            let tap = (i / 3) % 32;
++            let carry = if tap == 0 { 0 } else { CARRY_SCAN };
++            assert_eq!(d & CARRY_SCAN, carry);
++            assert_eq!(d & 0x1ff, tap as u32);
++            assert_eq!(d & 0x3fff_f000, if i % 3 == 1 { 0x3fff_f000 } else { 0 }, "every line, both groups");
++        }
++        assert!(delays[192..].iter().all(|d| d & CARRY_SCAN == 0));
++        assert_eq!(delays[193], 0x1000_1000 | delays[192], "line 0: group bit 28, position bit 12");
++        let lines = r.lines.unwrap();
++        let rf = lines.reference.unwrap();
++        assert_eq!((rf.center, rf.width, rf.polarity), (14, 12, true));
++        assert!(lines.taps.iter().flatten().all(|g| g.unwrap().iter().all(|w| w.tap == 13 && w.width == 12)));
++    }
++
++    // Break it catches: a start that goes on without a SYNC edge, a training without a reference or with a failing
++    // group, a QADC timeout, an invalid read; any tap or QADC write after such a failure.
++    #[test]
++    fn every_stock_failure_stops_the_start() {
++        let mut b1 = Board::new();
++        b1.sync_high[1] = 0..0;
++        let (r, e) = failed(&mut b1);
++        assert!(e.contains("no 1-to-0 edge on ADC 1"), "{}", e);
++        assert!(r.lines.is_none());
++        assert_eq!(b1.adc_writes.iter().skip(226).filter(|w| w.1 == 0x06).count(), 16, "the scan's writes, no code");
++
++        let mut b2 = Board::new();
++        b2.window = 0..0;
++        let (_, e) = failed(&mut b2);
++        assert!(e.contains("no reference"), "{}", e);
++        let after_scan = b2.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1018).count();
++        assert_eq!(after_scan, 192, "no tap application");
++
++        let mut b3 = Board::new();
++        b3.window = 8..32;
++        let (_, e) = failed(&mut b3);
++        assert!(e.contains("no reference"), "a run to the scan's end is no reference: {}", e);
++
++        let mut b4 = Board::new();
++        b4.qadc_after = usize::MAX;
++        let (_, e) = failed(&mut b4);
++        assert!(e.contains("QADC: ADC 0 core 0 not done"), "{}", e);
++        let clears =
++            b4.adc_writes.iter().filter(|w| (0x13..=0x4b).contains(&w.1) && (w.1 - 0x13) % 8 == 0 && w.2 == 0).count();
++        assert_eq!(clears, 16, "only the bootstrap's zeros: no enable cleared after the timeout");
++
++        let mut b5 = Board::new();
++        b5.invalid_at = Some(0x01);
++        let (r, e) = failed(&mut b5);
++        assert!(e.contains("not valid"), "{}", e);
++        assert_eq!(r.sync_seen, [[false; 8]; 2], "stopped at once");
++        assert_eq!(b5.log.last(), Some(&('r', acq::ADC_SPI_READ, 0)), "the failing answer is the last bus event");
++        assert_eq!(r.clock_delay, [None, None], "no read-back taken from a failed read");
++
++        let mut b6 = Board::new();
++        b6.shift[1][14..].iter_mut().for_each(|x| *x = 20);
++        let (r, e) = failed(&mut b6);
++        assert!(e.contains("no window for ADC 1 line 14"), "a late group fails: {}", e);
++        assert!(r.lines.unwrap().taps[1][1].is_none());
++        assert_eq!(b6.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1018).count(), 192, "no tap applied");
++
++        let mut b7 = Board::new();
++        b7.qadc_after = 0;
++        b7.stall_at_poll = Some(16);
++        let (r, e) = failed(&mut b7);
++        assert!(e.contains("QADC: ADC 1 core 7 not done within 2 s"), "done after the limit fails: {}", e);
++        assert!(r.qadc_us.is_none());
++        let last = b7.adc_writes.last().unwrap();
++        assert_eq!((last.1, last.2), (0x43, 0), "the last write clears core 6 of ADC 1, not core 7");
++    }
++
++    // Break it catches: the window search taking the longest eye, the right-only branch counted from the right, a
++    // left-only tap from the count, a group that writes part of its taps.
++    #[test]
++    fn the_window_search_is_stocks() {
++        // fixed tap patterns: a reference from highs 8..=19
++        let run_of = |lo: u32, hi: u32| -> [u32; TAPS] {
++            std::array::from_fn(|t| if (lo..hi).contains(&(t as u32)) { 0x3fff } else { 0 })
++        };
++        let r = reference(&run_of(8, 20), 2).unwrap();
++        assert_eq!(r, Reference { center: 14, polarity: true, left: 9, right: 19, width: 12, end: 20 });
++        for (lo, hi, tap) in [(8, 20, Some(13)), (15, 20, Some(17)), (18, 22, Some(14)), (8, 13, Some(6)), (0, 0, None)]
++        {
++            assert_eq!(
++                windows(&run_of(lo, hi), 0, &r).ok().map(|g| g.map(|w| w.tap)),
++                tap.map(|t| [t; GROUP]),
++                "{}..{}",
++                lo,
++                hi
++            );
++        }
++        assert!(reference(&run_of(0, 0), 2).is_none());
++        assert!(reference(&run_of(0, 20), 2).is_none(), "leading run");
++        assert!(reference(&run_of(8, 16), 2).is_none(), "width 8");
++        assert!(reference(&run_of(8, 17), 2).is_some(), "width 9");
++        assert!(
++            !reference(&std::array::from_fn(|t| if (8..20).contains(&t) { 0 } else { 0x3fff }), 2).unwrap().polarity
++        );
++        assert_eq!(feedback(0xffff, 0x3), 0xffff + (3 << 14), "added, not ORed");
++    }
++
++    // Break it catches: the second unit's search from 1 instead of after unit 0's code, an edge 0-to-1 taken.
++    #[test]
++    fn the_sync_delay_is_the_code_before_the_first_falling_edge() {
++        let s = |high: std::ops::Range<usize>| std::array::from_fn(|i| high.contains(&i));
++        assert_eq!(sync_delays(&[s(0..3), s(0..5)]), Ok([2, 4]));
++        assert_eq!(sync_delays(&[s(0..3), s(0..2)]), Err(1), "unit 1 searches after unit 0's code");
++        assert_eq!(sync_delays(&[s(0..3), s(2..3)]), Ok([2, 2]), "unit 1's code may equal unit 0's");
++        assert_eq!(sync_delays(&[s(2..8), s(0..5)]), Err(0));
++    }
++
++    // Break it catches: the selections taken from other bits of the word written, the mismatch from another byte or
++    // observation.
++    #[test]
++    fn the_alignment_selections_are_the_words_fields() {
++        let at = |a: u32, c: u32| [a | c << 16, 0, 0, 0];
++        let a = dl::CoreAlign { codes: [at(0x65, 0x66), at(0x65, 0x65)], words: [0x1214, 0x1111] };
++        assert_eq!(selections(&a), [[4, 2], [1, 1]]);
++        assert_eq!(mismatch(&a), [true, false]);
++    }
++
++    // Break it catches: the alignment shadow kept per unit (stock shares one), the enables written before the
++    // selections, 0x1014 without its configuration byte.
++    #[test]
++    fn the_core_alignment_shares_one_word_for_both_units() {
++        let mut board = Board::new();
++        started(&mut board);
++        let aligns: Vec<u32> = board.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1020).map(|x| x.2).collect();
++        assert_eq!(aligns[..6], [0, 0, 0x0101, 0x1111, 0x1111, 0x1111]);
++        assert_eq!(aligns[6..8], [0x0101, 0x0101], "the second pass disables, keeping the selections");
++        let control: Vec<u32> = board.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1014).map(|x| x.2).collect();
++        assert!(control.iter().any(|&v| v >> 24 == 0x14));
++        assert!(control.iter().all(|&v| v & SELECT_START == SELECT_START));
++    }
++
++    // Break it catches: a field outside its setter's range taken, a payload of another size taken, a value in the
++    // message.
++    #[test]
++    fn cal_adc_fields_out_of_range_are_refused() {
++        let mut p = vec![0u8; 1936];
++        assert!(mode0(&p).is_ok());
++        p[0x020..0x022].copy_from_slice(&64i16.to_le_bytes());
++        assert_eq!(mode0(&p).unwrap_err(), "cal_adc.hex: core gain 0 outside -64 to 63");
++        p[0x020..0x022].copy_from_slice(&(-64i16).to_le_bytes());
++        p[0x4d0 + 4 * 15] = 4;
++        assert_eq!(mode0(&p).unwrap_err(), "cal_adc.hex: fine-gain code 15 outside 0 to 3");
++        p[0x4d0 + 4 * 15] = 3;
++        p[0x202] = 8;
++        assert_eq!(mode0(&p).unwrap_err(), "cal_adc.hex: coarse clock delay 0 outside 0 to 7");
++        assert!(mode0(&p[..100]).is_err());
++    }
++
++    // Break it catches: a status bit or a bit known to read otherwise counted as a difference, a register not written
++    // compared, an invalid census accepted.
++    #[test]
++    fn the_census_after_the_start_compares_only_what_was_written() {
++        let mut written = [[None; 0x80]; UNITS];
++        written[0][0x09] = Some(0x7001);
++        written[0][0x16] = Some(0x0004);
++        written[1][0x02] = Some(0x0000);
++        let census: [b::CensusReads; 2] = std::array::from_fn(|a| {
++            b::census_regs()
++                .map(|reg| {
++                    let v = match (a, reg) {
++                        (0, 0x09) => 0x7701,
++                        (0, 0x16) => 0x0044,
++                        (1, 0x02) => 0x0001,
++                        _ => 0,
++                    };
++                    b::CensusRead { reg, words: [1 << 16 | v, 1 << 16 | v] }
++                })
++                .collect()
++        });
++        let c = after_start(&written, &census).unwrap();
++        assert_eq!(c.equal, 2);
++        assert_eq!(c.differ, ["ADC 1 0x02"]);
++        assert_eq!(c.not_written, 2 * 121 - 3);
++        let mut bad = census.clone();
++        bad[0][0].words[1] = 0;
++        assert!(after_start(&written, &bad).is_err());
++    }
++
++    // Break it catches: calibration-derived words printed without `values`, a step's line missing.
++    #[test]
++    fn the_report_says_what_each_step_found() {
++        let mut board = Board::new();
++        let r = started(&mut board);
++        let text = report_lines(&r, false).join("\n");
++        assert!(text.contains("SYNC delay: ADC 0 code 2, ADC 1 code 4"), "{}", text);
++        assert!(text.contains("high run of 12 taps from 8 to 19 (center 14)"), "{}", text);
++        assert!(text.contains("the two core alignments chose the same selections"), "{}", text);
++        assert!(text.contains("QADC: 16 of 16 cores done"), "{}", text);
++        assert!(text.contains("ADC 0: as written"), "{}", text);
++        assert!(!text.contains("0x1024/0x1028") && !text.contains("observations"), "{}", text);
++        assert!(report_lines(&r, true).join("\n").contains("observations"));
++    }
++
++    // Break it catches: a bridge write with a wait after its second word (stock waits only between the two), a read
++    // without its two waits.
++    #[test]
++    fn bridge_transfers_have_stocks_waits() {
++        let mut board = Board::new();
++        started(&mut board);
++        let head: Vec<(char, u32)> = board.log[..5].iter().map(|x| (x.0, x.1)).collect();
++        assert_eq!(head, [('w', 0x3000), ('s', 100), ('w', 0x3000), ('w', 0x3000), ('s', 100)]);
++        let first_read = board.log.iter().position(|x| x.0 == 'r').unwrap();
++        let ev: Vec<(char, u32)> = board.log[first_read - 4..=first_read].iter().map(|x| (x.0, x.1)).collect();
++        assert_eq!(ev, [('w', 0x3000), ('s', 100), ('w', 0x3000), ('s', 100), ('r', 0x3004)]);
++    }
++
++    // Break it catches: a line's tap applied to another line, the selection of line 0 repeated, a unit's taps to the
++    // other unit.
++    #[test]
++    fn each_line_gets_its_own_tap() {
++        let mut board = Board::new();
++        board.shift[1][27] = 2;
++        board.shift[0][3] = 1;
++        let r = started(&mut board);
++        let delays: Vec<u32> = board.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1018).map(|x| x.2).collect();
++        let lines = r.lines.unwrap();
++        assert_eq!(lines.taps[1][1].unwrap()[13].tap, 15);
++        assert_eq!(lines.taps[0][0].unwrap()[3].tap, 14);
++        for u in 0..UNITS {
++            for l in 0..LINES {
++                let tap = match (u, l) {
++                    (1, 27) => 15,
++                    (0, 3) => 14,
++                    _ => 13,
++                };
++                let k = 192 + 3 * (LINES * u + l);
++                let sel = if l < 14 { 1 << 28 | 1 << (12 + l) } else { 1 << 29 | 1 << (12 + l - 14) };
++                assert_eq!(delays[k..k + 3], [tap, tap | sel, tap], "ADC {} line {}", u, l);
++            }
++        }
++        let selects: Vec<u32> =
++            board.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x1014).map(|x| x.2 >> 12 & 0xff).collect();
++        assert!(selects.contains(&2));
++    }
++
++    // Break it catches: an ADC start after a prerequisite read that was not valid; a census that goes on after an
++    // answer without its valid bit or reads the OTP group.
++    #[test]
++    fn the_start_needs_every_read_before_it_and_the_census_stops_at_the_first_bad_one() {
++        let ok = |r: u32| (r, 1 << 16);
++        assert!(check_prerequisite(&(0..16).map(ok).collect::<Vec<_>>()).is_ok());
++        let mut one_bad: Vec<(u32, u32)> = (0..16).map(ok).collect();
++        one_bad[5].1 = 0;
++        assert!(check_prerequisite(&one_bad).unwrap_err().contains("1 of 16"));
++        assert!(check_prerequisite(&[]).is_err());
++
++        let mut board = Board::new();
++        let c = census_after(&mut board).unwrap();
++        assert_eq!((c[0].len(), c[1].len()), (121, 121));
++        assert!(board.adc_reads.iter().all(|r| !OTP_REGS.contains(&r.1)));
++        assert_eq!(board.adc_reads.len(), 484);
++        let mut bad = Board::new();
++        bad.invalid_at = Some(0x20);
++        let e = census_after(&mut bad).unwrap_err();
++        assert!(e.contains("ADC 0 register 0x20"), "{}", e);
++        assert_eq!(bad.log.last(), Some(&('r', acq::ADC_SPI_READ, 0)));
++        assert_eq!(bad.adc_reads.len(), 2 * 0x20 + 1);
++    }
++}
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index a9ea8c35..4c1fbdbe 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -444,16 +444,15 @@ pub fn cycle_evidence(before: &[(u32, u32)], after: &[(u32, u32)]) -> Result<Str
+ 
+ /// The ADC's register addresses: the bridge's transfer has 7 address bits (`acq::adc_read`).
+ pub const ADC_REGS: std::ops::Range<u32> = 0x00..0x80;
+-/// The registers the census never reads: the group the stock software's OTP and fuse helpers work on. Those helpers
+-/// write control registers of the group on their way to a read, so a read there is not known to be free of side
+-/// effects, and stock's start reads none of them. The census lists them as not read.
+-pub const OTP_FUSE_REGS: std::ops::RangeInclusive<u32> = 0x5f..=0x65;
+ /// Reads per census line, for the log.
+ pub const CENSUS_LINE_REGS: usize = 16;
+ 
+-/// The registers the census reads from each ADC, in ascending order: `ADC_REGS` without `OTP_FUSE_REGS`.
++/// The registers the census reads from each ADC, in ascending order: `ADC_REGS` without the OTP group
++/// (`acq::OTP_REGS`), which the census never reads: the stock software's OTP and fuse helpers write control registers
++/// of the group on their way to a read, so a read there is not known to be free of side effects, and stock's start
++/// reads none of them. The census lists them as not read.
+ pub fn census_regs() -> impl Iterator<Item = u32> + Clone {
+-    ADC_REGS.filter(|r| !OTP_FUSE_REGS.contains(r))
++    ADC_REGS.filter(|r| !crate::mho::acq::OTP_REGS.contains(r))
+ }
+ 
+ /// Bits of ADC registers that the stock software reads as a status or feedback, not as a setting it wrote: (register,
+diff --git a/hal/src/mho/datalines.rs b/hal/src/mho/datalines.rs
+index 027446d3..ecdffec8 100644
+--- a/hal/src/mho/datalines.rs
++++ b/hal/src/mho/datalines.rs
+@@ -15,8 +15,8 @@ use super::bus::Bus;
+ /// The ADC select (bits 19:12: 1 = ADC 0, 2 = ADC 1), the gray coding (bit 3) and the check's latch (bit 2).
+ pub const SELECT: u32 = 0x1014;
+ const SELECT_ADC: u32 = 0xff << 12;
+-const GRAY: u32 = 1 << 3;
+-const LATCH: u32 = 1 << 2;
++pub const GRAY: u32 = 1 << 3;
++pub const LATCH: u32 = 1 << 2;
+ /// The delay word: the tap in bits 8:0, a one-hot line mask in bits 27:12, bit 28 for lines 0 to 13, bit 29 for lines
+ /// 14 to 27. A write with bit 28 or 29 loads the tap into the masked lines; a write without them ends the load.
+ pub const DELAY: u32 = 0x1018;
+@@ -27,7 +27,7 @@ pub const CHECK: [u32; 2] = [0x1024, 0x1028];
+ 
+ /// Lines per ADC, lines per group (one check word, one group bit), taps per line.
+ pub const LINES: usize = 28;
+-const GROUP: usize = 14;
++pub const GROUP: usize = 14;
+ pub const TAPS: usize = 32;
+ /// The narrowest run of equal check bits taken as a window.
+ pub const MIN_RUN: usize = 9;
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 3abebf1e..17258f0d 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -8,6 +8,7 @@
+ //! the bring-up to come.
+ 
+ pub mod acq;
++pub mod adc_start;
+ pub mod afe_init;
+ pub mod afg;
+ /// The register window and the read-out stream: the same XDMA devices and access as on the DHO800/DHO900
+diff --git a/hal/src/mho/recipe.rs b/hal/src/mho/recipe.rs
+index 1cf023a4..f9bb2d2e 100644
+--- a/hal/src/mho/recipe.rs
++++ b/hal/src/mho/recipe.rs
+@@ -95,6 +95,11 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
+                 if !a.is_multiple_of(4) || a as usize >= acq::WINDOW_USED {
+                     return Err(bad("not a register of the window".into()));
+                 }
++                if a == acq::ADC_SPI {
++                    return Err(bad(
++                        "a raw word of the ADC bridge: ADC registers go through `adc` and `adcread`".into()
++                    ));
++                }
+                 Item::Step(Step::Wr(a, n(v)?))
+             }
+             ["wait", ms] => Item::Step(Step::Wait(n(ms)?.min(10_000))),
+@@ -103,6 +108,9 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
+                 if a > 1 || r > 0x7f || d > 0xffff {
+                     return Err(bad("ADC 0 or 1, register below 0x80, 16 bits of data".into()));
+                 }
++                if acq::OTP_REGS.contains(&r) {
++                    return Err(bad("a register of the ADCs' OTP control group, never written by a recipe".into()));
++                }
+                 Item::Step(Step::Adc(a, r as u8, d as u16))
+             }
+             ["adcread", a, r] => {
+@@ -110,6 +118,9 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
+                 if a > 1 || r > 0x7f {
+                     return Err(bad("ADC 0 or 1, register below 0x80".into()));
+                 }
++                if acq::OTP_REGS.contains(&r) {
++                    return Err(bad("a register of the ADCs' OTP control group, never read".into()));
++                }
+                 Item::Step(Step::AdcRead(a, r as u8))
+             }
+             ["afe", ch, r, d] => {
+@@ -237,8 +248,20 @@ mod tests {
+                 Item::Label("try two".into()),
+             ]
+         );
+-        for bad in ["wr 0x2003e 1", "wr 0x40000 1", "adc 2 0 0", "afe 5 0 0", "plan other", "frobnicate", "select x 1"]
+-        {
++        // the ADCs' OTP control group and the raw bridge word are refused (G-ACQ-11)
++        for bad in [
++            "wr 0x2003e 1",
++            "wr 0x40000 1",
++            "adc 2 0 0",
++            "afe 5 0 0",
++            "plan other",
++            "frobnicate",
++            "select x 1",
++            "adc 0 0x5f 0",
++            "adc 1 0x65 0",
++            "adcread 0 0x61",
++            "wr 0x3000 0x05600000",
++        ] {
+             assert!(parse(bad).is_err(), "{}", bad);
+         }
+         // a recipe of an earlier build: the link is the generators' start's now, and the error says so
+diff --git a/hal/src/mho/snapshot.rs b/hal/src/mho/snapshot.rs
+index 8a07906b..084abed7 100644
+--- a/hal/src/mho/snapshot.rs
++++ b/hal/src/mho/snapshot.rs
+@@ -172,7 +172,10 @@ impl Snapshot {
+                     if n > 1 || r > 0x7f || d > 0xffff {
+                         return Err(bad("ADC 0 or 1, register below 0x80, 16 bits of data".into()));
+                     }
+-                    s.adc[n as usize].insert(r as u8, d as u16);
++                    // the OTP control group is never written or read by OOS (`acq::OTP_REGS`): left out of the start
++                    if !acq::OTP_REGS.contains(&r) {
++                        s.adc[n as usize].insert(r as u8, d as u16);
++                    }
+                 }
+                 _ => {} // a key of a later format: left alone
+             }
+@@ -512,6 +515,8 @@ mod tests {
+         assert_eq!(s.select, [(46, false), (52, true), (54, false), (129, false), (131, true)]);
+         assert_eq!(s.fpga.get(&0x4008), Some(&0x0880_5182));
+         assert_eq!(s.adc[1].get(&0x09), Some(&0x0700));
++        let otp = Snapshot::parse(&TEXT.replace("adc 1 0x09 0x0700", "adc 1 0x61 0x0700")).unwrap();
++        assert_eq!(otp.adc[1].get(&0x61), None, "the OTP control group is left out of the start");
+     }
+ 
+     // Break it catches: a file of another tool, a cut-off upload, a newer format read as if it were this one, a
+diff --git a/tools/mho-check.py b/tools/mho-check.py
+index f650324a..517d7580 100755
+--- a/tools/mho-check.py
++++ b/tools/mho-check.py
+@@ -1270,8 +1270,11 @@ SNAPSHOT_REGS = sorted(
+     + [0x10100, 0x10108, 0x10120]
+     + list(range(0x20004, 0x2001c, 4)) + list(range(0x20020, 0x20030, 4)) + [0x2003c]
+     + list(range(0x20400, 0x20410, 4)) + list(range(0x2080c, 0x2081c, 4)) + [0x30000])
+-# The ADC registers read through the bridge: every address its 7-bit field can hold.
+-SNAPSHOT_ADC_REGS = range(0x80)
++# The ADC registers of the OTP control group (hal::mho::acq::OTP_REGS): the stock OTP and fuse helpers' registers,
++# never read (a bare read there is not known to be free of side effects; the stock start reads none of them).
++ADC_OTP_REGS = range(0x5f, 0x66)
++# The ADC registers read through the bridge: every address its 7-bit field can hold but the OTP control group.
++SNAPSHOT_ADC_REGS = [r for r in range(0x80) if r not in ADC_OTP_REGS]
+ # Switching a channel on sends 25 frames to its front end (MHO934, every channel, three runs); a scale change 28.
+ FULL_SET_MIN = 20
+ ADC_BRIDGE, ADC_BRIDGE_READ = 0x3000, 0x3004
+@@ -1283,6 +1286,8 @@ def adc_read_words(adc, addr):
+     hal::mho::acq::adc_read)."""
+     if adc not in (0, 1) or not isinstance(addr, int) or not 0 <= addr < 0x80:
+         raise ValueError(f"no ADC register: ADC {adc!r} address {addr!r}")
++    if addr in ADC_OTP_REGS:
++        raise ValueError(f"ADC register {addr:#04x} is in the OTP control group: never read")
+     w = (1 << 24 if adc == 0 else 1 << 25) | addr << 16 | 1 << 23
+     return w | 1 << 26, w
+ 
+diff --git a/tools/tests/test_mho_check.py b/tools/tests/test_mho_check.py
+index 4b1d4f1f..922510f9 100644
+--- a/tools/tests/test_mho_check.py
++++ b/tools/tests/test_mho_check.py
+@@ -273,10 +273,14 @@ class Snapshot(unittest.TestCase):
+             self.assertTrue(int(word, 16) & 1 << 23, "every word is a read transfer")
+         self.assertEqual(writes[2:], [["0x3000", "0x68a0000"], ["0x3000", "0x28a0000"]])
+         self.assertEqual(mc.adc_read_words(0, 0x7f), (0x05ff0000, 0x01ff0000))
+-        for adc, addr in ((2, 0), (0, 0x80), (0, -1), (0, "1")):
++        for adc, addr in ((2, 0), (0, 0x80), (0, -1), (0, "1"), (0, 0x5f), (1, 0x61), (0, 0x65)):
+             with self.assertRaises(ValueError):
+                 mc.adc_read_words(adc, addr)
+ 
++    def test_the_adc_list_leaves_out_the_otp_group(self):
++        self.assertEqual(len(mc.SNAPSHOT_ADC_REGS), 0x80 - 7)
++        self.assertFalse(set(range(0x5f, 0x66)) & set(mc.SNAPSHOT_ADC_REGS))
++
+     def test_the_register_list_is_aligned_and_leaves_out_the_dna(self):
+         mc.remote_read_command(mc.SNAPSHOT_REGS)
+         self.assertEqual(len(set(mc.SNAPSHOT_REGS)), len(mc.SNAPSHOT_REGS))

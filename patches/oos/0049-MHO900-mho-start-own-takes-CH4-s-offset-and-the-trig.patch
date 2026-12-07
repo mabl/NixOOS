@@ -1,0 +1,722 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 09:59:39 +0100
+Subject: [PATCH] MHO900: mho-start --own takes CH4's offset and the trigger
+ level
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The own start configures the first target at offset 0 and level 0, the
+traced case. For a known signal on CH4 (the probe compensation square,
+0 to 0.3 V at the input) half of it is off the screen and the trigger
+point sits at its base, and the screen that goes on from the start has
+nothing to compose another offset from: the hand-over holds no offset
+DAC input.
+
+mho-start --own takes --offset-mv and --level-mv (whole mV at CH4's
+input, 0 when not given, each once: bringup::offset_level, with the
+first target's limits) and checks them first, before it takes the
+board's lock; --check does only that and exits, touching nothing. The
+start, the self-test (still AUTO, which needs no signal) and the
+hand-over use them, and the report prints them. The hand-over (format
+2) carries the offset DAC's inputs from the calibration the start read
+(first_frame::OffsetDac: the record's key and zero code, the volts per
+count; unit data, in RAM only like the rest of the state). Its reader
+takes them only as the first target's calibration gives them
+(OffsetDac::check) and only when they give the DAC word the start wrote
+to CH4 at the setting's offset, and refuses a setting outside the
+limits, like any other malformed field.
+
+oos-mho-live passes --offset-mv MV and --level-mv MV through to the
+own start; at boot (--boot, which takes no other argument) it takes
+them from the owner's /oos/mho-start-settings when the file is there:
+a regular file (no device, pipe or dangling link) of one line of at
+most 256 bytes, its words taken without pattern expansion. Each option
+once with whole millivolts, nothing else; anything else is refused
+before oos-fpgad runs, by hand on stderr, at boot as the RESULT line
+System info shows, with nothing switched on, and the reason is a fixed
+text, no word of the file. With values given it runs mho-start --own
+--check before it lets a screen on the board go: a setting outside the
+limits leaves the screen acquiring and switches nothing.
+
+Tests: the options' defaults, whole millivolts, the limits, a doubled
+option and a value that would overflow; the hand-over's offset DAC line
+through the file and every malformed form of it (a key other than the
+scale, a zero outside the DAC's range, a coefficient whose codes at ±1 V
+leave it, inputs that do not give the written word), a setting outside
+the limits refused; oos-mho-live's pass-through and check by hand and
+from the file at boot, the refused forms of both (more than one line, an
+empty or long file, a dangling link, a pipe), and values beyond the
+limits leaving a screen on the board.
+
+Behaviour: mho-start --own and oos-mho-live take the two options, the
+check and the boot file; without them the start writes what it wrote.
+The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-own-start-settings.md |  4 ++
+ docs/mho.md                           | 11 +++-
+ fpgad/src/mho/mod.rs                  |  9 ++-
+ fpgad/src/mho/own.rs                  | 84 ++++++++++++++++++++-----
+ hal/src/mho/handover.rs               | 89 ++++++++++++++++++++++-----
+ rootfs/board/mho/bin/oos-mho-live     | 88 ++++++++++++++++++++++++--
+ tools/tests/test_mho_board.py         | 83 ++++++++++++++++++++++++-
+ 7 files changed, 324 insertions(+), 44 deletions(-)
+ create mode 100644 changelog.d/mho-own-start-settings.md
+
+diff --git a/changelog.d/mho-own-start-settings.md b/changelog.d/mho-own-start-settings.md
+new file mode 100644
+index 00000000..06e0d913
+--- /dev/null
++++ b/changelog.d/mho-own-start-settings.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900: OOS's own start of the acquisition board takes CH4's offset and the trigger level for a known signal:
++  `oos-mho-live --offset-mv MV --level-mv MV` by hand, `/oos/mho-start-settings` at boot ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 00f17eca..75af8740 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -326,8 +326,15 @@ the unit's own recordings of the stock system.
+ first-frame` ("Bring-up, step 1"), from the straps' hardware code (3 only), OOS's clock table compared with the unit's
+ and the unit's calibration files, with a check after PCIe that the FPGA's thermal zone (`fpga-thermal`) is there with a
+ reading, enabled and below its hot trip (the fan follows it), then the first target: CH4 at 1 MOhm, DC, 50 mV/div,
+-200 us/div, 10k points, an edge trigger on CH4, rising, at 0 V, the sweep AUTO, and one frame as a self-test (AUTO
+-triggers without a signal). It then hands the board's state over in RAM (`/run/oos-mho/start.state`, root's alone: it
++200 us/div, 10k points, an edge trigger on CH4, rising, the sweep AUTO, and one frame as a self-test (AUTO triggers
++without a signal). CH4's offset and the trigger level are 0 V, or `oos-mho-live --offset-mv MV --level-mv MV` (whole mV
++at CH4's input, passed to `mho-start --own`) for a known signal; at boot they come from `/oos/mho-start-settings` when
++the owner put the same options there (a regular file, one line of at most 256 bytes). `mho-start` refuses, before it
++takes the board's lock, an option given twice, an offset beyond ±1 V (the stock limit at 50 mV/div) or a level more
++than 4.5 divisions from the screen's centre (`-4.5 x scale - offset` to `4.5 x scale - offset`, the MHO900
++Programming Guide's range); `oos-mho-live` refuses a file or argument that holds anything but the two options with
++whole millivolts, and runs `mho-start --own --check` with them before it takes the board from a screen acquiring on
++it, which a refusal leaves acquiring. It then hands the board's state over in RAM (`/run/oos-mho/start.state`, root's alone: it
+ holds unit data) and prints `RESULT: acquiring CH4 ... (own start <serial>)`; `oos-mho-live` restarts oos-ui with
+ `--hw`, whose thread (`ui/src/board/mho/own.rs`) takes the state once, in the same boot and only from that start, and
+ acquires at the first target with the stock capture cycle. RUN, STOP and the sweep (AUTO, NORMAL, SINGLE) follow the
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 5c4f8b8b..3b2017ec 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -33,10 +33,13 @@
+ //!       bench A/B, each line `pre|post REG MASK VALUE [CHIP]` or `gear N`). Run on an MHO984 (hardware code 3)
+ //!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
+ //!
+-//!   oos-fpgad mho-start --own [--hw-code N] [--model NAME] [--clock-table FILE] [--power-off] [--yes]
++//!   oos-fpgad mho-start --own [--offset-mv MV] [--level-mv MV] [--check] [--hw-code N] [--model NAME]
++//!                             [--clock-table FILE] [--power-off] [--yes]
+ //!       OOS's own start of the board, without a recording (docs/mho.md, "Acquisition at boot"; `own`): run by
+ //!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
+-//!       with the sweep AUTO and one frame, a check of the FPGA's thermal zone after PCIe, no census 4; then the
++//!       with the sweep AUTO and one frame, CH4's offset and the trigger level `--offset-mv` and `--level-mv` (whole
++//!       mV, default 0, each once, within the first target's limits or refused before the lock is taken; `--check`
++//!       does only that), a check of the FPGA's thermal zone after PCIe, no census 4; then the
+ //!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
+ //!       hardware code from the straps, 3 only. A failure after the supplies are on switches the ADCs' and front ends'
+ //!       supplies off again; `--power-off` does only that (after a start that died). Its report holds no word read from
+@@ -154,7 +157,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         "help" | "--help" | "-h" => {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+-                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--yes]` OOS's own start of the board for the screen \
++                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--offset-mv MV] [--level-mv MV] [--check] [--yes]` OOS's own start of the board for the screen \
+                  (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
+                  first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+index 0a0dfb88..398c5cf9 100644
+--- a/fpgad/src/mho/own.rs
++++ b/fpgad/src/mho/own.rs
+@@ -3,8 +3,10 @@
+ 
+ //! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board, without a recording of the stock
+ //! system (docs/mho.md, "Acquisition at boot"). `oos-mho-live` runs it at boot in an image that starts acquisition,
+-//! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, offset and level 0, without census
+-//! 4 and with one frame: the supplies, the clock (OOS's table, compared with the unit's first), the FPGA, PCIe, then a
++//! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, without census 4 and with one frame,
++//! at CH4's offset `--offset-mv` and the trigger level `--level-mv` (whole mV at CH4's input, default 0, within the
++//! first target's limits: `first_frame::check_settings`): the supplies, the clock (OOS's table, compared with the
++//! unit's first), the FPGA, PCIe, then a
+ //! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads of
+ //! both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is a
+ //! WARNING line, not a failure), the first target (`first_frame::start`), one
+@@ -12,9 +14,10 @@
+ //! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
+ //! that names it, from which `oos-mho-live` restarts the screen on the board.
+ //!
+-//! It takes the board's lock first, before any line is requested. Before anything is switched on it checks: the
+-//! hardware code (the straps; 3 only, the one code OOS's start covers), the calibration files, the clock table; then,
+-//! with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
++//! It checks the offset and level first (`--check` does only that, with no lock and nothing touched: `oos-mho-live`
++//! runs it before it takes the board from the screen), then takes the board's lock, before any line is requested.
++//! Before anything is switched on it checks: the hardware code (the straps; 3 only, the one code OOS's start covers),
++//! the calibration files, the clock table; then, with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
+ //! there with a valid reading, enabled, governed by `step_wise`, with the fan bound and below its hot trip
+ //! (`board::check_fpga_zone`). A failure after the supplies are on stops the acquisition if it was configured and
+ //! switches the ADCs' and front ends' supplies off again in the stock low-power mode's order
+@@ -22,8 +25,9 @@
+ //! shows it. `--power-off` switches those supplies off alone, with the lock held: `oos-mho-live` runs it after a start
+ //! that died without a RESULT line. Its report is quiet (`bringup::QUIET`): `oos-mho-live` keeps it in /oos, where a
+ //! report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
+-//! or efuse word; the margin report's narrowest runs and warnings are its only training results. Not yet verified on
+-//! hardware.
++//! or efuse word; the margin report's narrowest runs and warnings are its only training results. Ran on an MHO984
++//! (hardware code 3) once at boot with the offset and level 0; the options, `--check` and the failure paths have not
++//! run on hardware.
+ 
+ use super::bringup as bu;
+ use oos_hal::dho::bus::Bus;
+@@ -36,11 +40,16 @@ use std::time::{Duration, Instant};
+ const ZONE_LIMIT_MS: u64 = 5000;
+ const ZONE_POLL_MS: u64 = 100;
+ 
+-/// The first target's setting at boot: offset 0, level 0, sweep AUTO.
+-pub(super) const SETTINGS: ff::Settings = ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto };
++/// The first target's setting from `--offset-mv` and `--level-mv` (`bringup::offset_level`: CH4's offset and the
++/// trigger level at its input, whole mV, 0 when not given, each once, within the first target's limits), the sweep AUTO
++/// (the self-test needs no signal).
++fn settings(args: &[String]) -> Result<ff::Settings, String> {
++    bu::offset_level(args, ff::Sweep::Auto)
++}
+ 
+ /// What the start needs, read and checked before anything is switched on.
+ struct Inputs {
++    settings: ff::Settings,
+     code: u32,
+     image: &'static str,
+     words: Vec<u32>,
+@@ -57,14 +66,30 @@ pub(super) fn run(args: &[String]) -> i32 {
+     bu::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+     println!(
+         "mho-start --own: OOS's own start of the acquisition board, without a recording: CH4 at 1 MOhm, DC, 50 mV/div, \
+-         200 us/div, 10k points, edge trigger on CH4 at 0 V, sweep AUTO"
++         200 us/div, 10k points, edge trigger on CH4, sweep AUTO"
++    );
++    let settings = match settings(args) {
++        Ok(s) => s,
++        Err(e) => {
++            println!("RESULT: refused: {}; nothing switched on", e);
++            return 2;
++        }
++    };
++    println!(
++        "mho-start: CH4's offset {} mV, the trigger level {} mV",
++        settings.offset_nv / 1_000_000,
++        settings.level_nv / 1_000_000
+     );
++    if args.iter().any(|a| a == "--check") {
++        println!("mho-start --own --check: within the first target's limits; nothing taken or touched");
++        return 0;
++    }
+     // the board's lock before the first line is requested (the straps), held for the run
+     let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
+     if args.iter().any(|a| a == "--power-off") {
+         return power_off(args, || super::forget_handover("RESULT: refused"), supplies_off);
+     }
+-    let inputs = match inputs(args) {
++    let inputs = match inputs(args, settings) {
+         Ok(i) => i,
+         Err(e) => {
+             println!("RESULT: refused: {}; nothing switched on", e);
+@@ -145,10 +170,10 @@ fn power_off(args: &[String], forget: impl FnOnce() -> bool, off: impl FnOnce()
+     }
+ }
+ 
+-/// The inputs from the options and the unit, each checked: the hardware code (`--hw-code` for a bench run, else the
+-/// straps'; the front ends' set-up and the supply cycle must both take it), the calibration files of the first target
+-/// and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
+-fn inputs(args: &[String]) -> Result<Inputs, String> {
++/// The inputs from the options and the unit, each checked, with the checked offset and level `settings`: the hardware
++/// code (`--hw-code` for a bench run, else the straps'; the front ends' set-up and the supply cycle must both take it),
++/// the calibration files of the first target and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
++fn inputs(args: &[String], settings: ff::Settings) -> Result<Inputs, String> {
+     let given = match super::opt(args, "--hw-code") {
+         Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
+         None => None,
+@@ -168,6 +193,7 @@ fn inputs(args: &[String]) -> Result<Inputs, String> {
+     let (words, source) = bu::clock_source(code, super::opt(args, "--clock-table"), table)?;
+     files.push(adc_from);
+     Ok(Inputs {
++        settings,
+         code,
+         image,
+         words,
+@@ -234,7 +260,7 @@ fn start(
+     };
+     let afe = ff::afe_shadows(&ch4);
+     let (report, res) =
+-        ff::start(&mut io, &i.cal, &SETTINGS, &mut shadows, &mut fpga, &afe, &ff::Overrides::default(), false);
++        ff::start(&mut io, &i.cal, &i.settings, &mut shadows, &mut fpga, &afe, &ff::Overrides::default(), false);
+     for l in ff::report_lines(&report, false) {
+         println!("mho-start: {}", l);
+     }
+@@ -266,8 +292,9 @@ fn start(
+         model: i.model.clone(),
+         selector: i.cal.selection.selector,
+         cal: i.files.clone(),
+-        settings: SETTINGS,
++        settings: i.settings,
+         gain: w.effective,
++        dac: ff::OffsetDac::of(&i.cal),
+         scope: *scope,
+         adc: shadows,
+         afe: afe_words(&chips, &report.afe_ch4),
+@@ -357,6 +384,29 @@ mod tests {
+         assert_eq!(run(&yes, false, None), (2, String::new()), "a hand-over that stays: nothing is switched");
+     }
+ 
++    // Break it catches: a value in other units than whole millivolts taken, the defaults not 0 and AUTO, a setting
++    // outside the first target's limits taken (the offset's ±1 V, the level's 4.5 divisions about the screen's centre),
++    // an option given twice taken by its first value.
++    #[test]
++    fn the_offset_and_level_are_whole_millivolts_within_the_limits() {
++        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto });
++        let s = settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--yes"])).unwrap();
++        assert_eq!((s.offset_nv, s.level_nv, s.sweep), (-150_000_000, 150_000_000, ff::Sweep::Auto));
++        assert!(settings(&a(&["--offset-mv", "1000", "--level-mv", "-1225"])).is_ok());
++        for (bad, why) in [
++            (a(&["--level-mv", "1.5"]), "--level-mv takes whole millivolts"),
++            (a(&["--offset-mv", "x"]), "--offset-mv takes whole millivolts"),
++            (a(&["--offset-mv", "1001"]), "beyond ±1000 mV"),
++            (a(&["--offset-mv", "-99999999999999"]), "beyond ±1000 mV"),
++            (a(&["--level-mv", "226"]), "outside -225 to 225 mV"),
++            (a(&["--offset-mv", "-150", "--level-mv", "-76"]), "outside -75 to 375 mV"),
++            (a(&["--level-mv", "0", "--level-mv", "350"]), "--level-mv given twice"),
++        ] {
++            assert!(settings(&bad).unwrap_err().contains(why), "{:?}", bad);
++        }
++    }
++
+     // Break it catches: a front end's words taken from another chip, CH4's set-up words instead of the application's,
+     // a register missing.
+     #[test]
+diff --git a/hal/src/mho/handover.rs b/hal/src/mho/handover.rs
+index ac007f53..96e43ffd 100644
+--- a/hal/src/mho/handover.rs
++++ b/hal/src/mho/handover.rs
+@@ -18,13 +18,13 @@
+ //! another boot or start, or taken already is refused, never guessed at.
+ 
+ use super::adc_start::{Fpga, Shadows, UNITS};
+-use super::first_frame::{Scope, Settings, Sweep};
++use super::first_frame::{check_settings, OffsetDac, Scope, Settings, Sweep, CHANNEL, OFFSET_DAC};
+ use std::path::Path;
+ 
+ /// The hand-over file.
+ pub const STATE: &str = "/run/oos-mho/start.state";
+ /// The first line, with the format's number.
+-pub const FORMAT: &str = "oos-mho-start-state 1";
++pub const FORMAT: &str = "oos-mho-start-state 2";
+ /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
+ pub const AFE_REGS: [u8; 26] = [
+     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
+@@ -46,6 +46,8 @@ pub struct State {
+     /// the setting the first target was configured with, and the waveform gain's effective gain (`first_frame::Wpu`)
+     pub settings: Settings,
+     pub gain: f64,
++    /// the offset DAC's inputs from the calibration the start read, for the screen's offsets (`Scope::set_offset`)
++    pub dac: OffsetDac,
+     pub scope: Scope,
+     pub adc: Shadows,
+     /// per front end, CH1 first, the words of `AFE_REGS`
+@@ -147,6 +149,7 @@ pub fn text(s: &State) -> String {
+             if s.settings.sweep == Sweep::Auto { "auto" } else { "normal" }
+         ),
+         format!("gain {:016x}", s.gain.to_bits()),
++        format!("offset-dac {} {} {:016x}", s.dac.key, s.dac.zero, s.dac.lsb.to_bits()),
+         format!("fpga {}", hex_words([f.s1000, f.s1010, f.select, f.align, f.s105c, f.adjust, f.s4004], 8)),
+         format!("scope {}", hex_words(scope_words(&s.scope), 8)),
+     ];
+@@ -184,6 +187,7 @@ pub fn parse(text: &str) -> Result<State, String> {
+         cal: Vec::new(),
+         settings: Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto },
+         gain: 0.0,
++        dac: OffsetDac { key: 0, zero: 0, lsb: 0.0 },
+         scope: Scope::default(),
+         adc: Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] },
+         afe: [[0; 26]; 4],
+@@ -238,20 +242,12 @@ pub fn parse(text: &str) -> Result<State, String> {
+                 }
+                 st.cal = t.iter().map(|p| p.to_string()).collect();
+             }
+-            "settings" => {
+-                let [o, l, w] = t[..] else { return Err(e("not offset, level and sweep")) };
+-                let sweep = match w {
+-                    "auto" => Sweep::Auto,
+-                    "normal" => Sweep::Normal,
+-                    _ => return Err(e("the sweep is not auto or normal")),
+-                };
+-                let nv = |x: &str| x.parse::<i64>().map_err(|_| e("not whole nanovolts"));
+-                st.settings = Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep };
+-            }
++            "settings" => st.settings = settings_of(&t).map_err(e)?,
+             "gain" => {
+                 let g = hex(one()?, 16).map(f64::from_bits);
+                 st.gain = g.filter(|g| g.is_finite() && *g > 0.0).ok_or_else(|| e("not a finite positive gain"))?;
+             }
++            "offset-dac" => st.dac = offset_dac_of(&t).map_err(e)?,
+             "fpga" => {
+                 let w: [u32; 7] = words32(7)?.try_into().map_err(|_| e("not 7 words"))?;
+                 let [s1000, s1010, select, align, s105c, adjust, s4004] = w;
+@@ -293,7 +289,20 @@ pub fn parse(text: &str) -> Result<State, String> {
+         }
+     }
+     let at = |k: &str| seen.iter().position(|s| s == k);
+-    let need = ["boot", "serial", "hw-code", "model", "selector", "cal", "settings", "gain", "fpga", "scope", "gear"];
++    let need = [
++        "boot",
++        "serial",
++        "hw-code",
++        "model",
++        "selector",
++        "cal",
++        "settings",
++        "gain",
++        "offset-dac",
++        "fpga",
++        "scope",
++        "gear",
++    ];
+     let mut missing: Vec<String> = need.iter().filter(|k| at(k).is_none()).map(|k| k.to_string()).collect();
+     for u in 0..UNITS {
+         for k in ["adc-logical", "adc-written"] {
+@@ -306,9 +315,42 @@ pub fn parse(text: &str) -> Result<State, String> {
+     if !missing.is_empty() {
+         return Err(format!("missing: {}", missing.join(", ")));
+     }
++    // the offset DAC's inputs give the code the start wrote to CH4 at its offset
++    let dac_word = AFE_REGS.iter().position(|&r| r == OFFSET_DAC).map(|i| st.afe[CHANNEL][i]);
++    if dac_word != Some(st.dac.code(st.settings.offset_nv)) {
++        return Err("the offset DAC's inputs do not give CH4's offset DAC word at the setting's offset".into());
++    }
+     Ok(st)
+ }
+ 
++/// The `settings` line's values: the offset and the level in whole nanovolts, within the first target's limits
++/// (`first_frame::check_settings`), and the sweep.
++fn settings_of(t: &[&str]) -> Result<Settings, &'static str> {
++    let [o, l, w] = t[..] else { return Err("not offset, level and sweep") };
++    let sweep = match w {
++        "auto" => Sweep::Auto,
++        "normal" => Sweep::Normal,
++        _ => return Err("the sweep is not auto or normal"),
++    };
++    let nv = |x: &str| x.parse::<i64>().map_err(|_| "not whole nanovolts");
++    let s = Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep };
++    check_settings(&s).map_err(|_| "the setting is outside the first target's limits")?;
++    Ok(s)
++}
++
++/// The `offset-dac` line's values: the record's key, its zero code and the volts per count (the bits of a binary64),
++/// as the first target's calibration must give them (`OffsetDac::check`: the key the scale, the zero a DAC code, the
++/// codes of the offset limits inside the DAC's range).
++fn offset_dac_of(t: &[&str]) -> Result<OffsetDac, &'static str> {
++    let [k, z, l] = t[..] else { return Err("not key, zero and coefficient") };
++    let key = k.parse::<i64>().map_err(|_| "not a whole key")?;
++    let zero = z.parse::<i32>().map_err(|_| "not a whole zero code")?;
++    let lsb = hex(l, 16).map(f64::from_bits).ok_or("not a coefficient of 16 hexadecimal digits")?;
++    let d = OffsetDac { key, zero, lsb };
++    d.check().map_err(|_| "not the first target's offset DAC inputs")?;
++    Ok(d)
++}
++
+ /// Writes the state to `path` whole: a new file beside it (0600), then a rename over `path`; its folder made first
+ /// (`lock::run_dir`, 0700).
+ pub fn write(path: &Path, s: &State) -> Result<(), String> {
+@@ -396,9 +438,13 @@ mod tests {
+             cal: vec!["/rigol/data/cal_vertical.hex".into(), "/rigol/data/cal_adc.hex".into()],
+             settings: Settings { offset_nv: -150_000_000, level_nv: 0, sweep: Sweep::Normal },
+             gain: 1.018_16,
++            dac: OffsetDac { key: 50_000_000, zero: 32_768, lsb: -1.0 / 16_384.0 },
+             scope: scope_of(f, w),
+             adc,
+-            afe: std::array::from_fn(|c| std::array::from_fn(|i| (c * 100 + i) as u16)),
++            // CH4's 0x28 (index 10): the code of -150 mV with a coefficient of -2^-14 V, 32768 - 2457.6 truncated
++            afe: std::array::from_fn(|c| {
++                std::array::from_fn(|i| if (c, i) == (3, 10) { 30_310 } else { (c * 100 + i) as u16 })
++            }),
+             gear: [None, None, None, Some(0)],
+             taken: None,
+         }
+@@ -433,7 +479,7 @@ mod tests {
+             lines.iter().map(|l| if l.starts_with(k) { by } else { l }).collect::<Vec<_>>().join("\n")
+         };
+         let cases: Vec<(String, &str)> = vec![
+-            (good.replacen(FORMAT, "oos-mho-start-state 2", 1), "first line"),
++            (good.replacen(FORMAT, "oos-mho-start-state 1", 1), "first line"),
+             (String::new(), "first line"),
+             (without("boot "), "missing: boot"),
+             (without("adc-written 1"), "missing: adc-written 1"),
+@@ -447,6 +493,19 @@ mod tests {
+             (replace("boot", "boot ../../etc/passwd"), "not a boot ID"),
+             (replace("settings", "settings 0 0 single"), "auto or normal"),
+             (replace("settings", "settings 0.5 0 auto"), "nanovolts"),
++            (replace("settings", "settings -1000000001 0 auto"), "limits"),
++            (replace("settings", "settings 0 225000001 auto"), "limits"),
++            (without("offset-dac"), "missing: offset-dac"),
++            (replace("offset-dac", "offset-dac 50000000 32768"), "key, zero and coefficient"),
++            (replace("offset-dac", "offset-dac 5e7 32768 bf10000000000000"), "whole key"),
++            (replace("offset-dac", "offset-dac 50000000 0.5 bf10000000000000"), "zero code"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf1"), "16 hexadecimal"),
++            (replace("offset-dac", "offset-dac 100000000 32768 bf10000000000000"), "first target's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 70000 bf10000000000000"), "first target's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 0000000000000000"), "first target's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 7ff8000000000000"), "first target's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bed0000000000000"), "first target's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32769 bf10000000000000"), "CH4's offset DAC word"),
+             (replace("gain", "gain 7ff0000000000000"), "finite positive"),
+             (replace("gain", "gain 0000000000000000"), "finite positive"),
+             (replace("fpga", "fpga 1 2 3"), "7 words"),
+diff --git a/rootfs/board/mho/bin/oos-mho-live b/rootfs/board/mho/bin/oos-mho-live
+index b59dfd6e..b9d0cfd0 100755
+--- a/rootfs/board/mho/bin/oos-mho-live
++++ b/rootfs/board/mho/bin/oos-mho-live
+@@ -11,9 +11,16 @@
+ #                                  board over (its exact RESULT: acquiring ... line); a start that ended without a
+ #                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`, whose
+ #                                  failure (exit not 0: a supply did not switch off) the result names
++#   oos-mho-live --offset-mv MV --level-mv MV
++#                                  the own start with CH4's offset and the trigger level at its input (whole mV, each
++#                                  0 when not given), for a known signal on CH4; `mho-start --own --check` judges them
++#                                  against the first target's limits first, before a screen on the board is let go
+ #   oos-mho-live --boot            the same at boot (oos-board early): only when `oos-board live-at-boot` still says so,
+ #                                  and only after rcS wrote oos-ui's arguments (at most 60 s), so that it cannot write
+-#                                  them back to the demo's after this start
++#                                  them back to the demo's after this start; with the offset and level from the
++#                                  owner's /oos/mho-start-settings when it is there: a regular file of one line of at
++#                                  most 256 bytes with the options as above; anything else there is refused with
++#                                  nothing switched on
+ #   oos-mho-live --snapshot [FILE] the start from the unit's own snapshot of the stock system instead
+ #                                  (tools/mho-check.py --snapshot; FILE: /oos/mho-snapshot.txt if not given): runs
+ #                                  `oos-fpgad mho-start --snapshot FILE --yes`, then oos-ui on the board (--hw) when a
+@@ -32,6 +39,9 @@
+ # /bin/oos-board (tests).
+ data=${OOS_DATA:-/oos}
+ tmp=${OOS_TMP:-/tmp}
++SETTINGS=$data/mho-start-settings
++NL='
++'
+ board=${OOS_BOARD_BIN:-/bin/oos-board}
+ REPORT=$data/mho-start.txt
+ FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
+@@ -52,6 +62,24 @@ result() {
+ 	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
+ }
+ 
++# own_options WORD...: the own start's options from WORD... (--offset-mv MV, --level-mv MV, each once, MV whole
++# millivolts) into $own; 1 with the reason in $bad for anything else (a fixed text: no word of the input in it)
++own_options() {
++	own=
++	while [ $# -gt 0 ]; do
++		case "$1" in
++		--offset-mv | --level-mv) ;;
++		*) bad="a word that is not --offset-mv MV or --level-mv MV"; return 1;;
++		esac
++		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
++		case "${2:-}" in
++		'' | - | *[!0-9-]* | ?*-*) bad="$1 takes whole millivolts"; return 1;;
++		esac
++		own="${own:+$own }$1 $2"
++		shift 2
++	done
++}
++
+ exec 9> "$tmp/oos-mho-live.lock" && flock -n 9 || {
+ 	echo "oos-mho-live: another oos-mho-live runs" >&2
+ 	exit 2
+@@ -73,10 +101,43 @@ off)
+ 	set -- mho-start --snapshot "$SNAP" --yes
+ 	ok='^RESULT: IT MEASURES|^RESULT: a frame was read'
+ 	hw='--hw';;
+---boot | '')
++--boot | '' | --offset-mv | --level-mv)
+ 	if [ "${1:-}" = --boot ]; then
+ 		boot=1
+ 		"$board" live-at-boot || { echo "oos-mho-live: the start at boot no longer applies (oos-board live-at-boot)"; exit 0; }
++		[ $# -eq 1 ] || {
++			echo "usage: oos-mho-live --boot (the offset and level at boot come from $SETTINGS)" >&2
++			exit 2
++		}
++		words=
++		if [ -e "$SETTINGS" ] || [ -L "$SETTINGS" ]; then
++			# a regular file (no device, pipe or dangling link), one line of at most 256 bytes
++			bad=
++			if [ ! -f "$SETTINGS" ]; then
++				bad="not a regular file"
++			elif ! words=$(head -c 257 "$SETTINGS"); then
++				bad="it cannot be read"
++			elif [ ${#words} -gt 256 ]; then
++				bad="longer than 256 bytes"
++			elif [ -z "$words" ]; then
++				bad="no option in it"
++			else
++				case "$words" in *"$NL"*) bad="more than one line";; esac
++			fi
++			[ -z "$bad" ] || {
++				result "RESULT: refused: $SETTINGS: $bad; nothing switched on"
++				exit 2
++			}
++		fi
++		# the file's words are the options (no pattern expanded), each checked
++		set -f
++		# shellcheck disable=SC2086
++		set -- $words
++		set +f
++		own_options "$@" || {
++			result "RESULT: refused: $SETTINGS: $bad; nothing switched on"
++			exit 2
++		}
+ 		n=0
+ 		while [ ! -e "$tmp/oos-ui.args" ]; do
+ 			n=$((n + 1))
+@@ -87,11 +148,30 @@ off)
+ 			sleep 1
+ 		done
+ 	fi
+-	set -- mho-start --own --yes
++	if [ -z "$boot" ]; then
++		own_options "$@" || {
++			echo "oos-mho-live: $bad" >&2
++			echo "usage: oos-mho-live [--boot | --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
++			exit 2
++		}
++	fi
++	if [ -n "$own" ]; then
++		# the values against the first target's limits before a screen on the board is let go: a refusal leaves it on
++		# the board and switches nothing
++		# shellcheck disable=SC2086 # $own: checked options, split into words
++		check=$("$FPGAD" mho-start --own $own --check 2>&1) || {
++			why=$(printf '%s\n' "$check" | grep '^RESULT:' | tail -n 1)
++			printf '%s\n' "$check" >&2
++			result "${why:-RESULT: refused: mho-start --own --check failed; nothing switched on}"
++			exit 2
++		}
++	fi
++	# shellcheck disable=SC2086 # $own: checked options, split into words
++	set -- mho-start --own $own --yes
+ 	ok=$OWN_RESULT
+ 	hw='--hw --mho-own';;
+ *)
+-	echo "usage: oos-mho-live [--boot | --snapshot [FILE] | off]" >&2
++	echo "usage: oos-mho-live [--boot | --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
+ 	exit 2;;
+ esac
+ echo "oos-mho-live: $FPGAD $*"
+diff --git a/tools/tests/test_mho_board.py b/tools/tests/test_mho_board.py
+index f6078482..305556bc 100644
+--- a/tools/tests/test_mho_board.py
++++ b/tools/tests/test_mho_board.py
+@@ -3,7 +3,9 @@
+ """The MHO900's board scripts. oos-board starts the acquisition at boot only when the image takes it (/etc/oos-autoacq,
+ as on the DHO800/DHO900), the kernel's command line reads and is not an install kernel's, the data partition is mounted
+ and the owner did not leave the start to themselves (/oos/mho-manual). oos-mho-live runs OOS's own start by default
+-and the snapshot's with --snapshot, one at a time, puts the screen on the board only after a start that exited 0 and
++(with the offset and trigger level given by hand or, at boot, from the owner's /oos/mho-start-settings, refused
++before anything starts when they are not whole millivolts or, by oos-fpgad's check, outside the limits) and the snapshot's with --snapshot, one at a time, puts
++the screen on the board only after a start that exited 0 and
+ handed it over, switches the supplies off after a start that died, and leaves the start's last RESULT line for System
+ info. Offline, on folders in a temporary directory that stand for /etc, /oos, /proc and /tmp, with a stand-in for
+ oos-fpgad."""
+@@ -86,15 +88,25 @@ class MhoLive(Base):
+         self.write(self.bin, "flock", shim, stat.S_IRWXU)
+ 
+     def live(
+-        self, *args, result=OWN % 1, ui_args="", rc=0, ui_args_file=True, off="RESULT: the own start's supplies: off", off_rc=0
++        self,
++        *args,
++        result=OWN % 1,
++        ui_args="",
++        rc=0,
++        ui_args_file=True,
++        off="RESULT: the own start's supplies: off",
++        off_rc=0,
++        check="mho-start --own --check: within the first target's limits",
++        check_rc=0,
+     ):
+         log = os.path.join(self.tmp.name, "fpgad.log")
+         fpgad = self.write(
+             self.bin,
+             "oos-fpgad",
+             '#!/bin/sh\necho "$*" >> %s\ncase "$*" in *--power-off*) printf "%%s\\n" "%s"; exit %d;; esac\n'
++            'case "$*" in *--check*) printf "%%s\\n" "%s"; exit %d;; esac\n'
+             'echo "---- power"\nprintf "%%s\\n" "%s"\nexit %d\n'
+-            % (log, off.replace('"', '\\"'), off_rc, result.replace('"', '\\"'), rc),
++            % (log, off.replace('"', '\\"'), off_rc, check.replace('"', '\\"'), check_rc, result.replace('"', '\\"'), rc),
+             stat.S_IRWXU,
+         )
+         board = self.write(
+@@ -230,6 +242,71 @@ class MhoLive(Base):
+         self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
+         self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
+ 
++    def test_the_own_start_takes_the_offset_and_level_by_hand(self):
++        r, calls = self.live("--offset-mv", "-150", "--level-mv", "150")
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        own = "mho-start --own --offset-mv -150 --level-mv 150"
++        self.assertEqual(calls, [own + " --check", own + " --yes"])
++        r, calls = self.live("--level-mv", "0")
++        self.assertEqual(calls, ["mho-start --own --level-mv 0 --check", "mho-start --own --level-mv 0 --yes"])
++        for args, why in [
++            (["--offset-mv", "1.5"], "--offset-mv takes whole millivolts"),
++            (["--offset-mv", "-"], "--offset-mv takes whole millivolts"),
++            (["--offset-mv", "1-5"], "--offset-mv takes whole millivolts"),
++            (["--level-mv"], "--level-mv takes whole millivolts"),
++            (["--offset-mv", "-150", "--offset-mv", "0"], "--offset-mv given twice"),
++            (["--offset-mv", "-150", "--yes"], "a word that is not --offset-mv MV or --level-mv MV"),
++        ]:
++            r, calls = self.live(*args)
++            self.assertEqual((r.returncode, calls), (2, []), args)
++            self.assertIn(why, r.stderr, args)
++
++    def test_values_beyond_the_limits_leave_the_screen_on_the_board(self):
++        why = "RESULT: refused: the trigger level is outside -225 to 225 mV at the offset 0 mV; nothing switched on"
++        r, calls = self.live("--level-mv", "226", ui_args="--hw --mho-own", check=why, check_rc=2)
++        self.assertEqual((r.returncode, calls), (2, ["mho-start --own --level-mv 226 --check"]))
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "the screen stays on the board")
++        self.assertNotIn("oos-ui restarts", r.stdout)
++        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), why + "\n")
++
++    def test_at_boot_the_offset_and_level_come_from_the_owners_file(self):
++        path = os.path.join(self.data, "mho-start-settings")
++        self.write(self.data, "mho-start-settings", "--offset-mv -150 --level-mv 150\n")
++        r, calls = self.live("--boot")
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        own = "mho-start --own --offset-mv -150 --level-mv 150"
++        self.assertEqual(calls, [own + " --check", own + " --yes"])
++        r, calls = self.live("--boot", "--offset-mv", "5")
++        self.assertEqual((r.returncode, calls), (2, []))
++        self.assertIn("usage", r.stderr)
++        for text, why in [
++            ("--offset-mv *\n", "--offset-mv takes whole millivolts"),
++            ("--offset-mv -150 --yes\n", "a word that is not --offset-mv MV or --level-mv MV"),
++            ("offset=-150\n", "a word that is not --offset-mv MV or --level-mv MV"),
++            ("--offset-mv -150\n--level-mv 150\n", "more than one line"),
++            ("\n", "no option in it"),
++            ("--offset-mv " + "0" * 260 + "\n", "longer than 256 bytes"),
++        ]:
++            self.write(self.data, "mho-start-settings", text)
++            r, calls = self.live("--boot")
++            self.assertEqual((r.returncode, calls), (2, []), text)
++            self.assertEqual(
++                self.read(self.run_dir, "oos-mho-start.result"),
++                "RESULT: refused: %s: %s; nothing switched on\n" % (path, why),
++            )
++        os.remove(path)
++        for make in [lambda: os.symlink(os.path.join(self.data, "none"), path), lambda: os.mkfifo(path)]:
++            make()
++            r, calls = self.live("--boot")
++            self.assertEqual((r.returncode, calls), (2, []))
++            self.assertEqual(
++                self.read(self.run_dir, "oos-mho-start.result"),
++                "RESULT: refused: %s: not a regular file; nothing switched on\n" % path,
++            )
++            os.remove(path)
++        r, calls = self.live("--boot")
++        self.assertEqual(calls, ["mho-start --own --yes"], "no file: offset and level 0")
++
+     def test_the_snapshot_start_only_with_a_snapshot(self):
+         r, calls = self.live("--snapshot")
+         self.assertEqual((r.returncode, calls), (2, []))

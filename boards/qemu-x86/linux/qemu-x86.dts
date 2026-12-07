@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// The x86_64 virtual machine starts without a device tree. OOS's boot image for a card of our own carries a raw
+// tree in its `second` section all the same (OOS checks for one before it writes an image to the card), so this one
+// holds no hardware: only /chosen/bootargs, the kernel command line, which the build sets.
+/dts-v1/;
+
+/ {
+	model = "QEMU x86_64";
+	compatible = "oos,qemu-x86";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+	};
+};

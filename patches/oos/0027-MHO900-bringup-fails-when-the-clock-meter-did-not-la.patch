@@ -1,0 +1,450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 07:50:57 +0100
+Subject: [PATCH] MHO900: bringup fails when the clock meter did not latch or
+ reads a wrong ratio
+
+The bring-up's adc step printed the FPGA's count at 0x1210 and went
+on whatever it read, with "62500 at the DHO's 1.25 GHz" beside it. On
+an MHO984 with a clock table that leaves SDCLKout5 off it reads 0, and
+the run still ended "done up to adc".
+
+On the MHO900 that register is not a count of the ADC clock but a
+meter of two clocks, as an analysis of the FPGA image shows it
+(assumed): a gate in the FPGA's main clock f0 stays high for 125000
+f0 cycles, a 16-bit counter counts the control clock f_A meanwhile,
+and when the gate falls a load in the f_A domain copies the count
+less one: 125000 * f_A / f0 - 1. The units read 49999 under the stock
+system and under OOS with their own tables, f0/f_A = 2.5 (f_A about
+100 MHz, the clock chip's SDCLKout5; f0 about 250 MHz). The count is
+16 bits, so a ratio from it assumes the counter did not wrap; what the
+register's upper 16 bits hold is not known. The DHO's 62500 is a 2:1
+ratio: the stock start compares the MHO900's count with it, finds it
+off and goes on. A reading of 0 means the meter was never loaded: f0
+or f_A is not running (the count does not tell which).
+
+hal::mho::bringup::check_clock_meter says what a register word means
+for a hardware code: Err on a word with any upper bit set (named as
+such, without a ratio), on 0 ("never latched"), and on hardware code 3
+and up outside CLOCK_METER_COUNT 49999 +- 5 (one part in 10^4, the
+relative tolerance of the stock start's own check carried over, not a
+measured spread; both clocks come from the clock chip's one VCO as far
+as is known), with the ratio the count gives if the counter did not
+wrap. Codes 1 and 2 have other clock tables; their count is not
+known, so only 0 fails there and the message says so. The bring-up's
+adc step prints the verdict, does its ADC reads (they tell a silent
+bridge from a missing clock) and then fails on a bad count. mho-start
+reads the meter right after its bring-up and, on the same failure,
+ends with "RESULT: the clock meter: ...; nothing set or armed" (exit
+1) before its snapshot steps, its recipe or its diagnostics can set
+anything or arm an acquisition; the read-back still reports it. The ADC_CLOCK_COUNT comment, the
+step's print and docs/mho.md no longer give the DHO's 62500 as the
+MHO900's count; docs/protocols/mho-acquisition.md sections 4 and 10
+describe the meter and where mho-start stops. Tests: 49999 and the
+window's edges pass, one beyond them, 62500 and 62499 (the 2:1 ratio
+named) fail, the nominal count with an upper bit set fails without a
+ratio, 0 fails on every code, a non-zero count on code 1 passes as not
+known; mho-start's gate ends the run on 0, 62500 and an upper bit
+without a write and passes 49999.
+
+Behaviour: on the MHO900 `oos-fpgad bringup` fails at its adc step
+when 0x1210 reads 0, has an upper bit set or, on hardware code 3 and
+up, reads outside 49999 +- 5, and says which; mho-start stops there
+with a RESULT line before it sets or arms anything. The DHO800/DHO900
+are unchanged.
+---
+ changelog.d/mho-clock-meter.md    |  5 ++
+ docs/mho.md                       |  2 +-
+ docs/protocols/mho-acquisition.md | 23 +++++++--
+ fpgad/src/mho/bringup.rs          | 30 ++++++-----
+ fpgad/src/mho/start.rs            | 74 +++++++++++++++++++++-----
+ hal/src/mho/bringup.rs            | 86 ++++++++++++++++++++++++++++++-
+ 6 files changed, 188 insertions(+), 32 deletions(-)
+ create mode 100644 changelog.d/mho-clock-meter.md
+
+diff --git a/changelog.d/mho-clock-meter.md b/changelog.d/mho-clock-meter.md
+new file mode 100644
+index 00000000..41de081d
+--- /dev/null
++++ b/changelog.d/mho-clock-meter.md
+@@ -0,0 +1,5 @@
++Changed:
++
++- MHO900 bring-up: the `adc` step fails when the FPGA's clock meter (0x1210) never latched or does not read the
++  MHO900's count (49999 ± 5, not the DHO's 62500), and `mho-start` stops on the same verdict before it sets or arms
++  anything ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 88ce76da..4b27a666 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -204,7 +204,7 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `clock` | reads the clock chip's five ID registers over the 3-wire bus (GPIO1_C1..C3); only when they are an LMK04826's it pulses `sysref_reset` (GPIO1_C6: 1 for 1 ms, then 0, as the stock start does) and writes OOS's own table (hardware code 3 and up; protocols/mho-acquisition.md, section 1.1) or, on codes 1 and 2 and with `--clock-table FILE`, the unit's table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code) or FILE, register 0 with its bit 4 (`SPI_3WIRE_DIS`) cleared as the stock start sends it | the five ID registers before and after, then the PLL2 lock read-back (0x15f, 0x16e, 0x183); the step fails unless the ID is the LMK04826's both times and the read-back is valid (a status multiplexer on the PLL2 lock detect, the loss latch not held clear) and reads PLL2 locked with no loss latched |
+ | `fpga` | `fpga_power` = 1 (GPIO1_A0); PROGRAM_B (GPIO1_B5) low, then high; the unit's own image from `/rigol/FPGA` (`acq::fpga_image`) over `/dev/spidev5.0` at 25 MHz (slave serial; the name comes from the device tree's `spi5` alias, without which the port is `/dev/spidev2.0`); 5 s | INIT_B (GPIO2_C7) and DONE (GPIO2_C4) |
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+-| `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210 (62500 on the DHO800/DHO900), then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set |
++| `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+ 
+ `--until power|clock|fpga|pcie|adc` ends after that step (`adc`, the last, without it); without `--yes` it only says what it would do and reads the
+ hardware-code straps. With OOS's own clock table it first compares the unit's table with it, register by register and
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 5ad07626..1568bd7e 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -256,10 +256,21 @@ issues #4 and #248, the bring-up's `adc` step of docs/mho.md under OOS, after th
+ register is written the raw words differ from ADC to ADC and from unit to unit; 0x09 (0x0700, once 0x0d00), 0x0a
+ (0x8080), 0x0b (0) and 0x0e (0x0080) read the same on all four ADCs.
+ 
+-The ADC clock count 0x1210 read **49999** on both units under OOS (the DHO800/DHO900 reads 62500 at its 1.25 GHz, and
+-the same count goes as the clock: docs/models.md). The stock system reads 49999 as well in its starts: its start
+-compares the count with the DHO's (62494 to 62506), finds it off, and goes on. What count shows a right clock is not
+-known; `tools/mho-check.py` reads it from version 7.
++The ADC clock count 0x1210 read **49999** on both units under OOS with their own clock tables, and the stock system
++reads 49999 as well in its starts: its start compares the count with the DHO's (62494 to 62506), finds it off, and
++goes on. On the MHO900 the register is a meter of two clocks, not a count of the ADC clock (from an analysis of the
++FPGA image, assumed): a gate in the FPGA's main clock f0 stays high for 125000 f0 cycles, a 16-bit counter counts the
++FPGA's control clock f_A meanwhile, and when the gate falls a load in the f_A domain copies the count less one, so it
++reads 125000 · f_A / f0 − 1, modulo 65536 (the count is 16 bits; what the register's upper 16 bits hold is not known,
++and a ratio from a count assumes the counter did not wrap). 49999 is f0/f_A = 2.5: f_A about 100 MHz (the clock chip's SDCLKout5, section 1.1), f0
++about 250 MHz (its source is not known; the converters' returned data clock is a lead). Until both clocks run nothing
++is loaded, and the register reads 0 (which of the two is missing, the count does not tell): on an MHO984 it read 0
++with SDCLKout5 off (section 1.1). The bring-up's `adc` step (docs/mho.md) fails on a word with any of the upper 16
++bits set (named as such, without a ratio), on 0 ("never latched") and, on hardware code 3 and up, on a count outside
++49999 ± 5 (one part in 10^4, the relative tolerance of the stock start's own check carried over to this count, not a
++measured spread; with the ratio the count gives if the counter did not wrap); codes 1 and 2 have other clock tables,
++and their count is not known. mho-start reads the meter after its bring-up and stops there, before it sets or arms
++anything, with a `RESULT` line naming it (section 10). `tools/mho-check.py` reads the count from version 7.
+ 
+ The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
+ (adc-spu-init.md). The masks and the words its start writes to the ADCs first are fixed tables of the stock software,
+@@ -612,7 +623,9 @@ nothing of it driven by OOS:
+ the stock system (section 7) and arms one acquisition. The order is assumed from the stock cold start (sections 1
+ and 4); a step that does not read back as written does not stop the run, it is reported.
+ 
+-1. The bring-up of docs/mho.md: supplies, clock table, FPGA image, PCIe.
++1. The bring-up of docs/mho.md: supplies, clock table, FPGA image, PCIe; then the FPGA's clock meter (section 4). A
++   meter that never latched or does not read the MHO900's count ends the run with `RESULT: the clock meter: ...;
++   nothing set or armed` (exit 1): no step below, no recipe and no diagnostic runs.
+ 2. The ADCs: every register of the snapshot that read valid and the same twice, ADC 0 then ADC 1, in address order,
+    written through the bridge (section 4) with the data as read. The stock system's masks are already in that data:
+    it is what the ADC holds.
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 1c43cb09..ebc8a9ed 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -5,8 +5,8 @@
+ //! "Bring-up, step 1"). The stock order of docs/protocols/mho-acquisition.md, section 1: supplies of the ADCs and front
+ //! ends, the sample clock (OOS's own table, or the unit's on hardware codes 1 and 2, over the 3-wire bus, after its ID
+ //! was read back, then the ID and the PLL2 lock read back), the FPGA supply, the
+-//! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the ADCs through
+-//! the FPGA's SPI bridge, read only. Each step says
++//! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the FPGA's clock
++//! meter and the ADCs through the FPGA's SPI bridge, read only. Each step says
+ //! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition.
+ //! **Verified on the unit** (an MHO984, hardware code 3).
+ 
+@@ -58,7 +58,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+-        ("adc", &adc),
++        ("adc", &|| adc(code)),
+     ];
+     for (name, step) in steps.iter().take(last + 1) {
+         println!("---- {}", name);
+@@ -341,16 +341,21 @@ pub(super) fn pcie() -> Result<(), String> {
+     Ok(())
+ }
+ 
+-/// The ADCs through the FPGA's SPI bridge, read only (nothing is written to an ADC register): the ADC clock count, then
+-/// registers `ADC_READ_REGS` of ADC 0 and ADC 1 as raw words, each with whether the bridge marked it valid.
+-fn adc() -> Result<(), String> {
++/// The FPGA's clock meter and the ADCs through the FPGA's SPI bridge, read only (nothing is written to an ADC
++/// register): the ADC clock count (`bringup::ADC_CLOCK_COUNT`, a ratio of two clocks) and what it says for hardware code
++/// `code`, then registers `ADC_READ_REGS` of ADC 0 and ADC 1 as raw words, each with whether the bridge marked it valid.
++/// The step fails when the meter never latched or reads a wrong ratio (`bringup::check_clock_meter`), after the reads,
++/// which tell a silent bridge from a missing clock; or when no read came back valid.
++fn adc(code: u32) -> Result<(), String> {
+     use oos_hal::dho::bus::Bus;
+     let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+-    println!(
+-        "bringup: {:#06x} ADC clock count = {} (62500 at the DHO's 1.25 GHz)",
+-        b::ADC_CLOCK_COUNT,
+-        bar.rd(b::ADC_CLOCK_COUNT)
+-    );
++    let count = bar.rd(b::ADC_CLOCK_COUNT);
++    let meter = b::check_clock_meter(code, count);
++    println!("bringup: {:#06x} ADC clock count = {}", b::ADC_CLOCK_COUNT, count);
++    match &meter {
++        Ok(m) => println!("bringup: {}", m),
++        Err(e) => println!("bringup: clock meter FAILED: {}", e),
++    }
+     let mut valid = 0;
+     for a in 0..2 {
+         let mut seen = Vec::new();
+@@ -371,9 +376,10 @@ fn adc() -> Result<(), String> {
+         }
+         println!("bringup: ADC {} raw: {}", a, seen.join(" "));
+     }
++    println!("bringup: {} of {} reads valid", valid, 2 * b::ADC_READ_REGS.len());
++    meter?;
+     if valid == 0 {
+         return Err("no read came back marked valid (bit 16 of 0x3004): the bridge or the ADCs did not answer".into());
+     }
+-    println!("bringup: {} of {} reads valid", valid, 2 * b::ADC_READ_REGS.len());
+     Ok(())
+ }
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index afdf6e05..a80f5ae8 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -7,7 +7,8 @@
+ //! (`tools/mho-check.py --snapshot`; not the generators' words, which oos-ui's generator start sets), reads all of it
+ //! back, then arms one acquisition with the read-out of the
+ //! DHO800/DHO900 and says whether the probe compensation signal came back. Everything it sets is volatile: a
+-//! power-off undoes it. It goes on past a step that does not read back as written, so one run shows every step.
++//! power-off undoes it. It goes on past a step that does not read back as written, so one run shows every step, but
++//! it stops before anything is set or armed when the FPGA's clock meter does not read the MHO900's count (`gate`).
+ //! Not yet verified on hardware.
+ 
+ use oos_hal::dho::bus::{Bar1, Bus};
+@@ -97,7 +98,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         }
+     };
+     let code = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).or(s.hwcode);
+-    let Some((table, image)) = code.and_then(|c| Some((b::clock_table(c)?, acq::fpga_image(c)?))) else {
++    let Some((hw, table, image)) = code.and_then(|c| Some((c, b::clock_table(c)?, acq::fpga_image(c)?))) else {
+         eprintln!("oos-fpgad mho-start: no clock table or FPGA image for hardware code {:?} (--hw-code N)", code);
+         return 2;
+     };
+@@ -109,7 +110,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         s.channel,
+         s.scale_text,
+         s.timebase,
+-        code.unwrap_or(0)
++        hw
+     );
+     for (name, steps) in &plan {
+         println!("mho-start: phase {}: {} steps", name, steps.len());
+@@ -152,14 +153,13 @@ pub(super) fn run(args: &[String]) -> i32 {
+     if let Err(code) = bring_up(args, table, image) {
+         return code;
+     }
+-    let mut bar = match Bar1::open_len(acq::WINDOW_USED) {
++    let mut bar = match open_gated(hw) {
+         Ok(b) => b,
+         Err(e) => {
+-            println!("RESULT: /dev/xdma0_bypass: {}", e);
++            println!("{}", e);
+             return 1;
+         }
+     };
+-    println!("mho-start: FPGA version {:#010x}", bar.rd(0x4));
+     let afe = match Afe::open() {
+         Ok(a) => a,
+         Err(e) => {
+@@ -174,20 +174,37 @@ pub(super) fn run(args: &[String]) -> i32 {
+                 run_steps(&mut bar, &afe, name, steps);
+             }
+             println!("---- read back");
+-            read_back(&mut bar, &s);
++            read_back(&mut bar, &s, hw);
+             println!("---- acquisition");
+             (acquire(&mut bar, &s, n), None)
+         }
+     };
+     if items.is_some() {
+         println!("---- read back");
+-        read_back(&mut bar, &s);
++        read_back(&mut bar, &s, hw);
+     }
+     println!("---- diagnostics");
+     let found = diagnose(&mut bar, &afe, &s, &plan, n);
+     verdict(first, from_recipe.or(found), s.channel)
+ }
+ 
++/// The register window after the bring-up, with the FPGA's version, once `gate` passed; Err the RESULT line.
++fn open_gated(hw: u32) -> Result<Bar1, String> {
++    let mut bar = Bar1::open_len(acq::WINDOW_USED).map_err(|e| format!("RESULT: /dev/xdma0_bypass: {}", e))?;
++    println!("mho-start: FPGA version {:#010x}", bar.rd(0x4));
++    println!("mho-start: {}", gate(&mut bar, hw)?);
++    Ok(bar)
++}
++
++/// The FPGA's clock meter after the bring-up, before the snapshot's steps, the recipe or the diagnostics can set
++/// anything or arm an acquisition: what `bringup::check_clock_meter` says for hardware code `hw`. A meter that never
++/// latched or reads another count ends the run (exit 1) with the RESULT line Err holds, as the stock start would have
++/// gone on; it only reads.
++fn gate(bar: &mut impl Bus, hw: u32) -> Result<String, String> {
++    b::check_clock_meter(hw, bar.rd(b::ADC_CLOCK_COUNT))
++        .map_err(|e| format!("RESULT: the clock meter: {}; nothing set or armed", e))
++}
++
+ /// The bring-up of `bringup` (supplies, clock, FPGA, PCIe), or with `--no-bringup` only PCIe; the exit code when it
+ /// stops.
+ fn bring_up(args: &[String], table: &str, image: &str) -> Result<(), i32> {
+@@ -369,8 +386,10 @@ fn adc_read(bar: &mut Bar1, n: u32, r: u8) -> Option<u16> {
+ /// The FPGA's words and the ADCs' registers against the snapshot: how many read as the stock system had them, and
+ /// the first that do not. A word may read otherwise and be right (a write-only register, a status bit): this is for
+ /// the report, it decides nothing. The generators' words are left out (this start does not write them), and so are
+-/// the zoom words, whose read-back is not what was written (`settings::ZOOM_WORDS`).
+-fn read_back(bar: &mut Bar1, s: &Snapshot) {
++/// the zoom words, whose read-back is not what was written (`settings::ZOOM_WORDS`). Then the FPGA's clock meter again
++/// and what it says for hardware code `hw` (`bringup::check_clock_meter`; reported only: `gate` stopped the run before
++/// anything was set if it was wrong then).
++fn read_back(bar: &mut Bar1, s: &Snapshot, hw: u32) {
+     let skip = |a: &u32| {
+         snap::NOT_REPLAYED.iter().any(|(n, _)| n == a)
+             || snap::generators(*a)
+@@ -403,11 +422,12 @@ fn read_back(bar: &mut Bar1, s: &Snapshot) {
+             println!("mho-start:   {}", differ.join(" "));
+         }
+     }
+-    let count = bar.rd(oos_hal::mho::bringup::ADC_CLOCK_COUNT);
++    let count = bar.rd(b::ADC_CLOCK_COUNT);
+     println!(
+-        "mho-start: ADC clock count {} (stock {})",
++        "mho-start: ADC clock count {} (stock {}): {}",
+         count,
+-        s.fpga.get(&oos_hal::mho::bringup::ADC_CLOCK_COUNT).map_or("-".into(), |v| v.to_string())
++        s.fpga.get(&b::ADC_CLOCK_COUNT).map_or("-".into(), |v| v.to_string()),
++        b::check_clock_meter(hw, count).unwrap_or_else(|e| format!("FAILED: {}", e))
+     );
+ }
+ 
+@@ -652,3 +672,31 @@ impl Afe {
+         self.bus.borrow_mut().read(Self::cs(ch), reg) as u32
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use oos_hal::dho::bus::Recorder;
++
++    fn meter(count: u32) -> Recorder {
++        let mut bus = Recorder::default();
++        bus.regs.insert(b::ADC_CLOCK_COUNT, count);
++        bus
++    }
++
++    // Break it catches: an acquisition start that goes on with a meter that never latched or reads another count (the
++    // run must end with a RESULT line before anything is written), a gate that writes, a good count refused.
++    #[test]
++    fn the_start_stops_before_anything_is_armed_unless_the_meter_reads_the_mho900s_count() {
++        for (hw, count) in [(3, 0), (3, 62_500), (3, 0x1_c34f), (1, 0)] {
++            let mut bus = meter(count);
++            let e = gate(&mut bus, hw).unwrap_err();
++            assert!(e.starts_with("RESULT: the clock meter: 0x1210 = ") && e.ends_with("nothing set or armed"), "{}", e);
++            assert!(bus.writes.is_empty(), "the gate only reads");
++        }
++        let mut bus = meter(49_999);
++        assert!(gate(&mut bus, 3).unwrap().contains("the MHO900's count"));
++        assert!(gate(&mut meter(62_500), 1).is_ok(), "codes 1 and 2: any count but 0");
++        assert!(bus.writes.is_empty());
++    }
++}
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index 6e0c2ede..f528104e 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -252,8 +252,66 @@ pub const FIRST_READS: [(u32, &str); 9] = [
+     (0x4034, "SCU status"),
+ ];
+ 
+-/// The FPGA's count of the ADC clock in a fixed time, as on the DHO800/DHO900 (docs/models.md: 62500 at 1.25 GHz).
++/// The FPGA's clock meter, still named the ADC clock count after the DHO800/DHO900's register at the same offset. On
++/// the MHO900 it compares two clocks (from an analysis of the FPGA image, assumed): a gate in the FPGA's main clock f0
++/// (about 250 MHz; its source is not known, the converters' returned data clock is a lead) stays high for 125000 f0
++/// cycles, a 16-bit counter counts the FPGA's control clock f_A (about 100 MHz, the clock chip's SDCLKout5) meanwhile,
++/// and when the gate falls a load in the f_A domain copies the count less one: 125000 · f_A / f0 − 1. Until both
++/// clocks run nothing is loaded and it reads 0.
+ pub const ADC_CLOCK_COUNT: u32 = 0x1210;
++/// What the meter reads with the clock table of hardware code 3 and up: 49999, f0/f_A = 2.5 (on two units under the
++/// stock system and under OOS with their own tables, hardware code 3; for codes 4 to 11, which share that table, the
++/// same is assumed). Not the DHO800/DHO900's 62500, with which the stock start compares it: it finds the count off and
++/// goes on.
++pub const CLOCK_METER_COUNT: u32 = 49_999;
++/// How far a count may lie from `CLOCK_METER_COUNT`: one part in 10^4, the relative tolerance of the stock start's own
++/// check (62500 · (1 ± 10^-4)). Both clocks come from the clock chip's one VCO, as far as is known, so their ratio is
++/// fixed and a count varies by the gate's synchronisation only.
++pub const CLOCK_METER_TOLERANCE: u32 = 5;
++
++/// What the clock meter's word `count` says on hardware code `hw_code`. The meter is 16 bits wide (the image's counter
++/// and its holding registers); what the register's upper 16 bits hold is not known, so a word with any of them set is
++/// refused as such, without a ratio. Err when it never latched (0: f0 or f_A is not running; the count does not tell
++/// which), and on hardware code 3 and up when it lies outside `CLOCK_METER_COUNT` ± `CLOCK_METER_TOLERANCE`. A ratio
++/// given with a count assumes the counter did not wrap (a count is modulo 65536). On codes 1 and 2, whose clock tables
++/// differ, the right count is not known: any 16-bit count but 0 passes, and the message says so.
++pub fn check_clock_meter(hw_code: u32, count: u32) -> Result<String, String> {
++    if count >> 16 != 0 {
++        return Err(format!(
++            "{:#06x} = {:#010x}: bits above the meter's 16-bit count are set (what they mean is not known); its low 16 \
++             bits read {}",
++            ADC_CLOCK_COUNT,
++            count,
++            count & 0xffff
++        ));
++    }
++    if count == 0 {
++        return Err(format!(
++            "{:#06x} = 0: the clock meter never latched: the FPGA's main clock f0 (from the converters, assumed) or its \
++             control clock f_A (the clock chip's SDCLKout5) is not running (the count does not tell which)",
++            ADC_CLOCK_COUNT
++        ));
++    }
++    let ratio = format!("f0/f_A = {:.4} if the counter did not wrap", 125_000.0 / (count as f64 + 1.0));
++    let (lo, hi) = (CLOCK_METER_COUNT - CLOCK_METER_TOLERANCE, CLOCK_METER_COUNT + CLOCK_METER_TOLERANCE);
++    if hw_code < 3 {
++        return Ok(format!(
++            "{:#06x} = {}: the clock meter latched, {}; the right count for hardware code {} is not known ({} with the \
++             table of code 3 and up)",
++            ADC_CLOCK_COUNT, count, ratio, hw_code, CLOCK_METER_COUNT
++        ));
++    }
++    if !(lo..=hi).contains(&count) {
++        return Err(format!(
++            "{:#06x} = {}: not the MHO900's count ({}..={}, f0/f_A = 2.5): a wrong clock ratio, {}",
++            ADC_CLOCK_COUNT, count, lo, hi, ratio
++        ));
++    }
++    Ok(format!(
++        "{:#06x} = {}: the clock meter latched at the MHO900's count ({}..={}), {}",
++        ADC_CLOCK_COUNT, count, lo, hi, ratio
++    ))
++}
+ /// The ADC registers the `adc` step reads from each ADC, as raw words (the stock system XORs a mask on top).
+ pub const ADC_READ_REGS: std::ops::Range<u32> = 0x00..0x10;
+ 
+@@ -372,6 +430,32 @@ mod tests {
+         assert!(bit_payload(&[0u8; 20]).is_err());
+     }
+ 
++    // Break it catches: a meter that never latched (0) passed, the DHO800/DHO900's 62500 taken as the MHO900's count, a
++    // window wider than one part in 10^4, bits above the 16-bit count ignored or turned into a ratio, a count on
++    // hardware code 1 or 2 held against code 3's.
++    #[test]
++    fn the_clock_meter_must_latch_at_the_ratio_of_two_and_a_half() {
++        let ok = check_clock_meter(3, 49_999).unwrap();
++        assert!(ok.contains("0x1210 = 49999") && ok.contains("f0/f_A = 2.5000 if the counter did not wrap"), "{}", ok);
++        assert!(check_clock_meter(3, 49_994).is_ok() && check_clock_meter(11, 50_004).is_ok());
++        for c in [49_993, 50_005, 62_500] {
++            let e = check_clock_meter(3, c).unwrap_err();
++            assert!(e.contains("wrong clock ratio") && e.contains("49994..=50004"), "{}", e);
++        }
++        assert!(check_clock_meter(3, 62_499).unwrap_err().contains("f0/f_A = 2.0000"), "the DHO's count: a 2:1 ratio");
++        // the nominal count with an upper bit set: refused for the bit, never turned into a ratio
++        for code in [1, 3] {
++            let e = check_clock_meter(code, 0x1_c34f).unwrap_err();
++            assert!(e.contains("bits above") && e.contains("0x0001c34f") && !e.contains("f0/f_A"), "{}", e);
++        }
++        for code in [1, 3] {
++            let e = check_clock_meter(code, 0).unwrap_err();
++            assert!(e.contains("never latched") && e.contains("SDCLKout5"), "{}", e);
++        }
++        assert!(check_clock_meter(1, 62_500).unwrap().contains("not known"));
++        assert_eq!(CLOCK_METER_TOLERANCE * 10_000, CLOCK_METER_COUNT + 1, "one part in 10^4");
++    }
++
+     #[test]
+     fn the_first_reads_stay_in_the_mapped_window() {
+         assert!(FIRST_READS.iter().all(|(o, _)| *o < 0x8000 && o % 4 == 0));

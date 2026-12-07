@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 05:21:48 +0100
+Subject: [PATCH] video: rockchip: vop: drive a DSI output through a video
+ bridge
+
+rk_vop only drives encoders that are UCLASS_DISPLAY devices. On the
+RK3399 the MIPI DSI hosts have two drivers: the legacy rk3399_mipi
+display, which has no command path to send a panel its initialisation
+sequence, and dw_mipi_dsi_rockchip, a UCLASS_VIDEO_BRIDGE on top of the
+generic Designware host with DCS support through the MIPI DSI panel
+framework. A panel that needs commands can therefore not be lit by a
+VOP at all.
+
+When the remote endpoint belongs to a video bridge instead of a display
+device, record the VOP and the bridge's input endpoint it drives in the
+bridge's struct video_bridge_plat (a bridge another VOP has recorded is
+busy, as display_in_use() makes a display), probe the bridge, take the
+timing of the panel behind it from get_display_timing(), set up the VOP
+as for a display, then attach the bridge (it routes its input, sets up
+the host and its D-PHY and leaves them in command mode) and enable it
+through set_backlight(), which sends the panel its commands, starts
+video and switches the backlight on. This is the order the STM32 LTDC
+and the i.MX LCDIF use with their bridges. The output mode comes from
+the bridge's compatible as for display devices, so a DSI host selects
+the VOP's MIPI output. If the bridge fails after the VOP started
+scanning out, the VOP is stopped again and the bridge released, as no
+remove follows a failed probe.
+
+Encoders that are display devices take the same path as before. That
+path is now built only with CONFIG_DISPLAY, so a VOP that drives only a
+bridge does not need the display uclass.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/rk_vop.c | 133 ++++++++++++++++++++++++--------
+ 1 file changed, 100 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/video/rockchip/rk_vop.c b/drivers/video/rockchip/rk_vop.c
+index 3d13d640..50db74b3 100644
+--- a/drivers/video/rockchip/rk_vop.c
++++ b/drivers/video/rockchip/rk_vop.c
+@@ -4,6 +4,7 @@
+  * Copyright 2014 Rockchip Inc.
+  */
+ 
++#include <backlight.h>
+ #include <clk.h>
+ #include <display.h>
+ #include <dm.h>
+@@ -14,6 +15,7 @@
+ #include <reset.h>
+ #include <syscon.h>
+ #include <video.h>
++#include <video_bridge.h>
+ #include <asm/global_data.h>
+ #include <asm/gpio.h>
+ #include <asm/io.h>
+@@ -228,13 +230,15 @@ static void rkvop_mode_set(struct udevice *dev,
+  * rk_display_init() - Try to enable the given display device
+  *
+  * This function performs many steps:
+- * - Finds the display device being referenced by @ep_node
+- * - Puts the VOP's ID into its uclass platform data
++ * - Finds the display device or video bridge being referenced by @ep_node
++ * - Puts the VOP's ID into the display device's uclass platform data
+  * - Probes the device to set it up
+- * - Reads the EDID timing information
++ * - Reads the EDID timing information, or the timing of the panel behind
++ *     the bridge
+  * - Sets up the VOP clocks, etc. for the selected pixel clock and display mode
+  * - Enables the display (the display device handles this and will do different
+- *     things depending on the display type)
++ *     things depending on the display type), or attaches the bridge and sets
++ *     its backlight
+  * - Tells the uclass about the display resolution so that the console will
+  *     appear correctly
+  *
+@@ -249,10 +253,11 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	struct video_priv *uc_priv = dev_get_uclass_priv(dev);
+ 	int vop_id, remote_vop_id;
+ 	struct display_timing timing;
+-	struct udevice *disp;
++	struct udevice *disp = NULL, *bridge = NULL;
+ 	int ret;
+ 	u32 remote_phandle;
+ 	struct display_plat *disp_uc_plat;
++	struct video_bridge_plat *bridge_plat = NULL;
+ 	struct clk clk;
+ 	enum video_log2_bpp l2bpp;
+ 	ofnode remote;
+@@ -289,7 +294,8 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	 * The original code had 3 steps of "walking the parent", but
+ 	 * a much better (as in: less likely to break if the DTS
+ 	 * changes) way of doing this is to "find the enclosing device
+-	 * of UCLASS_DISPLAY".
++	 * of UCLASS_DISPLAY". An encoder can also be a video bridge with
++	 * a panel behind it (the Designware MIPI DSI host).
+ 	 */
+ 	while (ofnode_valid(remote)) {
+ 		remote = ofnode_get_parent(remote);
+@@ -299,9 +305,19 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 			return -EINVAL;
+ 		}
+ 
+-		uclass_find_device_by_ofnode(UCLASS_DISPLAY, remote, &disp);
+-		if (disp)
+-			break;
++		if (IS_ENABLED(CONFIG_DISPLAY)) {
++			uclass_find_device_by_ofnode(UCLASS_DISPLAY, remote,
++						     &disp);
++			if (disp)
++				break;
++		}
++
++		if (IS_ENABLED(CONFIG_VIDEO_BRIDGE)) {
++			uclass_find_device_by_ofnode(UCLASS_VIDEO_BRIDGE,
++						     remote, &bridge);
++			if (bridge)
++				break;
++		}
+ 	};
+ 	compat = ofnode_get_property(remote, "compatible", NULL);
+ 	if (!compat) {
+@@ -327,27 +343,53 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	}
+ 	debug("vop_id=%d\n", vop_id);
+ 
+-	disp_uc_plat = dev_get_uclass_plat(disp);
+-	debug("Found device '%s', disp_uc_priv=%p\n", disp->name, disp_uc_plat);
+-	if (display_in_use(disp)) {
+-		debug("   - device in use\n");
+-		return -EBUSY;
+-	}
++	if (disp) {
++		disp_uc_plat = dev_get_uclass_plat(disp);
++		debug("Found device '%s', disp_uc_priv=%p\n", disp->name,
++		      disp_uc_plat);
++		if (display_in_use(disp)) {
++			debug("   - device in use\n");
++			return -EBUSY;
++		}
+ 
+-	disp_uc_plat->source_id = remote_vop_id;
+-	disp_uc_plat->src_dev = dev;
++		disp_uc_plat->source_id = remote_vop_id;
++		disp_uc_plat->src_dev = dev;
+ 
+-	ret = device_probe(disp);
+-	if (ret) {
+-		debug("%s: device '%s' display won't probe (ret=%d)\n",
+-		      __func__, dev->name, ret);
+-		return ret;
+-	}
++		ret = device_probe(disp);
++		if (ret) {
++			debug("%s: device '%s' display won't probe (ret=%d)\n",
++			      __func__, dev->name, ret);
++			return ret;
++		}
+ 
+-	ret = display_read_timing(disp, &timing);
+-	if (ret) {
+-		debug("%s: Failed to read timings\n", __func__);
+-		return ret;
++		ret = display_read_timing(disp, &timing);
++		if (ret) {
++			debug("%s: Failed to read timings\n", __func__);
++			return ret;
++		}
++	} else {
++		bridge_plat = dev_get_uclass_plat(bridge);
++		debug("Found bridge '%s'\n", bridge->name);
++		if (bridge_plat->src_dev && bridge_plat->src_dev != dev) {
++			debug("   - bridge in use\n");
++			return -EBUSY;
++		}
++
++		bridge_plat->source_id = remote_vop_id;
++		bridge_plat->src_dev = dev;
++
++		ret = device_probe(bridge);
++		if (ret) {
++			debug("%s: bridge '%s' won't probe (ret=%d)\n",
++			      __func__, bridge->name, ret);
++			goto err;
++		}
++
++		ret = video_bridge_get_display_timing(bridge, &timing);
++		if (ret) {
++			debug("%s: Failed to read timings\n", __func__);
++			goto err;
++		}
+ 	}
+ 
+ 	ret = clk_get_by_index(dev, 1, &clk);
+@@ -355,7 +397,7 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 		ret = clk_set_rate(&clk, timing.pixelclock.typ);
+ 	if (IS_ERR_VALUE(ret)) {
+ 		debug("%s: Failed to set pixel clock: ret=%d\n", __func__, ret);
+-		return ret;
++		goto err;
+ 	}
+ 
+ 	/* Set bitwidth for vop display according to vop mode */
+@@ -379,15 +421,34 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	ret = reset_get_by_name(dev, "dclk", &dclk_rst);
+ 	if (ret) {
+ 		dev_err(dev, "failed to get dclk reset (ret=%d)\n", ret);
+-		return ret;
++		goto err;
+ 	}
+ 
+ 	rkvop_enable(dev, fbbase, 1 << l2bpp, &timing, &dclk_rst);
+ 
+-	ret = display_enable(disp, 1 << l2bpp, &timing);
+-	if (ret) {
+-		rk_vop_disable(dev);
+-		return ret;
++	/* the VOP scans out from here on: stop it again on failure */
++	if (disp) {
++		ret = display_enable(disp, 1 << l2bpp, &timing);
++		if (ret) {
++			rk_vop_disable(dev);
++			return ret;
++		}
++	} else {
++		ret = video_bridge_attach(bridge);
++		if (ret) {
++			dev_err(dev, "failed to attach bridge '%s' (ret=%d)\n",
++				bridge->name, ret);
++			rk_vop_disable(dev);
++			goto err;
++		}
++
++		ret = video_bridge_set_backlight(bridge, BACKLIGHT_DEFAULT);
++		if (ret) {
++			dev_err(dev, "failed to enable bridge '%s' (ret=%d)\n",
++				bridge->name, ret);
++			rk_vop_disable(dev);
++			goto err;
++		}
+ 	}
+ 
+ 	uc_priv->xsize = timing.hactive.typ;
+@@ -396,6 +457,12 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	debug("fb=%lx, size=%d %d\n", fbbase, uc_priv->xsize, uc_priv->ysize);
+ 
+ 	return 0;
++
++err:
++	if (bridge)
++		bridge_plat->src_dev = NULL;
++
++	return ret;
+ }
+ 
+ /* As long as Linux waits for the hold (rockchip_drm_vop.c) */

@@ -1,0 +1,1032 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:26:25 +0100
+Subject: [PATCH] MHO900: mho-start --own starts the board and takes a first
+ frame without a recording
+
+`oos-fpgad bringup --until first-frame` is OOS's own start of the
+acquisition board, run by hand on the bench: it prints every word it
+reads, takes ten frames of the probe compensation signal and leaves the
+board as it is, powered, whatever happened. Nothing hands its result to
+the screen, and nothing can run it at boot.
+
+`oos-fpgad mho-start --own` is that start for the screen. It takes the
+board's lock first, before any line is requested. Before anything is
+switched on: the hardware code (the straps, or --hw-code on the bench; 3
+only, the code whose front-end set-up and supply cycle are established),
+the first target's calibration files and cal_adc.hex, the clock table
+compared with the unit's, the boot's ID and a serial; with --yes the
+hand-over of an earlier start is deleted. Then bringup's own steps in
+bringup's order: the supplies, the clock, the FPGA, PCIe, the front
+ends, the reads of both ADCs, the ADC start with census 3 and its
+per-start criteria, printed one by one (adc_start::start_line), and its
+margin report (adc_start::margin_lines: each ADC's narrowest run at the
+applied taps with its line(s), and a data line under OOS's margin of 9
+taps as a WARNING line, unprefixed, not a failure), and the first target
+(first_frame::start, offset and level 0, sweep AUTO, no census 4). One
+Single is the self-test: AUTO triggers by itself, so a frame must be
+readable within the poll's limit whatever is on the input, of exactly
+the size asked for, and decode. Then the stop, the board's state handed
+over in RAM (handover::write) and the RESULT line that names it.
+
+Two checks are new. After PCIe the FPGA's thermal zone, which the kernel
+registers while xdma_chr is bound and the fan follows, must appear with
+a valid reading (whole millidegrees) within 5 s, be enabled and governed
+by step_wise, have the fan (pwm-fan) bound and a valid hot trip, and
+read below it (board::fpga_zone, check_fpga_zone); else the start stops,
+as an acquisition at boot must not run without the fan following the
+FPGA. And a failure after the supplies are on stops the acquisition if
+it was configured and switches the ADCs' and front ends' supplies off
+again in the stock low-power mode's order and wait (afe_power, then
+adc_power, each tried even if the other failed; the FPGA stays powered;
+bringup::power_down), and the RESULT line says where the start stopped
+and why. A supply that does not switch off is a failure that names it:
+power_down reports each failed write, and after a partial switch which
+supply is off and which is not, with the instruction to power the whole
+unit off. `--power-off --yes` does the switch alone, with the lock held,
+for a start that died without a RESULT line; it exits 0 only when both
+supplies switched off, else 1 with the reason in its RESULT line
+(without --yes it says what it would do and switches nothing).
+
+The report is quiet (bringup::QUIET), for a report kept in /oos, where
+oos-mho-report collects it for posting, so the steps print counts,
+verdicts and register addresses, but no word read from the ADCs, no tap,
+SYNC code, sample code or census word; the margin report's narrowest
+runs and warnings are its only training results. The bus sequence is
+bringup's. Sweep, offset and level are the first target's options of
+bringup; first_frame::start and the Scope operations are tested equal to
+run()'s Single and Run.
+
+The self-test also reads 0x4020 once, after the frame, and prints bits 7
+and 11, which the stock system's word shows following the sweep and no
+stock write sets: a bench record of whether they are the board's.
+
+Tests: the supplies switched off in the stock order after its wait, a
+failed switch not ending the other and said, a partial switch named as
+one (either line failing) and both failing; `--power-off --yes` exiting
+1 when a supply write fails (the second line or the first) and 0 when
+both switch, switching nothing without --yes or when the hand-over
+cannot be deleted; the FPGA zone without a reading, disabled, under
+another governor, without the fan, without a valid hot trip or at it
+refused; the front ends' words handed over per chip, CH4's from the
+application; the per-start criteria line; the margin report of one
+start, its warning only for a line under 9 taps.
+
+Behaviour: a new command, whose `--power-off --yes` exits 1 when a
+supply does not switch off; bringup's reports and bus sequence are
+unchanged. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-own-start.md |   5 +
+ fpgad/src/mho/bringup.rs     |  56 ++++--
+ fpgad/src/mho/mod.rs         |  17 +-
+ fpgad/src/mho/own.rs         | 379 +++++++++++++++++++++++++++++++++++
+ hal/src/mho/adc_start.rs     |  38 ++++
+ hal/src/mho/board.rs         | 129 +++++++++++-
+ hal/src/mho/bringup.rs       |  79 ++++++++
+ tools/pr-gate.sh             |   2 +-
+ 8 files changed, 682 insertions(+), 23 deletions(-)
+ create mode 100644 changelog.d/mho-own-start.md
+ create mode 100644 fpgad/src/mho/own.rs
+
+diff --git a/changelog.d/mho-own-start.md b/changelog.d/mho-own-start.md
+new file mode 100644
+index 00000000..e1bd12d6
+--- /dev/null
++++ b/changelog.d/mho-own-start.md
+@@ -0,0 +1,5 @@
++Added:
++
++- MHO900: `oos-fpgad mho-start --own` starts the acquisition board without a recording of the stock system, takes one
++  frame as a self-test and hands the board's state over for the screen; a failure after power-on switches the ADC and
++  front-end supplies off again ([MHO900](docs/mho.md)).
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index e3a9382d..40976fec 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -26,6 +26,17 @@ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
+ use std::time::{Duration, Instant};
+ 
++/// The quiet report of the start at boot (`mho-start --own`, for a report kept in /oos, where `oos-mho-report`
++/// collects it for posting): set, the steps print no word read from the ADCs, no tap, SYNC code or
++/// line run, and no census word; counts, pass or fail and the registers' addresses only (the own start adds its margin
++/// report: the narrowest run per ADC and the lines under the margin). The bus sequence is the
++/// same.
++pub(super) static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++fn quiet() -> bool {
++    QUIET.load(std::sync::atomic::Ordering::Relaxed)
++}
++
+ /// A named step of the bring-up, for a list run in order.
+ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ 
+@@ -318,7 +329,7 @@ fn restarts(n: usize, mut restart: impl FnMut(usize) -> Result<(), String>) -> O
+ 
+ /// The hardware code straps as they read (inputs only), printed, and the code they give (`bringup::strap_code`); None
+ /// when one of them could not be read.
+-fn straps() -> Option<u32> {
++pub(super) fn straps() -> Option<u32> {
+     let read: Vec<Result<bool, String>> = b::line::HD_CODE
+         .iter()
+         .map(|n| Line::input(n).and_then(|l| l.get()).map_err(|e| e.to_string()))
+@@ -416,7 +427,7 @@ impl Pll {
+ /// it register by register (counts and the registers whose difference is not documented, no values); for codes 1 and
+ /// 2 the unit's own table, as OOS's covers code 3 and up only. Any error (the unit's file missing, unreadable or
+ /// malformed, or a difference beyond the documented ones) stops the bring-up before anything is switched on.
+-fn clock_source(code: u32, given: Option<&str>, table: &str) -> Result<(Vec<u32>, String), String> {
++pub(super) fn clock_source(code: u32, given: Option<&str>, table: &str) -> Result<(Vec<u32>, String), String> {
+     use oos_hal::mho::lmk04826 as lmk;
+     if let Some(f) = given {
+         return Ok((super::clocktable::unit_table(f)?, format!("the table {} (given)", f)));
+@@ -596,7 +607,7 @@ pub(super) fn pcie() -> Result<(), String> {
+ /// The step fails when the meter never latched or reads a wrong ratio (`bringup::check_clock_meter`), after the reads,
+ /// which tell a silent bridge from a missing clock; or when no read came back valid. Before the ADC start
+ /// (`before_start`) every read must be valid (`adc_start::check_prerequisite`), and a failure says to power off.
+-fn adc(code: u32, before_start: bool) -> Result<(), String> {
++pub(super) fn adc(code: u32, before_start: bool) -> Result<(), String> {
+     let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
+     let meter = clock_meter(&mut bar, code);
+     let reads = read_both(&mut bar, "raw")?;
+@@ -632,7 +643,9 @@ fn read_both(bar: &mut impl oos_hal::dho::bus::Bus, label: &str) -> Result<Vec<(
+     for a in 0..2 {
+         let reads = read_regs(bar, a, b::ADC_READ_REGS)?;
+         let seen: Vec<String> = reads.iter().map(|&(r, w)| b::read_token(r, w)).collect();
+-        println!("bringup: ADC {} {}: {}", a, label, seen.join(" "));
++        if !quiet() {
++            println!("bringup: ADC {} {}: {}", a, label, seen.join(" "));
++        }
+         all.extend(reads);
+     }
+     println!("bringup: {} of {} reads valid", valid(&all), all.len());
+@@ -669,7 +682,7 @@ fn read_reg(bar: &mut impl oos_hal::dho::bus::Bus, adc: u32, reg: u32) -> Result
+ /// compared and the correction words written, a line per chip that passed (counts; the efuse words only with
+ /// `values`); then register 0 of each chip again, reported. The first chip that fails ends the step, before its
+ /// correction words, with no set-up write to the chips after it; every failed access ends with `bringup::POWER_OFF`.
+-fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<Vec<afe_init::Chip>, String> {
++pub(super) fn afe(bus: &mut impl afe_init::Bus, values: bool) -> Result<Vec<afe_init::Chip>, String> {
+     let before = statuses(bus).map_err(|e| format!("{}, before any set-up write; {}", e, b::POWER_OFF))?;
+     println!("bringup: front ends' register 0 before: {}", afe_init::status_line(&before, values));
+     println!(
+@@ -718,7 +731,7 @@ fn count(class: afe_init::Class) -> usize {
+ /// The unit's `cal_adc.hex` from the first of `dirs` where it passes its checks (the stock loader tries
+ /// `/rigol/data`, then `/rigol/data/default`), its mode-0 fields checked against their setters' ranges
+ /// (`adc_start::mode0`): the fields and where they came from. Err names each file and why it failed, never a value.
+-fn cal_adc(dirs: &[&str]) -> Result<(adc_start::Mode0, String), String> {
++pub(super) fn cal_adc(dirs: &[&str]) -> Result<(adc_start::Mode0, String), String> {
+     let file = calfiles::FILES.iter().find(|f| f.name == "cal_adc.hex").ok_or("no cal_adc.hex in calfiles::FILES")?;
+     let mut why = Vec::new();
+     for d in dirs {
+@@ -735,13 +748,13 @@ fn cal_adc(dirs: &[&str]) -> Result<(adc_start::Mode0, String), String> {
+ }
+ 
+ /// The ADC start's access to the FPGA: the register window, waits, a monotonic clock.
+-struct AdcIo {
++pub(super) struct AdcIo {
+     bar: oos_hal::dho::bus::Bar1,
+     t0: Instant,
+ }
+ 
+ impl AdcIo {
+-    fn open() -> Result<AdcIo, String> {
++    pub(super) fn open() -> Result<AdcIo, String> {
+         Ok(AdcIo { bar: crate::pcie::pcie_up(false).map_err(|e| e.to_string())?, t0: Instant::now() })
+     }
+ }
+@@ -769,7 +782,7 @@ impl adc_start::Io for AdcIo {
+ /// census 3 of both ADCs, compared with the words the start wrote (`adc_start::after_start`, counts and the registers
+ /// that differ, no words). A failure of the start ends the step with `bringup::POWER_OFF`; so does a census read not
+ /// valid. The start's summary goes to `starts` (also of a start that failed), for the S4 criteria.
+-fn adc_start_step(
++pub(super) fn adc_start_step(
+     io: &mut impl adc_start::Io,
+     m: &adc_start::Mode0,
+     values: bool,
+@@ -792,7 +805,8 @@ fn adc_start_step(
+         );
+     }
+     let (report, result) = adc_start::run_with(io, m, line_check_us);
+-    for l in adc_start::report_lines(&report, values) {
++    // quiet: the counts' line alone (the first)
++    for l in adc_start::report_lines(&report, values).into_iter().take(if quiet() { 1 } else { usize::MAX }) {
+         println!("bringup: {}", l);
+     }
+     if let Err(e) = result {
+@@ -924,7 +938,15 @@ impl<R: std::io::Read> std::io::Read for OneRead<R> {
+ /// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
+ /// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
+ /// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
+-fn first_frame_inputs(model: Option<&str>, dirs: &[&str]) -> Result<(ff::Cal, String), String> {
++pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str]) -> Result<(ff::Cal, String), String> {
++    first_frame_files(model, dirs).map(|(c, what, _, _)| (c, what))
++}
++
++/// `first_frame_inputs` with the model's name and the files read beside what it says.
++pub(super) fn first_frame_files(
++    model: Option<&str>,
++    dirs: &[&str],
++) -> Result<(ff::Cal, String, String, Vec<String>), String> {
+     let (name, mhz) = match model {
+         Some(m) => oos_hal::mho::target::MODEL_TABLE
+             .iter()
+@@ -972,15 +994,15 @@ fn first_frame_inputs(model: Option<&str>, dirs: &[&str]) -> Result<(ff::Cal, St
+         c.selection.bank,
+         c.selection.slot
+     );
+-    Ok((c, what))
++    Ok((c, what, name, from))
+ }
+ 
+ /// The first acquisition's access to the board: the ADC start's (register window, waits, clock), the front ends' bus,
+ /// CH4's three gear lines (held for the step), the card-to-host stream.
+-struct FirstIo {
+-    adc: AdcIo,
+-    afe: afe_init::GpioBus,
+-    gear: Option<[Line; 3]>,
++pub(super) struct FirstIo {
++    pub(super) adc: AdcIo,
++    pub(super) afe: afe_init::GpioBus,
++    pub(super) gear: Option<[Line; 3]>,
+ }
+ 
+ impl oos_hal::dho::bus::Bus for FirstIo {
+@@ -1366,7 +1388,7 @@ fn census_header(pass: u32, what: &str) {
+ /// Census `pass` as read: its `census <pass> ADC <n>: ...` lines, then Err when a read came back not valid or a
+ /// register is missing (`bringup::check_census`), else the count of reads and the live registers.
+ fn census_report(pass: u32, reads: &[b::CensusReads; 2]) -> Result<(), String> {
+-    for (a, r) in reads.iter().enumerate() {
++    for (a, r) in reads.iter().enumerate().filter(|_| !quiet()) {
+         for l in b::census_lines(pass, a as u32, r) {
+             println!("bringup: {}", l);
+         }
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index b0698b7a..b3a710d9 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -31,6 +31,14 @@
+ //!       bench A/B, each line `pre|post REG MASK VALUE [CHIP]` or `gear N`). Run on an MHO984 (hardware code 3)
+ //!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
+ //!
++//!   oos-fpgad mho-start --own [--hw-code N] [--model NAME] [--clock-table FILE] [--power-off] [--yes]
++//!       OOS's own start of the board, without a recording (`own`), for a start at boot and by hand. `bringup --until first-frame`'s steps
++//!       with the sweep AUTO and one frame, a check of the FPGA's thermal zone after PCIe, no census 4; then the
++//!       board's state handed over in RAM for the screen (`oos_hal::mho::handover`) and a RESULT line that names it. The
++//!       hardware code from the straps, 3 only. A failure after the supplies are on switches the ADCs' and front ends'
++//!       supplies off again; `--power-off` does only that (after a start that died). Its report holds no word read from
++//!       the ADCs, tap, code or efuse word. Not yet verified on hardware.
++//!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+ //!       the first acquisition, by hand (docs/mho.md, "First acquisition"): the bring-up, then the ADCs, the FPGA's
+@@ -62,6 +70,8 @@ mod bringup;
+ mod calfiles;
+ mod clocktable;
+ #[cfg(target_os = "linux")]
++mod own;
++#[cfg(target_os = "linux")]
+ mod start;
+ 
+ /// The board's lock (`oos_hal::mho::lock`) for `who`, held by the caller for its run; None after the refusal is
+@@ -141,8 +151,9 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         "help" | "--help" | "-h" => {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+-                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+-                 the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
++                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--yes]` OOS's own start of the board for the screen \
++                 (for a start at boot, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
++                 first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                  only. Nothing else drives {} hardware.",
+                 family, family
+@@ -162,7 +173,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         "clock-table" => std::process::exit(clocktable::run(args)),
+         "mho-start" => {
+             #[cfg(target_os = "linux")]
+-            std::process::exit(start::run(args));
++            std::process::exit(if args.iter().any(|a| a == "--own") { own::run(args) } else { start::run(args) });
+             #[cfg(not(target_os = "linux"))]
+             {
+                 let _ = args;
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+new file mode 100644
+index 00000000..66a9d90c
+--- /dev/null
++++ b/fpgad/src/mho/own.rs
+@@ -0,0 +1,379 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board, without a recording of the stock
++//! system, for a start at boot and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, offset and level 0, without census
++//! 4 and with one frame: the supplies, the clock (OOS's table, compared with the unit's first), the FPGA, PCIe, then a
++//! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads of
++//! both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is a
++//! WARNING line, not a failure), the first target (`first_frame::start`), one
++//! Single as a self-test (a frame readable within the limit, of the size asked for, decoded; no signal needed: AUTO
++//! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
++//! that names it, from which the screen can go on acquiring.
++//!
++//! It takes the board's lock first, before any line is requested. Before anything is switched on it checks: the
++//! hardware code (the straps; 3 only, the one code OOS's start covers), the calibration files, the clock table; then,
++//! with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
++//! there with a valid reading, enabled, governed by `step_wise`, with the fan bound and below its hot trip
++//! (`board::check_fpga_zone`). A failure after the supplies are on stops the acquisition if it was configured and
++//! switches the ADCs' and front ends' supplies off again in the stock low-power mode's order
++//! (`bringup::power_down`), the FPGA left powered; the RESULT line says where it stopped and why. `--power-off`
++//! switches those supplies off alone, with the lock held, for a start that died without a RESULT line. Its report is
++//! quiet (`bringup::QUIET`), for a report kept in /oos, where a report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
++//! or efuse word; the margin report's narrowest runs and warnings are its only training results. Not yet verified on
++//! hardware.
++
++use super::bringup as bu;
++use oos_hal::dho::bus::Bus;
++use oos_hal::dho::gpio::Line;
++use oos_hal::mho::{acq, adc_start, afe_init, board, bringup as b, calfiles, first_frame as ff, handover};
++use std::path::Path;
++use std::time::{Duration, Instant};
++
++/// How long the FPGA's thermal zone may take to appear with a valid reading after PCIe, and the wait between looks.
++const ZONE_LIMIT_MS: u64 = 5000;
++const ZONE_POLL_MS: u64 = 100;
++
++/// The first target's setting at boot: offset 0, level 0, sweep AUTO.
++pub(super) const SETTINGS: ff::Settings = ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto };
++
++/// What the start needs, read and checked before anything is switched on.
++struct Inputs {
++    code: u32,
++    image: &'static str,
++    words: Vec<u32>,
++    source: String,
++    cal: ff::Cal,
++    files: Vec<String>,
++    model: String,
++    mode0: adc_start::Mode0,
++    boot: String,
++    serial: u64,
++}
++
++pub(super) fn run(args: &[String]) -> i32 {
++    bu::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
++    println!(
++        "mho-start --own: OOS's own start of the acquisition board, without a recording: CH4 at 1 MOhm, DC, 50 mV/div, \
++         200 us/div, 10k points, edge trigger on CH4 at 0 V, sweep AUTO"
++    );
++    // the board's lock before the first line is requested (the straps), held for the run
++    let Some(_lock) = super::take_board("oos-fpgad mho-start --own", "RESULT: refused") else { return 2 };
++    if args.iter().any(|a| a == "--power-off") {
++        return power_off(args, || super::forget_handover("RESULT: refused"), supplies_off);
++    }
++    let inputs = match inputs(args) {
++        Ok(i) => i,
++        Err(e) => {
++            println!("RESULT: refused: {}; nothing switched on", e);
++            return 2;
++        }
++    };
++    if !args.iter().any(|a| a == "--yes") {
++        println!(
++            "mho-start --own: this switches on the acquisition board's supplies, writes its clock chip, FPGA, front ends \
++             and ADCs, configures the first target, takes one frame as a self-test and hands the board's state over in \
++             RAM (volatile: all of it is gone at power-off); a failure after the supplies are on switches the ADCs' and \
++             front ends' supplies off again. Run again with --yes to go on."
++        );
++        return 0;
++    }
++    if !super::forget_handover("RESULT: refused") {
++        return 2;
++    }
++    let mut powered = false;
++    let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
++    match start(&inputs, &mut powered, &mut configured) {
++        Ok(()) => {
++            println!("{}", handover::result_line(inputs.serial));
++            0
++        }
++        Err((step, e)) => {
++            let off = if powered {
++                if let Some((mut scope, mut io)) = configured.take() {
++                    scope.stop(&mut io);
++                    println!("mho-start: the acquisition stopped");
++                }
++                supplies_off().unwrap_or_else(|e| e)
++            } else {
++                "nothing was switched on".into()
++            };
++            println!("RESULT: the own start stopped at {}: {}; {}", step, e, off);
++            1
++        }
++    }
++}
++
++/// The ADCs' and front ends' supplies switched off as the stock low-power mode switches them (`bringup::power_down`),
++/// the FPGA's left on: what the RESULT line says about it, Err when a supply did not switch.
++fn supplies_off() -> Result<String, String> {
++    b::power_down(
++        &mut |n, on| {
++            let l = Line::output(n, on).map_err(|e| format!("{}: {}", n, e))?;
++            drop(l); // the line keeps its level
++            println!("mho-start: {} = {}", n, on as u8);
++            Ok(())
++        },
++        &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
++    )
++}
++
++/// `--power-off` (with the lock held): the ADCs' and front ends' supplies switched off, after a start that ended without a RESULT line (the process died): nothing else is written, no acquisition is stopped (the
++/// shadows a stop is composed from died with the start). Without `--yes` it says what it would do. With it, after the
++/// hand-over is deleted (`forget`), it switches (`off`) and exits 0 only when every supply switched off, else 1 with the
++/// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
++fn power_off(args: &[String], forget: impl FnOnce() -> bool, off: impl FnOnce() -> Result<String, String>) -> i32 {
++    if !args.iter().any(|a| a == "--yes") {
++        println!("mho-start --own --power-off: switches the ADCs' and front ends' supplies off; run again with --yes");
++        return 0;
++    }
++    if !forget() {
++        return 2;
++    }
++    match off() {
++        Ok(said) => {
++            println!("RESULT: the own start's supplies: {}", said);
++            0
++        }
++        Err(e) => {
++            println!("RESULT: the own start's supplies: {}", e);
++            1
++        }
++    }
++}
++
++/// The inputs from the options and the unit, each checked: the hardware code (`--hw-code` for a bench run, else the
++/// straps'; the front ends' set-up and the supply cycle must both take it), the calibration files of the first target
++/// and `cal_adc.hex`, the clock table, the boot's ID and a new serial.
++fn inputs(args: &[String]) -> Result<Inputs, String> {
++    let given = match super::opt(args, "--hw-code") {
++        Some(c) => Some(c.parse::<u32>().map_err(|_| "--hw-code takes a number")?),
++        None => None,
++    };
++    let straps = bu::straps();
++    let code = given.or(straps).ok_or("the hardware-code straps could not be read")?;
++    afe_init::check_code(code, straps)?;
++    b::check_cycle_code(code, straps)?;
++    let (Some(table), Some(image)) = (b::clock_table(code), acq::fpga_image(code)) else {
++        return Err(format!("no clock table or FPGA image for hardware code {}", code));
++    };
++    let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
++    let (cal, from, model, mut files) = bu::first_frame_files(super::opt(args, "--model"), &dirs)?;
++    println!("mho-start: the first target's calibration: {}", from);
++    let (mode0, adc_from) = bu::cal_adc(&dirs)?;
++    println!("mho-start: {}: passed, its mode-0 fields within their setters' ranges", adc_from);
++    let (words, source) = bu::clock_source(code, super::opt(args, "--clock-table"), table)?;
++    files.push(adc_from);
++    Ok(Inputs {
++        code,
++        image,
++        words,
++        source,
++        cal,
++        files,
++        model,
++        mode0,
++        boot: handover::boot_id()?,
++        serial: handover::new_serial()?,
++    })
++}
++
++/// The steps in order, each announced; the first that fails ends them with its name and reason. `powered` is set once
++/// the supplies are switched on, `configured` holds the first target's shadows and the board's access once it is
++/// configured (so that a failure can stop the acquisition first).
++fn start(
++    i: &Inputs,
++    powered: &mut bool,
++    configured: &mut Option<(ff::Scope, bu::FirstIo)>,
++) -> Result<(), (&'static str, String)> {
++    let step = |name: &'static str| {
++        println!("---- {}", name);
++        move |e: String| (name, e)
++    };
++    let e = step("power");
++    *powered = true;
++    bu::power(&[b::line::ADC_POWER, b::line::AFE_POWER]).map_err(e)?;
++    let e = step("clock");
++    bu::clock(&i.words, &i.source).map_err(e)?;
++    let e = step("fpga");
++    bu::power(&[b::line::FPGA_POWER]).and_then(|_| bu::fpga(i.image)).map_err(e)?;
++    let e = step("pcie");
++    bu::pcie().map_err(e)?;
++    let e = step("fpga-zone");
++    println!("mho-start: {}", wait_zone().map_err(e)?);
++    let e = step("afe");
++    let chips = bu::afe(&mut afe_init::GpioBus::open().map_err(&e)?, false).map_err(e)?;
++    let e = step("adc");
++    bu::adc(i.code, true).map_err(e)?;
++    let e = step("adc-start");
++    let (mut starts, mut started) = (Vec::new(), None);
++    let mut adc_io = bu::AdcIo::open().map_err(&e)?;
++    let r = bu::adc_start_step(&mut adc_io, &i.mode0, false, 0, &mut starts, &mut started);
++    if let Some(s) = starts.last() {
++        println!("mho-start: {}", adc_start::start_line(s));
++        // the margin report; its warnings unprefixed, for the caller to pass on
++        for l in adc_start::margin_lines(s) {
++            if l.starts_with("WARNING:") {
++                println!("{}", l);
++            } else {
++                println!("mho-start: {}", l);
++            }
++        }
++    }
++    r.map_err(&e)?;
++    let (mut shadows, mut fpga) = started.ok_or("the ADC start left no state".to_string()).map_err(e)?;
++    let e = step("first-target");
++    let ch4 = chips.get(ff::CHANNEL).map(|c| c.words).ok_or("CH4 was not set up".to_string()).map_err(&e)?;
++    let mut io = bu::FirstIo {
++        adc: bu::AdcIo::open().map_err(&e)?,
++        afe: afe_init::GpioBus::open().map_err(&e)?,
++        gear: None,
++    };
++    let afe = ff::afe_shadows(&ch4);
++    let (report, res) =
++        ff::start(&mut io, &i.cal, &SETTINGS, &mut shadows, &mut fpga, &afe, &ff::Overrides::default(), false);
++    for l in ff::report_lines(&report, false) {
++        println!("mho-start: {}", l);
++    }
++    let (scope, view) = res.map_err(&e)?;
++    let configured = configured.insert((scope, io));
++    let e = step("self-test");
++    let (scope, io) = (&mut configured.0, &mut configured.1);
++    let (frames, us) = self_test(scope, io, &view).map_err(&e)?;
++    let status = io.rd(ff::spu::SCU_MASK);
++    scope.stop(io);
++    println!(
++        "mho-start: self-test frame: {} of 1 readable {} ms after the arm, {} bytes, decoded; the acquisition stopped",
++        frames.len(),
++        us / 1000,
++        ff::frame_bytes(view.points, ff::LANES)
++    );
++    println!(
++        "mho-start: 0x4020 with the sweep AUTO reads bit 7 {} and bit 11 {} (read back following the sweep under stock; \
++         never written)",
++        (status & ff::spu::SWEEP_STATUS_AUTO != 0) as u8,
++        (status & ff::spu::SWEEP_STATUS_NORMAL != 0) as u8
++    );
++    let e = step("hand-over");
++    let w = report.wpu.ok_or("no waveform gain".to_string()).map_err(&e)?;
++    let state = handover::State {
++        boot: i.boot.clone(),
++        serial: i.serial,
++        hw_code: i.code,
++        model: i.model.clone(),
++        selector: i.cal.selection.selector,
++        cal: i.files.clone(),
++        settings: SETTINGS,
++        gain: w.effective,
++        scope: *scope,
++        adc: shadows,
++        afe: afe_words(&chips, &report.afe_ch4),
++        gear: [None, None, None, Some(ff::GEAR_HIZ[1])],
++        taken: None,
++    };
++    handover::write(Path::new(handover::STATE), &state).map_err(e)?;
++    println!("mho-start: the board's state handed over in {} (RAM, root's alone)", handover::STATE);
++    Ok(())
++}
++
++/// The front ends' words of `handover::AFE_REGS`, CH1 first: each chip's after its set-up (`afe_init::shadows_after`
++/// of its efuse words), CH4's after the first target's application (`ch4`).
++fn afe_words(chips: &[afe_init::Chip], ch4: &[(u8, u16)]) -> [[u16; 26]; 4] {
++    std::array::from_fn(|c| {
++        let set: Vec<(u8, u16)> = if c == ff::CHANNEL {
++            ch4.to_vec()
++        } else {
++            chips.get(c).map(|x| afe_init::shadows_after(&x.words)).unwrap_or_default()
++        };
++        handover::AFE_REGS.map(|r| set.iter().find(|x| x.0 == r).map_or(0, |x| x.1))
++    })
++}
++
++/// One Single from frame 0 on the configured first target: the capture, the poll (AUTO triggers within its timeout,
++/// so a frame must come within the poll's limit whatever the input), the read of exactly one frame of the view's points.
++fn self_test(scope: &mut ff::Scope, io: &mut bu::FirstIo, v: &ff::View) -> Result<(Vec<ff::Frame>, u64), String> {
++    scope.capture(io, 0, 1);
++    let (n, us) = scope.poll(io, 0, 1)?;
++    let frames = scope.read(io, 0, n, v.points)?;
++    if frames.len() != 1 || frames[0].codes.len() != v.points as usize {
++        return Err(format!("the Single gave {} frame(s), not one of {} points", frames.len(), v.points));
++    }
++    Ok((frames, us))
++}
++
++/// The FPGA's thermal zone, looked at every `ZONE_POLL_MS` until it has a reading or `ZONE_LIMIT_MS` passed, then
++/// checked (`board::check_fpga_zone`): the start goes on only when the fan follows the FPGA.
++fn wait_zone() -> Result<String, String> {
++    let dir = Path::new("/sys/class/thermal");
++    let t = Instant::now();
++    loop {
++        let z = board::fpga_zone(dir);
++        let reading = matches!(z, board::FpgaZone::Reading { .. });
++        if reading || t.elapsed() >= Duration::from_millis(ZONE_LIMIT_MS) {
++            return board::check_fpga_zone(&z).map_err(|e| format!("{} within {} s of PCIe", e, ZONE_LIMIT_MS / 1000));
++        }
++        std::thread::sleep(Duration::from_millis(ZONE_POLL_MS));
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Break it catches: `--power-off --yes` exiting 0 when a supply write failed, or 1 when both switched; a switch
++    // without `--yes` or after the hand-over could not be deleted.
++    #[test]
++    fn the_power_off_fails_when_a_supply_did_not_switch() {
++        let yes = ["--power-off".to_string(), "--yes".to_string()];
++        let run = |args: &[String], forget: bool, bad: Option<&'static str>| {
++            let tried = std::cell::RefCell::new(Vec::new());
++            let code = power_off(
++                args,
++                || forget,
++                || {
++                    b::power_down(
++                        &mut |n, _| {
++                            tried.borrow_mut().push(n.to_string());
++                            if Some(n) == bad {
++                                Err(format!("{}: write failed", n))
++                            } else {
++                                Ok(())
++                            }
++                        },
++                        &mut |_| {},
++                    )
++                },
++            );
++            (code, tried.into_inner().join(" "))
++        };
++        let both = "afe_power adc_power".to_string();
++        assert_eq!(run(&yes, true, None), (0, both.clone()));
++        assert_eq!(run(&yes, true, Some(b::line::ADC_POWER)), (1, both.clone()), "the second line failing");
++        assert_eq!(run(&yes, true, Some(b::line::AFE_POWER)), (1, both), "the first line failing");
++        assert_eq!(run(&yes[..1], true, None), (0, String::new()), "without --yes nothing is switched");
++        assert_eq!(run(&yes, false, None), (2, String::new()), "a hand-over that stays: nothing is switched");
++    }
++
++    // Break it catches: a front end's words taken from another chip, CH4's set-up words instead of the application's,
++    // a register missing.
++    #[test]
++    fn the_front_ends_words_are_handed_over_per_chip() {
++        let chips: Vec<afe_init::Chip> = (0..4)
++            .map(|c| afe_init::Chip {
++                chip: c,
++                words: [c as u16 + 1; 6],
++                status_rest: 0,
++                writes: 0,
++                reads: 0,
++            })
++            .collect();
++        let ch4: Vec<(u8, u16)> = handover::AFE_REGS.iter().map(|&r| (r, 0x4000 | r as u16)).collect();
++        let w = afe_words(&chips, &ch4);
++        assert_eq!(w[3], handover::AFE_REGS.map(|r| 0x4000 | r as u16));
++        for c in 0..3 {
++            let after = afe_init::shadows_after(&chips[c].words);
++            assert_eq!(w[c].to_vec(), handover::AFE_REGS.map(|r| after.iter().find(|x| x.0 == r).unwrap().1).to_vec());
++        }
++        assert_ne!(w[0], w[1]);
++    }
++}
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index 02085164..6f30d228 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -1725,6 +1725,24 @@ pub fn narrowest_lines(runs: &[usize; LINES]) -> Vec<usize> {
+     (0..LINES).filter(|&i| runs[i] == min).collect()
+ }
+ 
++/// The margin report of start `s` (`datalines::MARGIN_RUN`): one line with the narrowest run of each ADC and its
++/// line(s), then a warning per ADC with lines under the margin.
++pub fn margin_lines(s: &Summary) -> Vec<String> {
++    let per: Vec<String> = (0..UNITS)
++        .map(|u| match s.narrowest[u] {
++            Some(n) => format!("ADC {} {} taps on line(s) {}", u, n, lines_text(&s.narrowest_lines[u])),
++            None => format!("ADC {} no taps", u),
++        })
++        .collect();
++    let mut out = vec![format!(
++        "margin (OOS's report): narrowest run at the applied taps {}; stock accepts a line by its match at the \
++         reference positions",
++        per.join(", ")
++    )];
++    out.extend((0..UNITS).filter_map(|u| dl::margin_warning(u, &s.thin[u])));
++    out
++}
++
+ /// Lines by index for the log: `17` or `3+17`.
+ pub fn lines_text(lines: &[usize]) -> String {
+     let v: Vec<String> = lines.iter().map(usize::to_string).collect();
+@@ -1752,6 +1770,13 @@ pub fn start_ok(s: &Summary) -> Result<(), String> {
+     }
+ }
+ 
++/// Each criterion of a single start named met or UNMET for start `s`, as one line.
++pub fn start_line(s: &Summary) -> String {
++    let parts: Vec<String> =
++        CHECKS.iter().map(|(n, ok)| format!("{}: {}", n, if ok(s) { "met" } else { "UNMET" })).collect();
++    format!("the start's criteria: {}", parts.join("; "))
++}
++
+ /// The S4 criteria over `starts` (the first start, then each restart): one line naming each criterion met or unmet,
+ /// with the count of starts that met it, and whether every criterion checked here is met. The comparison of census 3
+ /// with the stock system's own `:CALibration:ADC:REG?` is the owner's, under stock, and is named as not checked here.
+@@ -2688,6 +2713,7 @@ mod tests {
+         // a line under OOS's margin is reported and warned of, never a failure: stock accepts a line by its match
+         let mut narrow = good.clone();
+         narrow.narrowest[1] = Some(8);
++        narrow.narrowest_lines[1] = vec![7, 12];
+         narrow.thin[1] = vec![(7, 8), (12, 8)];
+         let mut v = vec![good.clone(); 11];
+         v[4] = narrow;
+@@ -2695,9 +2721,21 @@ mod tests {
+         assert!(ok && line.contains("margin: narrowest run ADC 0 12 taps, ADC 1 8 taps"), "{}", line);
+         assert!(start_ok(&v[4]).is_ok());
+         assert!(start_ok(&good).is_ok());
++        let m = margin_lines(&v[4]).join("\n");
++        assert!(m.contains("ADC 1 8 taps on line(s) 7+12"), "{}", m);
++        assert!(
++            m.contains("WARNING: ADC 1 data line(s) 7 (8 taps), 12 (8 taps)") && m.contains("not a failure"),
++            "{}",
++            m
++        );
++        assert!(!margin_lines(&good).join("\n").contains("WARNING"));
+         let w = spread_lines(&v).join("\n");
+         assert!(w.contains("WARNING: ADC 1 data line(s) 7+12 under OOS's margin of 9 taps in 1 of 11 starts"), "{}", w);
+         assert!(!spread_lines(std::slice::from_ref(&good)).join("\n").contains("WARNING"));
++        assert!(!start_line(&good).contains("UNMET") && start_line(&good).contains("census 3 valid: met"));
++        assert!(
++            start_line(&v[4]).contains("every line passes at its applied tap: met") && !start_line(&v[4]).contains("9")
++        );
+         let mut other = good.clone();
+         other.selections[1][0][1] = 4;
+         assert!(criteria(&[other.clone()]).0.contains("both core alignments agree: UNMET (0 of 1"));
+diff --git a/hal/src/mho/board.rs b/hal/src/mho/board.rs
+index 9a8995c1..1ac3164a 100644
+--- a/hal/src/mho/board.rs
++++ b/hal/src/mho/board.rs
+@@ -1,8 +1,8 @@
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-//! What the UI takes from the MHO900 without touching its acquisition board: the volts-per-division steps and the
+-//! SoC's temperatures.
++//! What the UI takes from the MHO900 without touching its acquisition board: the volts-per-division steps, the SoC's
++//! temperatures, and the FPGA's thermal zone that an acquisition start checks.
+ 
+ use std::path::Path;
+ 
+@@ -41,6 +41,80 @@ pub fn thermal_zones(dir: &Path) -> Vec<(String, f32)> {
+     v.into_iter().map(|(_, n, t)| (n, t)).collect()
+ }
+ 
++/// The FPGA's thermal zone: the kernel registers it while `xdma_chr` is bound (its sensor is the FPGA's XADC through
++/// the register window), and the fan follows it with the CPU's and GPU's.
++pub const FPGA_ZONE: &str = "fpga-thermal";
++
++/// What the FPGA's zone under `dir` (`/sys/class/thermal`) shows: not there, there without a valid reading yet (the
++/// driver answers no temperature until its first valid reading), or a reading in degC (whole millidegrees) with whether
++/// the zone is enabled, its governor, its `hot` trip in degC when it has a valid one, and whether the fan (the
++/// `pwm-fan` cooling device) is bound to it.
++#[derive(Clone, Debug, PartialEq)]
++pub enum FpgaZone {
++    Absent,
++    NoReading,
++    Reading { celsius: f32, enabled: bool, policy: String, hot: Option<f32>, fan: bool },
++}
++
++/// The fan's cooling device type, which the FPGA's zone must be bound to.
++pub const FAN_DEVICE: &str = "pwm-fan";
++/// The governor that drives the fan from the zone's active trips.
++pub const GOVERNOR: &str = "step_wise";
++
++/// The FPGA's zone under `dir` (`FPGA_ZONE`, the first of that type).
++pub fn fpga_zone(dir: &Path) -> FpgaZone {
++    let mut zones: Vec<(u32, std::path::PathBuf)> = std::fs::read_dir(dir)
++        .into_iter()
++        .flatten()
++        .flatten()
++        .filter_map(|e| {
++            let n: u32 = e.file_name().to_str()?.strip_prefix("thermal_zone")?.parse().ok()?;
++            let ty = std::fs::read_to_string(e.path().join("type")).ok()?;
++            (ty.trim() == FPGA_ZONE).then(|| (n, e.path()))
++        })
++        .collect();
++    zones.sort();
++    let Some((_, z)) = zones.first() else { return FpgaZone::Absent };
++    let read = |f: &str| std::fs::read_to_string(z.join(f)).ok().map(|t| t.trim().to_string());
++    let milli = |f: &str| read(f).and_then(|t| t.parse::<i64>().ok()).map(|m| m as f32 / 1000.0);
++    let Some(celsius) = milli("temp") else { return FpgaZone::NoReading };
++    let hot = (0..16).find_map(|k| {
++        (read(&format!("trip_point_{}_type", k))? == "hot").then(|| milli(&format!("trip_point_{}_temp", k))).flatten()
++    });
++    let fan = (0..64).any(|k| read(&format!("cdev{}/type", k)).as_deref() == Some(FAN_DEVICE));
++    FpgaZone::Reading {
++        celsius,
++        enabled: read("mode").as_deref() == Some("enabled"),
++        policy: read("policy").unwrap_or_default(),
++        hot,
++        fan,
++    }
++}
++
++/// Whether an acquisition may start, or go on, with the FPGA's zone `z`: a reading, the zone enabled and governed by
++/// `GOVERNOR`, the fan bound to it, a valid `hot` trip and the reading below it. Err says what is missing.
++pub fn check_fpga_zone(z: &FpgaZone) -> Result<String, String> {
++    match z {
++        FpgaZone::Absent => Err(format!("no thermal zone {}: the fan would not follow the FPGA", FPGA_ZONE)),
++        FpgaZone::NoReading => Err(format!("the zone {} has no valid reading", FPGA_ZONE)),
++        FpgaZone::Reading { enabled: false, .. } => Err(format!("the zone {} is not enabled", FPGA_ZONE)),
++        FpgaZone::Reading { policy, .. } if policy != GOVERNOR => {
++            Err(format!("the zone {} is not governed by {} (its policy: {:?})", FPGA_ZONE, GOVERNOR, policy))
++        }
++        FpgaZone::Reading { fan: false, .. } => {
++            Err(format!("the fan ({}) is not bound to the zone {}", FAN_DEVICE, FPGA_ZONE))
++        }
++        FpgaZone::Reading { hot: None, .. } => Err(format!("the zone {} has no valid hot trip", FPGA_ZONE)),
++        FpgaZone::Reading { celsius, hot: Some(h), .. } if celsius >= h => {
++            Err(format!("the FPGA reads {:.1} degC, at or above the zone's hot trip of {:.1} degC", celsius, h))
++        }
++        FpgaZone::Reading { celsius, hot: Some(h), .. } => Ok(format!(
++            "FPGA zone present: {} {:.1} degC, enabled, {}, the fan bound, hot trip {:.1} degC",
++            FPGA_ZONE, celsius, GOVERNOR, h
++        )),
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -54,6 +128,57 @@ mod tests {
+         assert!(v.contains(&2_000_000) && v.contains(&5_000_000));
+     }
+ 
++    // Break it catches: another zone taken for the FPGA's, a zone without a reading, disabled, under another governor,
++    // without the fan or without a valid hot trip accepted, a start at or above the hot trip let through, a reading
++    // that is not whole millidegrees taken.
++    #[test]
++    fn the_fpga_zone_is_found_and_checked() {
++        let d = std::env::temp_dir().join(format!("oos-mho-fz-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        assert_eq!(fpga_zone(&d), FpgaZone::Absent);
++        let put = |n: &str, f: &str, v: &str| {
++            std::fs::create_dir_all(d.join(n)).unwrap();
++            std::fs::write(d.join(n).join(f), v).unwrap();
++        };
++        put("thermal_zone0", "type", "cpu-thermal\n");
++        put("thermal_zone0", "temp", "50000\n");
++        assert_eq!(fpga_zone(&d), FpgaZone::Absent);
++        put("thermal_zone3", "type", "fpga-thermal\n");
++        assert_eq!(fpga_zone(&d), FpgaZone::NoReading, "no temp file: no valid reading yet");
++        put("thermal_zone3", "temp", "nan\n");
++        assert_eq!(fpga_zone(&d), FpgaZone::NoReading, "not whole millidegrees");
++        put("thermal_zone3", "temp", "55250\n");
++        put("thermal_zone3", "mode", "enabled\n");
++        put("thermal_zone3", "policy", "step_wise\n");
++        put("thermal_zone3", "trip_point_0_type", "active\n");
++        put("thermal_zone3", "trip_point_0_temp", "64000\n");
++        put("thermal_zone3", "trip_point_1_type", "hot\n");
++        assert!(check_fpga_zone(&fpga_zone(&d)).unwrap_err().contains("fan"), "no fan bound");
++        put("cooling_device0", "type", "pwm-fan\n");
++        std::os::unix::fs::symlink(d.join("cooling_device0"), d.join("thermal_zone3/cdev0")).unwrap();
++        assert!(
++            check_fpga_zone(&fpga_zone(&d)).unwrap_err().contains("no valid hot trip"),
++            "a hot trip without its temp"
++        );
++        put("thermal_zone3", "trip_point_1_temp", "75000\n");
++        let z = fpga_zone(&d);
++        let want =
++            FpgaZone::Reading { celsius: 55.25, enabled: true, policy: "step_wise".into(), hot: Some(75.0), fan: true };
++        assert_eq!(z, want);
++        assert!(check_fpga_zone(&z).unwrap().contains("55.2 degC, enabled, step_wise, the fan bound, hot trip 75.0"));
++        put("thermal_zone3", "temp", "75000\n");
++        assert!(check_fpga_zone(&fpga_zone(&d)).unwrap_err().contains("hot trip of 75.0"));
++        put("thermal_zone3", "temp", "55000\n");
++        put("thermal_zone3", "policy", "user_space\n");
++        assert!(check_fpga_zone(&fpga_zone(&d)).unwrap_err().contains("not governed by step_wise"));
++        put("thermal_zone3", "mode", "disabled\n");
++        assert!(check_fpga_zone(&fpga_zone(&d)).unwrap_err().contains("not enabled"));
++        assert!(check_fpga_zone(&FpgaZone::Absent).unwrap_err().contains("would not follow"));
++        assert!(check_fpga_zone(&FpgaZone::NoReading).unwrap_err().contains("no valid reading"));
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++
+     #[test]
+     fn the_thermal_zones_are_read_in_order() {
+         let d = std::env::temp_dir().join(format!("oos-mho-tz-{}", std::process::id()));
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index 4c1fbdbe..98311ee9 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -346,6 +346,43 @@ pub const CYCLE_CLOCK_MS: u64 = 100;
+ /// nothing in OOS clears what a cut-off sequence left in a chip.
+ pub const POWER_OFF: &str = "power the unit off before anything else";
+ 
++/// The ADCs' and front ends' supplies switched off after a failure or without an owner of the board, as the stock
++/// low-power mode switches them: its wait after the stop (`CYCLE_IDLE_MS`), then `CYCLE_OFF` in order, each tried even
++/// when one before failed (`set(line, false)`); the FPGA's supply stays on (a configured FPGA powered off under a bound
++/// PCIe endpoint is a hazard of its own). What a RESULT line says about it: Ok when every supply switched, else Err
++/// with each failure, and for a partial switch which supply is off and which is not (`PARTIAL_POWER`).
++pub fn power_down(
++    set: &mut impl FnMut(&str, bool) -> Result<(), String>,
++    sleep: &mut impl FnMut(u64),
++) -> Result<String, String> {
++    sleep(CYCLE_IDLE_MS);
++    let (mut off, mut on, mut failed) = (Vec::new(), Vec::new(), Vec::new());
++    for n in CYCLE_OFF {
++        match set(n, false) {
++            Ok(()) => off.push(n),
++            Err(e) => {
++                on.push(n);
++                failed.push(e);
++            }
++        }
++    }
++    if failed.is_empty() {
++        Ok("the ADC and front-end supplies are switched off again, as the stock low-power mode switches them (the FPGA \
++            stays powered)"
++            .into())
++    } else if off.is_empty() {
++        Err(format!("switching the supplies off failed ({}): {}", failed.join("; "), POWER_OFF))
++    } else {
++        Err(format!(
++            "switching the supplies off failed ({}): {} off, {} not: {}",
++            failed.join("; "),
++            off.join(", "),
++            on.join(", "),
++            PARTIAL_POWER
++        ))
++    }
++}
++
+ /// What the bring-up says when one supply switched and the next did not: the board is half powered, which the stock
+ /// system never leaves it in, and nothing in OOS can tell what that does to it.
+ pub const PARTIAL_POWER: &str = "a supply did not switch after another had switched: power the whole unit off now";
+@@ -705,6 +742,48 @@ pub fn compare_census(first: &[CensusReads; 2], second: &[CensusReads; 2]) -> Re
+ mod tests {
+     use super::*;
+ 
++    // Break it catches: the supplies switched off in another order than the stock low-power mode's, without its
++    // wait first, the FPGA's supply switched, a failed switch ending the others, a failure not said or taken for a
++    // success, a partial switch not named as one.
++    #[test]
++    fn the_supplies_go_off_in_the_stock_order() {
++        let log = std::cell::RefCell::new(Vec::new());
++        let said = power_down(
++            &mut |n, on| {
++                log.borrow_mut().push(format!("{}={}", n, on as u8));
++                Ok(())
++            },
++            &mut |ms| log.borrow_mut().push(format!("sleep {}", ms)),
++        )
++        .unwrap();
++        assert_eq!(*log.borrow(), ["sleep 100", "afe_power=0", "adc_power=0"]);
++        assert!(said.contains("switched off again") && said.contains("FPGA stays powered"));
++        let failing = |bad: &'static [&'static str]| {
++            let mut tried = Vec::new();
++            let said = power_down(
++                &mut |n, _| {
++                    tried.push(n.to_string());
++                    if bad.contains(&n) {
++                        Err(format!("{}: busy", n))
++                    } else {
++                        Ok(())
++                    }
++                },
++                &mut |_| {},
++            );
++            assert_eq!(tried, ["afe_power", "adc_power"], "each tried whatever failed before");
++            said.unwrap_err()
++        };
++        let said = failing(&[line::ADC_POWER]);
++        assert!(said.contains("adc_power: busy") && said.contains("afe_power off, adc_power not"), "{}", said);
++        assert!(said.contains(PARTIAL_POWER), "{}", said);
++        let said = failing(&[line::AFE_POWER]);
++        assert!(said.contains("afe_power: busy") && said.contains("adc_power off, afe_power not"), "{}", said);
++        let said = failing(&[line::AFE_POWER, line::ADC_POWER]);
++        assert!(said.contains("afe_power: busy; adc_power: busy") && said.contains(POWER_OFF), "{}", said);
++        assert!(!said.contains(PARTIAL_POWER), "{}", said);
++    }
++
+     #[test]
+     fn the_clock_table_is_read_word_by_word() {
+         assert_eq!(parse_clock_table("R0 0x000090\n\nR2 0x000200\r\nR352 0x016003\n"), Ok(vec![0x90, 0x200, 0x16003]));
+diff --git a/tools/pr-gate.sh b/tools/pr-gate.sh
+index 18c7cbcb..13d613fa 100755
+--- a/tools/pr-gate.sh
++++ b/tools/pr-gate.sh
+@@ -44,7 +44,7 @@ hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|fpgad/|boot/
+ # what only a run on a unit proves even for a refactoring (ADR 0042): how the scope starts and updates, and what runs
+ # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
+ live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/dho/boot/|fpgad/build\.rs$|'
+-live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|calfiles|clocktable)|"
++live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|own|calfiles|clocktable)|"
+ live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|"
+ live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
+ # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop

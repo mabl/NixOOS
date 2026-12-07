@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Thu, 3 Dec 2026 21:50:43 +0100
+Subject: [PATCH] Tests: the DHCP lease test runs mv from PATH, not /bin
+
+test_concurrent_interfaces_publish_separate_atomic_leases puts a fake
+mv in front of PATH that waits, then runs the real one as /bin/mv. A
+system without /bin/mv (NixOS, or a build sandbox with only /bin/sh)
+failed the test with "/bin/mv: not found" although the script under
+test was right. The fake now runs the mv that PATH named when the test
+started, before the fakes were put in front of it.
+
+Behaviour: none (tests only).
+---
+ tools/tests/test_udhcpc_dns.py | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/tools/tests/test_udhcpc_dns.py b/tools/tests/test_udhcpc_dns.py
+index 6a52b9f1..1764a705 100644
+--- a/tools/tests/test_udhcpc_dns.py
++++ b/tools/tests/test_udhcpc_dns.py
+@@ -2,6 +2,8 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ """DHCP DNS lease lifecycle with fake network commands; no network or privileged paths are used."""
+ import os
++import shlex
++import shutil
+ import subprocess
+ import tempfile
+ import unittest
+@@ -71,7 +73,9 @@ class DhcpDns(unittest.TestCase):
+         self.assertEqual(self.resolv.read_text(), "nameserver 192.0.2.53\nnameserver 2001:db8::53\n")
+ 
+     def test_concurrent_interfaces_publish_separate_atomic_leases(self):
+-        self.command("mv", 'echo ready\nread -r proceed\nexec /bin/mv "$@"\n')
++        # the real mv, wherever the system has it (PATH as the test started, before the fakes)
++        mv = shlex.quote(shutil.which("mv"))
++        self.command("mv", f'echo ready\nread -r proceed\nexec {mv} "$@"\n')
+         processes = [self.start("bound", iface, dns) for iface, dns in
+                      (("eth0", "192.0.2.53"), ("wlan0", "192.0.2.54"))]
+         try:

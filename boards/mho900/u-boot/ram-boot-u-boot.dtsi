@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * U-Boot additions of the RAM-only U-Boot (oos.uboot.ramOnly; nix run .#ram-boot): the card's, but SPL's boot order
+ * names no device. board_boot_order() (arch/arm/mach-rockchip/spl-boot-order.c) puts the RAM device first when the
+ * boot ROM reports a USB boot, so the stages the ROM took over USB are the only ones SPL loads; a missing or bad FIT
+ * fails every boot device and SPL hangs (hang(); the trace variant resets instead) rather than reading the card.
+ * Started from a card, which this U-Boot never is, an empty order would fall back to spl_boot_device().
+ */
+
+#include "rk3399-rigol-mho900-card-u-boot.dtsi"
+
+/ {
+	chosen {
+		u-boot,spl-boot-order;
+	};
+};

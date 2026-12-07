@@ -1,0 +1,943 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:35:38 +0100
+Subject: [PATCH] Update: a boot card of our own with U-Boot
+
+A card that is not the stock card: TF-A and U-Boot instead of the stock
+loader, and a GPT. The image's board file says OOS_BOOT_BACKEND=uboot.
+
+- The GPT partitions oos-image and oos-rollback lie on the regions of
+  recovery and the rollback slot, so installs and rollbacks write where
+  they did; check_layout checks the GPT instead of the PARM table. The
+  primary GPT is checked as a whole, since it alone stands between a
+  write and a card the update does not know (a damaged, half-written or
+  truncated card, another card): header and entry array CRC32s, the
+  entry array before the usable sectors and those on the card, every
+  used entry within them, oos-image and oos-rollback named once each,
+  at their start and at least the region's size, and no other entry
+  overlapping them. The header's LBAs are the card's word, so their sums
+  are checked: an entry array whose end does not fit in 64 bits is
+  refused like any other malformed header, never wrapped. Anything else
+  is refused before a write.
+- There is no boot magic: U-Boot always starts oos-image, so arming and
+  disarming do nothing.
+- U-Boot counts starts in the partition oos-boot and starts the rollback
+  image after three that never reached rcS; oos-oneshot ends the count
+  where it put the stock magic back before. It writes the whole sector
+  ("OOSB", count 0, zeros), syncs it, drops it from the cache and reads
+  it back; only a reset that read back is logged as done, anything else
+  is logged as START COUNT NOT RESET and exits 1, since a lost reset lets
+  U-Boot roll a good image back.
+- /oos and /rigol are the GPT partitions oosdata and rigol. oos-part
+  finds a partition by its name, but only on the boot card (mmcblk0 on
+  OOS_CARD_CONTROLLER), only when no other partition there has the name,
+  and only where the card's layout puts it (OOS_GPT_PARTS in the board
+  file, written by the image build); anything else is refused, as a
+  write or mount on a partition found by a name alone could land on
+  another card or on data. The kernel probes the SD host alongside the
+  start of rcS, so oos-part waits up to 10 s for mmcblk0 and its
+  partitions, as oos-oneshot waits for the stock card.
+- The image build makes oosdata's file system, so oos-mount-data never
+  formats a card of our own: without a file system the partition is left
+  as it is and /oos stays unmounted. The stock card's first-use format
+  only proves its 16 MiB empty, which is no proof for a larger partition.
+
+tools/tests/test_oos_part.py runs oos-part, oos-mount-data and
+oos-oneshot's reset on a made-up sysfs (OOS_SYS, OOS_DEVDIR, OOS_BIN),
+with failed and lost writes of the count and a card that comes late.
+tools/tests/test_card_wait.py runs the stock card's branch of
+oos-mount-data.
+
+The hal update tests make GPT cards in the test card file as sgdisk
+writes them, CRCs included: both image partitions on the image regions
+(also larger ones) pass, and an unused entry with an image partition's
+name is not counted. Refused, each with one property of a good table
+changed: a missing, moved or short image partition, a bad header or
+entry array CRC, an image partition named twice, an entry overlapping an
+image partition (also the two images each other), an entry outside the
+usable sectors, and a card too small for its table; a malformed header
+(the entry array's LBA near 2^64, also one that would wrap to LBA 2, an
+entry array and usable range beyond the card, zero entries, a zero entry
+or header size, an empty card) is refused with its reason, without a
+panic; also the stock layout under the U-Boot backend and a GPT-only
+card under the stock backend.
+
+Behaviour: unchanged on the stock card. A card of our own whose GPT
+header puts the entry array's end past 2^64 is refused like any other
+malformed one.
+---
+ hal/src/update/card.rs               | 163 ++++++++++++++-
+ hal/src/update/tests.rs              | 180 ++++++++++++++++
+ rootfs/initramfs/bin/oos-mount-data  |  19 +-
+ rootfs/initramfs/bin/oos-mount-rigol |   8 +
+ rootfs/initramfs/bin/oos-oneshot     |  18 ++
+ rootfs/initramfs/bin/oos-part        |  49 +++++
+ tools/tests/test_card_wait.py        |   3 +-
+ tools/tests/test_oos_part.py         | 298 +++++++++++++++++++++++++++
+ 8 files changed, 730 insertions(+), 8 deletions(-)
+ create mode 100755 rootfs/initramfs/bin/oos-part
+ create mode 100644 tools/tests/test_oos_part.py
+
+diff --git a/hal/src/update/card.rs b/hal/src/update/card.rs
+index 9150a104..66651cbd 100644
+--- a/hal/src/update/card.rs
++++ b/hal/src/update/card.rs
+@@ -15,6 +15,12 @@
+ //! Every write goes through `write_checked`: named byte ranges, a fresh stock-layout check, sync, cache eviction
+ //! and readback. `write_image` pads images to whole sectors; boot selection writes exactly four bytes through
+ //! Linux's buffered block device. Host raw readers use `boot/cardio.py` with whole-sector read-modify-write.
++//!
++//! A card of our own with U-Boot (`Backend::Uboot`, the image's board file says `OOS_BOOT_BACKEND=uboot`) has a GPT
++//! instead of the stock partition table, and `write_checked` checks the GPT in place of the stock layout. Its
++//! partitions `oos-image` and `oos-rollback` lie where `recovery` and the rollback slot lie on the stock card, so the
++//! regions above stay; there is no boot magic: U-Boot always starts `oos-image` and falls back to `oos-rollback` by
++//! itself.
+ 
+ mod identity;
+ 
+@@ -53,6 +59,42 @@ pub fn check_range(area: &str, offset: u64, len: usize) -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// How the card is started.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Backend {
++    /// the stock Rockchip loader: the stock partition table, `recovery`, the boot magic in `boot`
++    StockRecovery,
++    /// our own U-Boot: a GPT with `oos-image` and `oos-rollback`, no boot magic
++    Uboot,
++}
++
++impl Backend {
++    /// From the board file of the running image (`OOS_BOOT_BACKEND`; $OOS_BOARD_FILE or /etc/oos-board); the stock
++    /// loader when the file or the key is missing.
++    pub fn of_board_file() -> Backend {
++        let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
++        let text = std::fs::read_to_string(path).unwrap_or_default();
++        Backend::parse(&text)
++    }
++
++    pub fn parse(board_file: &str) -> Backend {
++        let v = board_file
++            .lines()
++            .filter_map(|l| l.trim().strip_prefix("OOS_BOOT_BACKEND="))
++            .next_back()
++            .map(|v| v.trim().trim_matches('"'));
++        if v == Some("uboot") {
++            Backend::Uboot
++        } else {
++            Backend::StockRecovery
++        }
++    }
++}
++
++/// The GPT partitions of a card of our own, and the regions they must cover.
++pub const GPT_IMAGE: &str = "oos-image";
++pub const GPT_ROLLBACK: &str = "oos-rollback";
++
+ /// The places of the card OOS writes images to.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub enum Region {
+@@ -181,6 +223,7 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
+ pub struct Card {
+     f: File,
+     write: bool,
++    pub backend: Backend,
+     /// tests: the next write of this region stops half way, as in a power cut
+     #[cfg(test)]
+     pub cut: Option<Region>,
+@@ -193,6 +236,7 @@ impl Card {
+         Ok(Card {
+             f,
+             write,
++            backend: Backend::of_board_file(),
+             #[cfg(test)]
+             cut: None,
+         })
+@@ -210,8 +254,117 @@ impl Card {
+         Ok(b)
+     }
+ 
+-    /// The stock partition table, required before every raw write.
++    /// The partition table, required before every raw write: the stock one, or on a card of our own the GPT with
++    /// `oos-image` and `oos-rollback` exactly on the two image regions.
+     pub fn check_layout(&mut self) -> Result<(), String> {
++        match self.backend {
++            Backend::StockRecovery => self.check_parm(),
++            Backend::Uboot => self.check_gpt(),
++        }
++    }
++
++    /// The primary GPT, checked as a whole (a damaged, half-written or truncated card, or one of another layout, is
++    /// refused): header and entry array CRCs, the entry array before the usable range, the usable range on the card,
++    /// every used partition inside it, `oos-image` and `oos-rollback` once each, on the image regions and overlapped
++    /// by no other partition.
++    fn check_gpt(&mut self) -> Result<(), String> {
++        let refuse = |what: String| Err(format!("{}: not a sound GPT card of this build, nothing written", what));
++        let hdr = self.read(1, 512).map_err(|e| format!("cannot read the GPT header: {}", e))?;
++        if &hdr[..8] != b"EFI PART" {
++            return Err("no GPT on the card: not a card of this build, nothing written".into());
++        }
++        let u64_at = |b: &[u8], o: usize| u64::from_le_bytes(crate::bytes_at(b, o));
++        let u32_at = |b: &[u8], o: usize| u32::from_le_bytes(crate::bytes_at(b, o));
++        let hsize = u32_at(&hdr, 12) as usize;
++        if !(92..=512).contains(&hsize) {
++            return refuse(format!("GPT header size {}", hsize));
++        }
++        let mut h = hdr[..hsize].to_vec();
++        h[16..20].fill(0);
++        if crate::crc32(&h) != u32_at(&hdr, 16) {
++            return refuse("GPT header CRC mismatch".into());
++        }
++        let (my_lba, first_usable, last_usable) = (u64_at(&hdr, 24), u64_at(&hdr, 40), u64_at(&hdr, 48));
++        let (entries_lba, n, size) = (u64_at(&hdr, 72), u32_at(&hdr, 80) as usize, u32_at(&hdr, 84) as usize);
++        if my_lba != 1 {
++            return refuse(format!("GPT header says it lies at LBA {}", my_lba));
++        }
++        if !(128..=4096).contains(&size) || !size.is_power_of_two() || n == 0 || n > 1024 {
++            return refuse(format!("GPT with {} entries of {} bytes", n, size));
++        }
++        // the header's fields are the card's, not ours: an entry LBA near the end of the u64 range must not wrap
++        let Some(table_end) = entries_lba.checked_add(((n * size) as u64).div_ceil(SECTOR)) else {
++            return refuse(format!("GPT entries at LBA {}: past the end of any card", entries_lba));
++        };
++        if entries_lba < 2 || table_end > first_usable || first_usable > last_usable {
++            return refuse(format!(
++                "GPT entries at LBA {}..{}, usable LBA {}..{}",
++                entries_lba, table_end, first_usable, last_usable
++            ));
++        }
++        let sectors =
++            self.f.seek(SeekFrom::End(0)).map_err(|e| format!("cannot find the card's size: {}", e))? / SECTOR;
++        if last_usable >= sectors {
++            return refuse(format!(
++                "the card has {} sectors, its GPT uses up to LBA {} (a card too small, or a truncated image)",
++                sectors, last_usable
++            ));
++        }
++        let table = self.read(entries_lba, n * size).map_err(|e| format!("cannot read the GPT entries: {}", e))?;
++        if crate::crc32(&table) != u32_at(&hdr, 88) {
++            return refuse("GPT entry array CRC mismatch".into());
++        }
++        // the used entries (type GUID not zero): name, first and last sector
++        let mut parts = Vec::new();
++        for e in table.chunks(size).filter(|e| e[..16].iter().any(|&b| b != 0)) {
++            let name: String = char::decode_utf16(
++                e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0),
++            )
++            .map(|c| c.unwrap_or('?'))
++            .collect();
++            let (start, end) = (u64_at(e, 32), u64_at(e, 40));
++            if start > end || start < first_usable || end > last_usable {
++                return refuse(format!(
++                    "GPT partition {} is sectors {}..{}, outside the usable LBA {}..{}",
++                    name, start, end, first_usable, last_usable
++                ));
++            }
++            parts.push((name, start, end));
++        }
++        let mut images = Vec::new();
++        for (want, lba) in [(GPT_IMAGE, RECOVERY_LBA), (GPT_ROLLBACK, SLOT_LBA)] {
++            let mut it = parts.iter().enumerate().filter(|(_, p)| p.0 == want);
++            let Some((i, &(_, start, end))) = it.next() else {
++                return Err(format!(
++                    "GPT without {} and {}: not a card of this build, nothing written",
++                    GPT_IMAGE, GPT_ROLLBACK
++                ));
++            };
++            if it.next().is_some() {
++                return refuse(format!("GPT with more than one partition {}", want));
++            }
++            if start != lba || end + 1 < lba + IMAGE_SECTORS {
++                return Err(format!(
++                    "GPT partition {} is sectors {}..{}, not {} + {}: nothing written",
++                    want, start, end, lba, IMAGE_SECTORS
++                ));
++            }
++            images.push((i, want, start, end));
++        }
++        for &(i, want, start, end) in &images {
++            for (j, (name, s, e)) in parts.iter().enumerate() {
++                if j != i && *s <= end && start <= *e {
++                    return refuse(format!(
++                        "GPT partition {} (sectors {}..{}) overlaps {} (sectors {}..{})",
++                        name, s, e, want, start, end
++                    ));
++                }
++            }
++        }
++        Ok(())
++    }
++
++    fn check_parm(&mut self) -> Result<(), String> {
+         let raw = self.read(PARM_LBA, 1024).map_err(|e| format!("cannot read the PARM block: {}", e))?;
+         let text: String = raw.iter().filter(|&&c| c != 0).map(|&c| (c as char).to_ascii_lowercase()).collect();
+         if !text.starts_with("parm") {
+@@ -314,8 +467,11 @@ impl Card {
+     }
+ 
+     /// Select OOS for the next power-on (`KRNL` -> `OOSK` at the start of `boot`, like `oos-boot-oos-again`).
+-    /// Ok(false) when it already was `OOSK`.
++    /// Ok(false) when it already was `OOSK`, and always on a card of our own, which has only OOS.
+     pub fn arm_oos(&mut self) -> Result<bool, String> {
++        if self.backend == Backend::Uboot {
++            return Ok(false);
++        }
+         self.set_magic(b"OOSK", b"KRNL")
+     }
+ 
+@@ -323,6 +479,9 @@ impl Card {
+     /// Before `recovery` is written: a power cut in the write then starts the intact stock image in `boot`. With `OOSK`
+     /// the loader would refuse the half-written `recovery` and go on to `backup`, which may be empty (Rockusb).
+     pub fn disarm_oos(&mut self) -> Result<bool, String> {
++        if self.backend == Backend::Uboot {
++            return Ok(false);
++        }
+         self.set_magic(b"KRNL", b"OOSK")
+     }
+ 
+diff --git a/hal/src/update/tests.rs b/hal/src/update/tests.rs
+index d57a0151..dd8ce98a 100644
+--- a/hal/src/update/tests.rs
++++ b/hal/src/update/tests.rs
+@@ -1139,4 +1139,184 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
+     other.try_lock().expect("the save finished and the caller released the lock");
+ }
+ 
++/// A GPT as `sgdisk` writes it for a card of our own (header at LBA 1, 128 entries of 128 bytes from LBA 2, usable
++/// from LBA 34 to 34 sectors before the end of the test card) with these partitions (name, start, size), CRCs set.
++struct Gpt {
++    hdr: Vec<u8>,
++    table: Vec<u8>,
++}
++
++impl Gpt {
++    fn new(parts: &[(&str, u64, u64)]) -> Gpt {
++        let mut hdr = vec![0u8; 92];
++        hdr[..8].copy_from_slice(b"EFI PART");
++        hdr[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
++        hdr[12..16].copy_from_slice(&92u32.to_le_bytes());
++        let last = OOSDATA_LBA + 0x8000 - 1;
++        for (o, v) in [(24, 1), (32, last), (40, 34), (48, last - 33), (72, 2)] {
++            hdr[o..o + 8].copy_from_slice(&v.to_le_bytes());
++        }
++        hdr[80..84].copy_from_slice(&128u32.to_le_bytes());
++        hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
++        let mut table = vec![0u8; 128 * 128];
++        for (i, (n, start, size)) in parts.iter().enumerate() {
++            let e = &mut table[i * 128..(i + 1) * 128];
++            e[..16].copy_from_slice(&[1; 16]);
++            e[32..40].copy_from_slice(&start.to_le_bytes());
++            e[40..48].copy_from_slice(&(start + size - 1).to_le_bytes());
++            for (j, c) in n.encode_utf16().enumerate() {
++                e[56 + 2 * j..58 + 2 * j].copy_from_slice(&c.to_le_bytes());
++            }
++        }
++        let mut g = Gpt { hdr, table };
++        g.seal();
++        g
++    }
++    /// Entry array CRC, then header CRC.
++    fn seal(&mut self) {
++        let a = crate::crc32(&self.table);
++        self.hdr[88..92].copy_from_slice(&a.to_le_bytes());
++        self.hdr[16..20].fill(0);
++        let h = crate::crc32(&self.hdr);
++        self.hdr[16..20].copy_from_slice(&h.to_le_bytes());
++    }
++    fn card(&self, name: &str) -> Fake {
++        let fk = Fake::new(name, None);
++        fk.poke(1, &self.hdr);
++        fk.poke(2, &self.table);
++        fk
++    }
++}
++
++fn gpt_card(name: &str, parts: &[(&str, u64, u64)]) -> Fake {
++    Gpt::new(parts).card(name)
++}
++
++fn uboot_layout(fk: &Fake) -> Result<(), String> {
++    let mut c = fk.card();
++    c.backend = Backend::Uboot;
++    c.check_layout()
++}
++
++const GOOD: [(&str, u64, u64); 4] = [
++    ("loader1", 64, 8000),
++    (GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS),
++    (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS),
++    ("oosdata", OOSDATA_LBA, 0x4000),
++];
++
++#[test]
++fn a_card_of_our_own_needs_both_image_partitions_on_the_image_regions() {
++    assert_eq!(uboot_layout(&gpt_card("gpt-good", &GOOD)), Ok(()));
++    // larger partitions are fine: the regions lie inside them
++    let larger = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS + 8), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS + 8)];
++    assert_eq!(uboot_layout(&gpt_card("gpt-larger", &larger)), Ok(()));
++
++    let missing = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS)];
++    assert!(uboot_layout(&gpt_card("gpt-missing", &missing)).unwrap_err().contains("GPT without"));
++    let moved = [(GPT_IMAGE, RECOVERY_LBA + 2048, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)];
++    assert!(uboot_layout(&gpt_card("gpt-moved", &moved)).unwrap_err().contains("nothing written"));
++    let short = [(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS - 1)];
++    assert!(uboot_layout(&gpt_card("gpt-short", &short)).unwrap_err().contains("nothing written"));
++}
++
++/// The good table with one property changed at a time: each is refused.
++#[test]
++fn a_card_of_our_own_needs_a_sound_gpt() {
++    let refused = |fk: &Fake, what: &str| {
++        let e = uboot_layout(fk).unwrap_err();
++        assert!(e.contains(what) && e.contains("nothing written"), "{}: {}", what, e);
++    };
++    let mut g = Gpt::new(&GOOD);
++    g.hdr[16] ^= 1;
++    refused(&g.card("gpt-hdr-crc"), "header CRC");
++    let mut g = Gpt::new(&GOOD);
++    g.hdr[48] ^= 1;
++    refused(&g.card("gpt-hdr-field"), "header CRC");
++    let mut g = Gpt::new(&GOOD);
++    g.table[40] ^= 1;
++    refused(&g.card("gpt-array-crc"), "entry array CRC");
++
++    let mut dup = GOOD.to_vec();
++    dup.push((GPT_IMAGE, OOSDATA_LBA + 0x4000, 0x1000));
++    refused(&gpt_card("gpt-dup", &dup), "more than one partition oos-image");
++    let mut over = GOOD.to_vec();
++    over[3] = ("oosdata", SLOT_LBA + IMAGE_SECTORS - 8, 0x4000);
++    refused(&gpt_card("gpt-overlap", &over), "overlaps oos-rollback");
++    let mut over = GOOD.to_vec();
++    over[1] = (GPT_IMAGE, RECOVERY_LBA, SLOT_LBA - RECOVERY_LBA + 1);
++    refused(&gpt_card("gpt-overlap-images", &over), "overlaps");
++    let mut outside = GOOD.to_vec();
++    outside[0] = ("loader1", 16, 8000);
++    refused(&gpt_card("gpt-outside", &outside), "outside the usable");
++
++    // a card too small for the table (a truncated image): the end of the rollback region is still on it
++    let fk = gpt_card("gpt-small", &GOOD);
++    std::fs::OpenOptions::new().write(true).open(fk.dir.join("card")).unwrap().set_len(OOSDATA_LBA * SECTOR).unwrap();
++    refused(&fk, "a card too small");
++
++    // an unused entry (type zero) is not a partition, whatever its name
++    let mut g = Gpt::new(&GOOD);
++    g.table[4 * 128 + 56..4 * 128 + 56 + 18].copy_from_slice(&utf16le(GPT_IMAGE));
++    g.seal();
++    assert_eq!(uboot_layout(&g.card("gpt-unused")), Ok(()));
++}
++
++/// Header fields from the card are refused without arithmetic that panics or wraps: an entry LBA near the end of the
++/// u64 range, an entry array beyond the card, zero sizes.
++#[test]
++fn a_malformed_gpt_header_is_refused_not_wrapped() {
++    let refused = |fk: &Fake, what: &str| {
++        let e = uboot_layout(fk).unwrap_err();
++        assert!(e.contains(what) && e.contains("nothing written"), "{}: {}", what, e);
++    };
++    let with = |fields: &[(usize, u64)]| {
++        let mut g = Gpt::new(&GOOD);
++        for &(o, v) in fields {
++            g.hdr[o..o + 8].copy_from_slice(&v.to_le_bytes());
++        }
++        g.seal();
++        g
++    };
++    // 128 entries of 128 bytes are 32 sectors: these LBAs wrap past zero, the second to LBA 2 itself
++    refused(&with(&[(72, u64::MAX)]).card("gpt-lba-max"), "past the end of any card");
++    refused(&with(&[(72, u64::MAX - 29)]).card("gpt-lba-wrap"), "past the end of any card");
++    // the last LBA whose array end fits: refused by the range check, not as an overflow
++    let e = uboot_layout(&with(&[(72, u64::MAX - 32)]).card("gpt-lba-top")).unwrap_err();
++    assert!(e.contains("usable LBA") && !e.contains("past the end of any card"), "{}", e);
++    // an entry array beyond the card, the usable range after it: the card is too small for it
++    let past = OOSDATA_LBA + 0x8000 + 2;
++    refused(&with(&[(72, past), (40, past + 32), (48, past + 0x1000)]).card("gpt-lba-past"), "a card too small");
++    refused(&with(&[(40, u64::MAX - 1), (48, u64::MAX)]).card("gpt-usable-max"), "a card too small");
++
++    let mut g = Gpt::new(&GOOD);
++    g.hdr[80..84].fill(0);
++    g.seal();
++    refused(&g.card("gpt-no-entries"), "GPT with 0 entries");
++    let mut g = Gpt::new(&GOOD);
++    g.hdr[84..88].fill(0);
++    g.seal();
++    refused(&g.card("gpt-entry-size-0"), "entries of 0 bytes");
++    let mut g = Gpt::new(&GOOD);
++    g.hdr[12..16].fill(0);
++    g.seal();
++    refused(&g.card("gpt-header-size-0"), "GPT header size 0");
++    let fk = gpt_card("gpt-empty", &GOOD);
++    std::fs::OpenOptions::new().write(true).open(fk.dir.join("card")).unwrap().set_len(0).unwrap();
++    assert!(uboot_layout(&fk).unwrap_err().contains("cannot read the GPT header"));
++}
++
++fn utf16le(n: &str) -> Vec<u8> {
++    n.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
++}
++
++#[test]
++fn the_stock_card_is_not_a_card_of_our_own() {
++    // the U-Boot backend refuses the stock layout (no GPT), and the stock backend a card with a GPT only
++    assert!(uboot_layout(&Fake::new("gpt-stock", None)).unwrap_err().contains("no GPT"));
++    let fk = gpt_card("gpt-only", &[(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)]);
++    fk.poke(PARM_LBA, &[0u8; 1024]);
++    assert!(fk.card().check_layout().is_err());
++}
++
+ mod staged;
+diff --git a/rootfs/initramfs/bin/oos-mount-data b/rootfs/initramfs/bin/oos-mount-data
+index 1c7870e2..637281df 100755
+--- a/rootfs/initramfs/bin/oos-mount-data
++++ b/rootfs/initramfs/bin/oos-mount-data
+@@ -7,16 +7,25 @@
+ # PARM table stays untouched: only the OOS kernel sees the area, as mmcblk0p1 from `blkdevparts=` in the DTB bootargs,
+ # so the kernel keeps every write inside these 16 MiB.
+ # First use: formatted (ext2, label "oosdata") only when the whole area is still zero; anything else is left alone.
++# A card of our own with U-Boot (OOS_BOOT_BACKEND=uboot): the GPT partition `oosdata` (oos-part: on the boot card, the
++# only one of the name, where the card's layout puts it). The image build makes its file system, so it is never
++# formatted here: without one /oos stays unmounted, and the card is left as it is. OOS_BIN (and oos-part's OOS_SYS,
++# OOS_DEVDIR): other roots for a test on the host.
+ . "${OOS_BOARD_FILE:-/etc/oos-board}"
+-P=/dev/mmcblk0p1
+-S=/sys/class/block/mmcblk0p1
+ grep -q ' /oos ' /proc/mounts && exit 0
+-for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
+-[ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
+-[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
++if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
++	P=$("${OOS_BIN:-/bin}/oos-part" oosdata) || { echo "oos-mount-data: no usable GPT partition oosdata, not touching the card"; exit 1; }
++else
++	P=/dev/mmcblk0p1
++	S=/sys/class/block/mmcblk0p1
++	for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
++	[ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
++	[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
++fi
+ # ext2/3/4 superblock at +1024, magic 0xef53 at +56 of it
+ magic=$(dd if=$P bs=512 skip=2 count=1 2>/dev/null | od -An -tx1 -j56 -N2 | tr -d ' ')
+ if [ "$magic" != 53ef ]; then
++	[ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ] && { echo "oos-mount-data: $P holds no ext2 file system (the card image has one), not formatting it"; exit 1; }
+ 	# a failed read must not look like an empty area: it adds non-zero bytes to the count
+ 	nonzero=$( { dd if=$P bs=65536 count=256 2>/dev/null || echo read-error; } | tr -d '\000' | wc -c)
+ 	[ "$nonzero" = 0 ] || { echo "oos-mount-data: $P is neither ext2 nor empty ($nonzero non-zero bytes, or a read error), not touching it"; exit 1; }
+diff --git a/rootfs/initramfs/bin/oos-mount-rigol b/rootfs/initramfs/bin/oos-mount-rigol
+index 04d7c14c..081cd761 100755
+--- a/rootfs/initramfs/bin/oos-mount-rigol
++++ b/rootfs/initramfs/bin/oos-mount-rigol
+@@ -9,6 +9,14 @@
+ LBA=$OOS_RIGOL_LBA
+ DEV=${1:-/dev/mmcblk0}
+ grep -q ' /rigol ' /proc/mounts && { echo "/rigol already mounted"; exit 0; }
++# a card of our own: the unit's stock `rigol` partition was copied into the GPT partition `rigol`
++if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
++	P=$(/bin/oos-part rigol) || { echo "oos-mount-rigol: no usable GPT partition rigol, not mounting"; exit 1; }
++	mkdir -p /rigol
++	mount -t ext4 -o ro,noload "$P" /rigol || { echo "oos-mount-rigol: $P holds no ext4 file system (no unit data copied?)"; exit 1; }
++	ls /rigol/data/cal_*.hex 2>/dev/null || echo "oos-mount-rigol: mounted, but no cal_*.hex in /rigol/data"
++	exit 0
++fi
+ # ext4 superblock at +1024, magic 0xef53 at +56 of it
+ magic=$(dd if=$DEV bs=512 skip=$((LBA + 2)) count=1 2>/dev/null | od -An -tx1 -j56 -N2 | tr -d ' ')
+ label=$(dd if=$DEV bs=512 skip=$((LBA + 2)) count=1 2>/dev/null | dd bs=1 skip=120 count=5 2>/dev/null)
+diff --git a/rootfs/initramfs/bin/oos-oneshot b/rootfs/initramfs/bin/oos-oneshot
+index 16fa13ba..551f90e3 100755
+--- a/rootfs/initramfs/bin/oos-oneshot
++++ b/rootfs/initramfs/bin/oos-oneshot
+@@ -5,6 +5,24 @@
+ # Legacy misc commands are left alone: they are not used for normal power-on selection.
+ dev=${OOS_DEV:-/dev/mmcblk0}
+ log=${OOS_LOG:-/dev/kmsg}
++# A card of our own with U-Boot has no stock system to go back to. U-Boot counts the starts in the first sector of
++# the partition `oos-boot` ("OOSB" and a 32-bit count) and starts the rollback image after three that never got here;
++# reaching rcS ends the count. A start that hangs after this point is the update's trial to judge (oos-update).
++# The sector is written whole (magic, count 0, zeros), synced, dropped from the cache and read back: a reset that
++# did not reach the card would let U-Boot roll back a good image, so only a verified one is reported as done.
++# The board file names the backend; read here, before the stock card's disarm, which leaves such a card alone.
++[ ! -r "${OOS_BOARD_FILE:-/etc/oos-board}" ] || . "${OOS_BOARD_FILE:-/etc/oos-board}"
++if [ "${OOS_BOOT_BACKEND:-stock-recovery}" = uboot ]; then
++	part=$("${OOS_BIN:-/bin}/oos-part" oos-boot 2>>$log) || { echo "oos-oneshot: no usable oos-boot partition, start count not reset" > $log; exit 1; }
++	printf 'OOSB' | dd of="$part" bs=512 count=1 conv=sync,notrunc,fsync 2>/dev/null \
++		|| { echo "oos-oneshot: START COUNT NOT RESET (write to $part failed)" > $log; exit 1; }
++	[ ! -b "$part" ] || blockdev --flushbufs "$part" 2>/dev/null \
++		|| { echo "oos-oneshot: START COUNT NOT RESET (the cached sector of $part cannot be dropped)" > $log; exit 1; }
++	{ printf 'OOSB'; head -c 508 /dev/zero; } | cmp -s -n 512 - "$part" \
++		|| { echo "oos-oneshot: START COUNT NOT RESET (read-back of $part differs)" > $log; exit 1; }
++	echo "oos-oneshot: start count reset (read back)" > $log
++	exit 0
++fi
+ for i in $(seq 1 50); do { [ -b "$dev" ] || [ -f "$dev" ]; } && break; sleep 0.2; done
+ { [ -b "$dev" ] || [ -f "$dev" ]; } || { echo "oos-oneshot: no $dev" > "$log"; exit 1; }
+ exec > "$log" 2>&1
+diff --git a/rootfs/initramfs/bin/oos-part b/rootfs/initramfs/bin/oos-part
+new file mode 100755
+index 00000000..7f3dacc5
+--- /dev/null
++++ b/rootfs/initramfs/bin/oos-part
+@@ -0,0 +1,49 @@
++#!/bin/sh
++# Copyright (C) 2026 dekajoule
++# SPDX-License-Identifier: GPL-2.0-or-later
++# oos-part NAME: the device of the boot card's GPT partition named NAME (a card of our own with U-Boot, whose board
++# file says OOS_BOOT_BACKEND=uboot). Prints /dev/mmcblk0pN; or the reason on stderr, nothing on stdout and exit 1.
++# Every caller writes to or mounts what it gets, so a name alone is not enough: the partition has to be on the boot
++# card (mmcblk0 on the board's OOS_CARD_CONTROLLER), the only one of that card with the name, and exactly where the
++# card's layout puts it (OOS_GPT_PARTS in the board file, "NAME:START:SECTORS ...", sectors of 512 bytes, written by
++# the image build). A name the layout does not list is refused.
++# The kernel probes the SD host alongside the start of rcS, so the card may not be there yet: up to 10 s for mmcblk0
++# and its partitions (OOS_CARD_WAIT tries of 0.2 s), as oos-oneshot waits for the stock card.
++# OOS_SYS, OOS_DEVDIR: other roots for a test on the host (with OOS_TEST, a regular file passes as the device).
++. "${OOS_BOARD_FILE:-/etc/oos-board}"
++S=${OOS_SYS:-/sys}
++D=${OOS_DEVDIR:-/dev}
++name=$1
++die() { echo "oos-part: $name: $*" >&2; exit 1; }
++[ -n "$name" ] || die "no partition name given"
++want=
++for p in $OOS_GPT_PARTS; do
++	case "$p" in "$name":*) want=${p#"$name":};; esac
++done
++[ -n "$want" ] || die "not a partition of the card's layout (OOS_GPT_PARTS in the board file)"
++[ -n "$OOS_CARD_CONTROLLER" ] || die "the board file names no card controller (OOS_CARD_CONTROLLER)"
++i=0
++until ls "$S"/block/mmcblk0/mmcblk0p*/partition > /dev/null 2>&1 || [ "$i" -ge "${OOS_CARD_WAIT:-50}" ]; do
++	i=$((i + 1))
++	sleep 0.2
++done
++[ -e "$S/block/mmcblk0" ] || die "no card mmcblk0"
++readlink -f "$S/block/mmcblk0/device" | grep -qF "$OOS_CARD_CONTROLLER" || die "mmcblk0 is not the boot card (controller $OOS_CARD_CONTROLLER)"
++# every partition of mmcblk0 (a directory with a `partition` file): one whose uevent cannot be read could be the
++# other partition of the name, so it is refused rather than skipped; one read without PARTNAME has no name
++found=
++for d in "$S"/block/mmcblk0/mmcblk0p*; do
++	[ -e "$d/partition" ] || continue
++	u=$(cat "$d/uevent" 2>/dev/null) || die "cannot read the uevent of ${d##*/}"
++	printf '%s\n' "$u" | grep -q '^DEVNAME=.' || die "the uevent of ${d##*/} has no DEVNAME"
++	printf '%s\n' "$u" | grep -qx "PARTNAME=$name" || continue
++	[ -z "$found" ] || die "more than one partition of mmcblk0 has this name"
++	found=$d
++	devname=$(printf '%s\n' "$u" | sed -n 's/^DEVNAME=//p')
++done
++[ -n "$found" ] || die "no partition of mmcblk0 has this name"
++have="$(cat "$found/start"):$(cat "$found/size")"
++[ "$have" = "$want" ] || die "${found##*/} is at sector:size $have, the card's layout says $want"
++dev=$D/$devname
++[ -b "$dev" ] || { [ -n "${OOS_TEST:-}" ] && [ -f "$dev" ]; } || die "no block device $dev"
++echo "$dev"
+diff --git a/tools/tests/test_card_wait.py b/tools/tests/test_card_wait.py
+index 6786216f..b1aeaf0f 100644
+--- a/tools/tests/test_card_wait.py
++++ b/tools/tests/test_card_wait.py
+@@ -20,7 +20,8 @@ class CardWait(unittest.TestCase):
+                     trace = root / "trace"
+                     source = (ROOT / "rootfs/initramfs/bin" / name).read_text()
+                     if name == "oos-mount-data":
+-                        source = source[:source.index('[ "$(cat $S/start)"')]
++                        # the stock card's branch; a card of our own waits in oos-part (tools/tests/test_oos_part.py)
++                        source = source[:source.index('\t[ "$(cat $S/start)"')] + "fi\n"
+                         source = source.replace("P=/dev/mmcblk0p1", f"P={node}").replace("[ -b $P ]", "[ -f $P ]")
+                         source += '\necho ready > "$TRACE"\n'
+                     board = root / "board"
+diff --git a/tools/tests/test_oos_part.py b/tools/tests/test_oos_part.py
+new file mode 100644
+index 00000000..29764724
+--- /dev/null
++++ b/tools/tests/test_oos_part.py
+@@ -0,0 +1,298 @@
++# Copyright (C) 2026 dekajoule
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""The image's oos-part, which finds a partition of a card of our own with U-Boot by its GPT name for oos-mount-data,
++oos-mount-rigol and oos-oneshot, and oos-mount-data's refusal to format such a card. Offline, on a made-up sysfs and
++partition files in a temporary folder; no card, no scope."""
++import os
++import shutil
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++
++ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
++sys.path.insert(0, os.path.join(ROOT, "boot"))
++import boardconf  # noqa: E402
++
++BOARD = boardconf.load()
++BOARD_FILE = os.path.join(ROOT, "rootfs", "board", BOARD["OOS_BOARD"], "etc", "oos-board")
++BIN = os.path.join(ROOT, "rootfs", "initramfs", "bin")
++MIB = 1 << 20
++# the full card's partitions (name, start, sectors) as the image build lays them out and writes them to the board file
++LAYOUT = [("loader1", 64, 8000), ("oos-boot", 8064, 128), ("loader2", 16384, 8192), ("oos-image", 188416, 131072),
++          ("oos-rollback", 385024, 131072), ("oosdata", 516096, 524288), ("rigol", 1040384, 1024000)]
++
++
++class Card(unittest.TestCase):
++    def setUp(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.tmp = tmp.name
++        self.sys = os.path.join(self.tmp, "sys")
++        self.dev = os.path.join(self.tmp, "dev")
++        self.bin = os.path.join(self.tmp, "bin")
++        self.calls = os.path.join(self.tmp, "calls")
++        for d in (self.dev, self.bin):
++            os.makedirs(d)
++        # what would change the card: each records that it ran, and fails
++        for tool in ("mke2fs", "mkfs.ext2", "e2fsck", "mount"):
++            p = os.path.join(self.bin, tool)
++            with open(p, "w") as f:
++                f.write(f'#!/bin/sh\necho {tool} "$@" >> "{self.calls}"\nexit 1\n')
++            os.chmod(p, 0o755)
++
++    def board(self, controller=None, parts=None):
++        p = os.path.join(self.tmp, "oos-board")
++        parts = LAYOUT if parts is None else parts
++        with open(BOARD_FILE) as src, open(p, "w") as f:
++            f.write(src.read())
++            f.write("\n# --- generated: later lines win\nOOS_BOOT_BACKEND=uboot\n")
++            f.write(f"OOS_CARD_CONTROLLER={BOARD['OOS_CARD_CONTROLLER'] if controller is None else controller}\n")
++            f.write("OOS_GPT_PARTS='" + " ".join(f"{n}:{s}:{c}" for n, s, c in parts) + "'\n")
++        return p
++
++    def disk(self, parts, disk="mmcblk0", controller=None):
++        """The disk's sysfs entries (its controller and its partitions) and a file for each partition."""
++        host = os.path.join(self.sys, "devices", "platform",
++                            f"{controller or BOARD['OOS_CARD_CONTROLLER']}.mmc", "mmc_host", "mmc0", "mmc0:0001")
++        os.makedirs(host, exist_ok=True)
++        top = os.path.join(self.sys, "block", disk)
++        os.makedirs(top)
++        os.symlink(host, os.path.join(top, "device"))
++        for i, (name, start, size) in enumerate(parts, 1):
++            d = os.path.join(top, f"{disk}p{i}")
++            os.makedirs(d)
++            with open(os.path.join(d, "uevent"), "w") as f:
++                f.write(f"MAJOR=179\nMINOR={i}\nDEVNAME={disk}p{i}\nDEVTYPE=partition\nPARTN={i}\nPARTNAME={name}\n")
++            for key, value in (("partition", i), ("start", start), ("size", size)):
++                with open(os.path.join(d, key), "w") as f:
++                    f.write(f"{value}\n")
++            open(os.path.join(self.dev, f"{disk}p{i}"), "wb").close()
++
++    def no_disks(self):
++        shutil.rmtree(self.sys, ignore_errors=True)
++        shutil.rmtree(self.dev)
++        os.makedirs(self.dev)
++
++    def run_script(self, script, *args, board=None):
++        env = dict(os.environ, OOS_BOARD_FILE=board or self.board(), OOS_SYS=self.sys, OOS_DEVDIR=self.dev,
++                   OOS_BIN=BIN, OOS_TEST="1", OOS_CARD_WAIT="0", PATH=self.bin + os.pathsep + os.environ["PATH"])
++        return subprocess.run(["sh", os.path.join(BIN, script), *args], env=env, capture_output=True, text=True)
++
++    def part(self, name, board=None):
++        return self.run_script("oos-part", name, board=board)
++
++    def refused(self, name, reason, board=None):
++        r = self.part(name, board)
++        self.assertEqual(r.returncode, 1, r.stdout)
++        self.assertEqual(r.stdout, "")
++        self.assertIn(reason, r.stderr)
++
++    def nothing_ran(self):
++        self.assertFalse(os.path.exists(self.calls), open(self.calls).read() if os.path.exists(self.calls) else "")
++
++
++class OosPart(Card):
++    def test_every_partition_of_the_layout_is_found(self):
++        self.disk(LAYOUT)
++        for i, (name, _, _) in enumerate(LAYOUT, 1):
++            r = self.part(name)
++            self.assertEqual(r.returncode, 0, r.stderr)
++            self.assertEqual(r.stdout.strip(), os.path.join(self.dev, f"mmcblk0p{i}"))
++
++    def test_a_name_the_layout_does_not_list_is_refused(self):
++        self.disk(LAYOUT + [("extra", 3000000, 2048)])
++        self.refused("extra", "not a partition of the card's layout")
++        self.refused("", "no partition name given")
++
++    def test_a_board_file_without_a_layout_is_refused(self):
++        self.disk(LAYOUT)
++        self.refused("oosdata", "not a partition of the card's layout", board=self.board(parts=[]))
++
++    def test_a_missing_partition_is_refused(self):
++        self.disk([p for p in LAYOUT if p[0] != "oosdata"])
++        self.refused("oosdata", "no partition of mmcblk0 has this name")
++
++    def test_two_partitions_of_the_name_are_refused(self):
++        self.disk([p if p[0] != "rigol" else ("oosdata",) + p[1:] for p in LAYOUT])
++        self.refused("oosdata", "more than one partition of mmcblk0 has this name")
++        self.refused("rigol", "no partition of mmcblk0 has this name")
++
++    def test_an_unreadable_uevent_is_refused_not_skipped(self):
++        # two partitions named oosdata, the second one's uevent unreadable: it could be the duplicate
++        self.disk(LAYOUT + [("oosdata", 3000000, 2048)])
++        os.unlink(os.path.join(self.sys, "block", "mmcblk0", f"mmcblk0p{len(LAYOUT) + 1}", "uevent"))
++        self.refused("oosdata", f"cannot read the uevent of mmcblk0p{len(LAYOUT) + 1}")
++        # one read without DEVNAME is no proof either
++        with open(os.path.join(self.sys, "block", "mmcblk0", f"mmcblk0p{len(LAYOUT) + 1}", "uevent"), "w") as f:
++            f.write("MAJOR=179\n")
++        self.refused("oosdata", "has no DEVNAME")
++
++    def test_a_partition_without_a_name_does_not_match(self):
++        self.disk(LAYOUT + [("", 3000000, 2048)])
++        u = os.path.join(self.sys, "block", "mmcblk0", f"mmcblk0p{len(LAYOUT) + 1}", "uevent")
++        with open(u) as f:
++            text = f.read().replace("PARTNAME=\n", "")
++        with open(u, "w") as f:
++            f.write(text)
++        r = self.part("oosdata")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertEqual(r.stdout.strip(), os.path.join(self.dev, "mmcblk0p6"))
++
++    def test_entries_that_are_not_partitions_do_not_count(self):
++        # a directory of the disk without a `partition` file (as sysfs has queue/, holders/, ...)
++        self.disk(LAYOUT)
++        os.makedirs(os.path.join(self.sys, "block", "mmcblk0", "mmcblk0p99"))
++        r = self.part("oosdata")
++        self.assertEqual(r.returncode, 0, r.stderr)
++
++    def test_a_moved_or_resized_partition_is_refused(self):
++        for start, size in ((516096 + 2048, 524288), (516096, 524288 * 2), (516096, 32768)):
++            with self.subTest(start=start, size=size):
++                self.no_disks()
++                self.disk([p if p[0] != "oosdata" else ("oosdata", start, size) for p in LAYOUT])
++                self.refused("oosdata", f"is at sector:size {start}:{size}, the card's layout says 516096:524288")
++
++    def test_only_the_boot_card_counts(self):
++        # mmcblk0 on another controller, and the partition only on another disk
++        self.disk(LAYOUT, controller="ffff0000")
++        self.refused("oosdata", "mmcblk0 is not the boot card")
++        self.no_disks()
++        self.disk([p for p in LAYOUT if p[0] != "oosdata"])
++        self.disk(LAYOUT, disk="mmcblk1")
++        self.refused("oosdata", "no partition of mmcblk0 has this name")
++
++    def test_a_card_that_comes_late_is_waited_for(self):
++        env = dict(os.environ, OOS_BOARD_FILE=self.board(), OOS_SYS=self.sys, OOS_DEVDIR=self.dev, OOS_TEST="1",
++                   OOS_CARD_WAIT="25")
++        p = subprocess.Popen(["sh", os.path.join(BIN, "oos-part"), "oosdata"], env=env, stdout=subprocess.PIPE,
++                             stderr=subprocess.PIPE, text=True)
++        time.sleep(0.5)
++        self.disk(LAYOUT)
++        out, err = p.communicate(timeout=10)
++        self.assertEqual(p.returncode, 0, err)
++        self.assertEqual(out.strip(), os.path.join(self.dev, "mmcblk0p6"))
++        # no card at all: refused once the wait is over
++        self.no_disks()
++        self.refused("oosdata", "no card mmcblk0")
++
++    def test_a_board_file_without_a_controller_is_refused(self):
++        self.disk(LAYOUT)
++        self.refused("oosdata", "names no card controller", board=self.board(controller=""))
++
++    def test_a_partition_without_its_device_is_refused(self):
++        self.disk(LAYOUT)
++        os.unlink(os.path.join(self.dev, "mmcblk0p6"))
++        self.refused("oosdata", "no block device")
++
++
++class MountData(Card):
++    def oosdata(self, data):
++        """The partition file of `oosdata` (partition 6), with `data` in it."""
++        p = os.path.join(self.dev, "mmcblk0p6")
++        with open(p, "wb") as f:
++            f.write(data)
++        return p
++
++    def test_an_unformatted_partition_is_left_alone(self):
++        # zero where the stock card's check looks (16 MiB) and data further in: not formatted, not changed
++        self.disk(LAYOUT)
++        data = bytes(16 * MIB) + b"OOS-TEST-MARKER" + bytes(MIB)
++        p = self.oosdata(data)
++        r = self.run_script("oos-mount-data")
++        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
++        self.assertIn("holds no ext2 file system", r.stdout)
++        self.assertNotIn("formatting the", r.stdout)
++        self.nothing_ran()
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), data)
++
++    def test_a_partition_oos_part_refuses_is_left_alone(self):
++        self.disk([p if p[0] != "rigol" else ("oosdata",) + p[1:] for p in LAYOUT])
++        data = bytes(16 * MIB) + b"OOS-TEST-MARKER"
++        p = self.oosdata(data)
++        r = self.run_script("oos-mount-data")
++        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
++        self.assertIn("no usable GPT partition oosdata", r.stdout)
++        self.assertIn("more than one partition", r.stderr)
++        self.nothing_ran()
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), data)
++
++
++class OneShot(Card):
++    """oos-oneshot on a card of our own: the start count reset in oos-boot (partition 2), reported only when the
++    sector read back is the fresh one."""
++    FRESH = b"OOSB" + bytes(508)
++
++    def oos_boot(self, data):
++        p = os.path.join(self.dev, "mmcblk0p2")
++        with open(p, "wb") as f:
++            f.write(data)
++        return p
++
++    def fake_dd(self, on_write):
++        """dd that runs the real one for reads and, for a write (of=), does `on_write` instead."""
++        real = shutil.which("dd")
++        p = os.path.join(self.bin, "dd")
++        with open(p, "w") as f:
++            f.write(f'#!/bin/sh\ncase "$*" in *of=*) cat > /dev/null; {on_write};; esac\nexec {real} "$@"\n')
++        os.chmod(p, 0o755)
++
++    def oneshot(self):
++        log = os.path.join(self.tmp, "log")
++        env = dict(os.environ, OOS_BOARD_FILE=self.board(), OOS_SYS=self.sys, OOS_DEVDIR=self.dev, OOS_BIN=BIN,
++                   OOS_TEST="1", OOS_CARD_WAIT="0", OOS_LOG=log, PATH=self.bin + os.pathsep + os.environ["PATH"])
++        r = subprocess.run(["sh", os.path.join(BIN, "oos-oneshot")], env=env, capture_output=True, text=True)
++        with open(log) as f:
++            return r.returncode, f.read()
++
++    def test_the_count_is_reset_to_a_fresh_sector_and_read_back(self):
++        # a count, garbage after it and data in the next sector: the first sector becomes "OOSB", 0, zeros
++        self.disk(LAYOUT)
++        rest = b"NEXT-SECTOR" * 40
++        p = self.oos_boot(b"OOSB\x05\x00\x00\x00" + os.urandom(504) + rest)
++        code, log = self.oneshot()
++        self.assertEqual(code, 0, log)
++        self.assertIn("oos-oneshot: start count reset (read back)", log)
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), self.FRESH + rest)
++
++    def test_a_failed_write_is_reported(self):
++        self.disk(LAYOUT)
++        data = b"OOSB\x03\x00\x00\x00" + bytes(504)
++        p = self.oos_boot(data)
++        self.fake_dd("exit 1")
++        code, log = self.oneshot()
++        self.assertEqual(code, 1)
++        self.assertIn("START COUNT NOT RESET (write to", log)
++        self.assertNotIn("start count reset", log)
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), data)
++
++    def test_a_write_that_did_not_reach_the_card_is_reported(self):
++        # dd says it wrote, but the sector still holds the old count: the read-back finds it
++        self.disk(LAYOUT)
++        data = b"OOSB\x03\x00\x00\x00" + bytes(504)
++        p = self.oos_boot(data)
++        self.fake_dd("exit 0")
++        code, log = self.oneshot()
++        self.assertEqual(code, 1)
++        self.assertIn("START COUNT NOT RESET (read-back of", log)
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), data)
++
++    def test_a_partition_oos_part_refuses_is_left_alone(self):
++        self.disk([p if p[0] != "loader2" else ("oos-boot",) + p[1:] for p in LAYOUT])
++        data = b"OOSB\x03\x00\x00\x00" + bytes(504)
++        p = self.oos_boot(data)
++        code, log = self.oneshot()
++        self.assertEqual(code, 1)
++        self.assertIn("no usable oos-boot partition, start count not reset", log)
++        with open(p, "rb") as f:
++            self.assertEqual(f.read(), data)
++
++
++if __name__ == "__main__":
++    unittest.main()

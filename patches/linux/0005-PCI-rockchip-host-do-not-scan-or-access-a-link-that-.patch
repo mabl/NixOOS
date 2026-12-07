@@ -1,0 +1,129 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:21:48 +0100
+Subject: [PATCH] PCI: rockchip-host: do not scan or access a link that is down
+
+Nothing looks at the link between training and the bus scan, and an
+endpoint that is still starting can take the link down again. A
+configuration read behind a dead link never completes, and that stops
+the SoC. An FPGA endpoint that was configured just before the host
+driver is loaded is such a case.
+
+Before going on with the probe, require that the link is up and trained
+for 100 ms without a break, and give it 500 ms to get there. Otherwise
+fail with -ENOLINK.
+
+For the time after the scan, rockchip_pcie_valid_device() now answers no
+for anything below the root port while the link is down, so that the
+core sees an empty slot. It narrows the window but cannot close it.
+
+Also log the width of the trained link at info level.
+
+Based on the OOS project's patch for the vendor kernel (dekajoule/oos,
+kernel/patches/0007).
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/pci/controller/pcie-rockchip-host.c | 61 ++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pci/controller/pcie-rockchip-host.c b/drivers/pci/controller/pcie-rockchip-host.c
+index 0b52f2e37..92a42f5d2 100644
+--- a/drivers/pci/controller/pcie-rockchip-host.c
++++ b/drivers/pci/controller/pcie-rockchip-host.c
+@@ -57,6 +57,12 @@ static void rockchip_pcie_update_txcredit_mui(struct rockchip_pcie *rockchip)
+ 	rockchip_pcie_write(rockchip, val, PCIE_CORE_TXCREDIT_CFG1);
+ }
+ 
++static bool rockchip_pcie_link_up(struct rockchip_pcie *rockchip)
++{
++	return PCIE_LINK_UP(rockchip_pcie_read(rockchip,
++					       PCIE_CLIENT_BASIC_STATUS1));
++}
++
+ static int rockchip_pcie_valid_device(struct rockchip_pcie *rockchip,
+ 				      struct pci_bus *bus, int dev)
+ {
+@@ -65,7 +71,18 @@ static int rockchip_pcie_valid_device(struct rockchip_pcie *rockchip,
+ 	 * Do not read more than one device on the bus directly attached
+ 	 * to RC's downstream side.
+ 	 */
+-	if (pci_is_root_bus(bus) || pci_is_root_bus(bus->parent))
++	if (pci_is_root_bus(bus))
++		return dev == 0;
++
++	/*
++	 * A request behind a link that is down never completes and stops the
++	 * SoC. An idle link may be in a low power state, so only the link
++	 * status is tested here.
++	 */
++	if (!rockchip_pcie_link_up(rockchip))
++		return 0;
++
++	if (pci_is_root_bus(bus->parent))
+ 		return dev == 0;
+ 
+ 	return 1;
+@@ -332,7 +349,7 @@ static int rockchip_pcie_host_init_port(struct rockchip_pcie *rockchip)
+ 	status = rockchip_pcie_read(rockchip, PCIE_CORE_CTRL);
+ 	status = 0x1 << ((status & PCIE_CORE_PL_CONF_LANE_MASK) >>
+ 			  PCIE_CORE_PL_CONF_LANE_SHIFT);
+-	dev_dbg(dev, "current link width is x%d\n", status);
++	dev_info(dev, "link up at 2.5 GT/s, width x%d\n", status);
+ 
+ 	/* Power off unused lane(s) */
+ 	rockchip->lanes_map = rockchip_pcie_lane_map(rockchip);
+@@ -903,6 +920,42 @@ static int rockchip_pcie_resume_noirq(struct device *dev)
+ 	return err;
+ }
+ 
++/* How long the link has to stay up, and how long it gets to get there */
++#define PCIE_LINK_STABLE_MS	100
++#define PCIE_LINK_WAIT_MS	500
++
++/*
++ * An endpoint that is still starting, such as an FPGA that was configured a
++ * moment ago, can take the link down again right after training. No
++ * configuration request may go out on such a link, so it has to stay up and
++ * trained for PCIE_LINK_STABLE_MS before the bus is scanned.
++ */
++static int rockchip_pcie_wait_link_stable(struct rockchip_pcie *rockchip)
++{
++	int stable_ms = 0;
++	u32 core = 0;
++	int i;
++
++	for (i = 0; i < PCIE_LINK_WAIT_MS; i++) {
++		core = rockchip_pcie_read(rockchip, PCIE_CORE_CTRL);
++		if (rockchip_pcie_link_up(rockchip) &&
++		    PCIE_LINK_TRAINING_DONE(core))
++			stable_ms++;
++		else
++			stable_ms = 0;
++
++		if (stable_ms == PCIE_LINK_STABLE_MS)
++			return 0;
++
++		usleep_range(1000, 1100);
++	}
++
++	dev_err(rockchip->dev, "link does not stay up (core status 0x%08x)\n",
++		core);
++
++	return -ENOLINK;
++}
++
+ static int rockchip_pcie_probe(struct platform_device *pdev)
+ {
+ 	struct rockchip_pcie *rockchip;
+@@ -941,6 +994,10 @@ static int rockchip_pcie_probe(struct platform_device *pdev)
+ 	if (err)
+ 		goto err_vpcie;
+ 
++	err = rockchip_pcie_wait_link_stable(rockchip);
++	if (err)
++		goto err_deinit_port;
++
+ 	err = rockchip_pcie_init_irq_domain(rockchip);
+ 	if (err < 0)
+ 		goto err_deinit_port;

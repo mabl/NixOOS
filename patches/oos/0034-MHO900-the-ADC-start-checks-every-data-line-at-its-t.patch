@@ -1,0 +1,1201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 17:12:31 +0100
+Subject: [PATCH] MHO900: the ADC start checks every data line at its tap, and
+ bringup can restart the ADCs and compare the starts
+
+The ADC start chose a tap for every data line from the scan's feedback but
+never looked at a line again at the tap it got: the scan loads one tap
+into all 28 lines of an ADC at a time, and the window search only infers
+that each line holds the reference's level at its own tap. The stock
+start checks nothing here either. And the bring-up started the ADCs once
+per power-on, so whether the training, the alignment and QADC give the
+same result from one start to the next (what the stage's pass needs:
+ten restarts) could not be seen in one run.
+
+adc_start::run checks every line at its applied tap after the taps
+and before the core alignment, with the scan's own test under the scan's
+conditions: both ADCs to data mode 2 (the test pattern), a
+synchronization, per ADC its selection, the calibration pulse and the
+two feedback reads, then data mode 4 again. Every write is one the scan
+makes; nothing else is written. A line passes when its feedback bit
+holds the reference's level (line_pass), which is what the window search
+requires of every tap it counts. A line that fails stops the start
+before the alignment, the lines named (LineCheck); the report prints the
+lines passing per ADC, the feedback words only with --values.
+
+How wide a line's window is at its applied tap is OOS's margin report,
+not a criterion: each line's own run of taps holding the reference's
+level that contains its tap (run_at, line_runs: a left-only match
+chooses its tap with the reference's width, which can be wider). The
+stock training requires a run of at least 9 taps of its reference window
+(ADC 0's feedback bit 2) only and accepts every other line whose feedback
+holds the reference's level at the reference's centre, left or right
+tap, whatever that line's own run; a start that stock accepts is not
+failed for a narrow line. What stops a start is what the training needs
+(a reference of at least 9 taps, datalines::MIN_RUN) and OOS's line
+check. datalines::MARGIN_RUN (9) names the margin and thin_lines the
+lines under it with their runs: the report gives each ADC's narrowest run
+at the applied taps as OOS's margin report and a WARNING naming every
+line under 9 taps with its run (datalines::margin_warning), not a
+failure.
+
+oos-fpgad bringup --until adc-start --repeat N then restarts the ADCs N
+times as the stock low-power exit restarts them: the cycle step's supply
+cycle (its lines taken once and held), the front ends' set-up, the reads
+of the adc step and the ADC start with its census again. The starts are
+compared (adc_start::summary, spread_lines: the SYNC codes, the taps, the
+alignment selections, the narrowest runs and QADC's time, as counts and
+ranges, and a WARNING with the lines under the margin and in how many
+starts, datalines::spread_warning), and one line names each of the
+stage's criteria met or unmet with the count of starts
+(adc_start::criteria): every start completed, both alignments agreeing,
+every line passing at its tap, census 3 valid, ten restarts; beside them
+"margin: narrowest run ADC 0 n taps, ADC 1 m taps (OOS's report; stock
+accepts a line by its match at the reference positions)". The comparison
+of census 3 with the stock system's own :CALibration:ADC:REG? is the
+owner's, under stock, and is named as not checked here: at best the line
+says the S4 pass waits for it. A single start prints the line too. A
+start that misses a criterion of its own (start_ok) ends the run before
+any later hardware step.
+
+The write sequence of a start is the one before with the check's 29 bus
+events inserted after the last tap; the rest is unchanged, also in the
+failure paths (compared on the test board in nine scenarios). Tests: the
+check's place and writes, a line that fails at its tap, the criteria
+over starts (every start, ten restarts), a start with lines of 8 taps
+meeting them with the margin and the spread's warning named, a line of
+9 taps not warned of and one of 8 warned of with its index and run, the
+spread, the restarts' order and their stop at the first failure; the
+test board loads taps per line.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --until adc-start` also
+checks every data line at its tap and stops when one fails, prints the
+narrowest run at the applied taps as OOS's margin report with a WARNING
+for each line under 9 taps, and prints the S4 criteria; `--repeat N` (1
+to 50, only with `--until adc-start`) restarts the ADCs N times,
+compares the starts and exits 1 when a criterion is unmet; a start that
+misses one of its own stops the run. Without `--until adc-start` the
+bring-up is unchanged. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-adc-start-checks.md |   7 +
+ docs/mho.md                         |  12 +-
+ docs/protocols/mho-acquisition.md   |  27 +-
+ fpgad/src/mho/bringup.rs            | 210 +++++++++---
+ fpgad/src/mho/mod.rs                |  12 +-
+ hal/src/mho/adc_start.rs            | 491 +++++++++++++++++++++++++++-
+ hal/src/mho/datalines.rs            |  52 ++-
+ 7 files changed, 739 insertions(+), 72 deletions(-)
+ create mode 100644 changelog.d/mho-adc-start-checks.md
+
+diff --git a/changelog.d/mho-adc-start-checks.md b/changelog.d/mho-adc-start-checks.md
+new file mode 100644
+index 00000000..bb8cd231
+--- /dev/null
++++ b/changelog.d/mho-adc-start-checks.md
+@@ -0,0 +1,7 @@
++Added:
++
++- MHO900 bring-up: the ADC start checks every data line at its tap with the training's own test and stops when one
++  fails; `--repeat N` restarts the ADCs N times as the stock low-power mode does, compares the starts and says which of
++  the stage's criteria are met; a data line whose run of taps at its tap is narrower than 9 taps is reported as a
++  warning (OOS's margin report), not a failure: the stock training requires 9 taps of its reference window only and
++  accepts the other lines by their match at the reference's taps ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index cc1a3e52..21769829 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -206,14 +206,22 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+-| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
++| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+ `--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census` ends after that step (`adc` without it: `cycle` and
+ `census` go beyond the stock start and run only when named, `afe` runs only as `--until afe`, which leaves `adc` out, or
+ with `--until adc-start`, which runs `afe`, `adc` and `adc-start`; `--census-twice` only with `--until census`,
+-`--values` only with `--until afe` or `adc-start`); without `--yes` it only lists the
++`--values` only with `--until afe` or `adc-start`; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
++start N restarts, each the `cycle` step's supply cycle, `afe`, `adc` and `adc-start` again, then the starts compared
++(SYNC codes, taps, selections, narrowest runs at the applied taps, QADC's time) and the line `S4 criteria: ...` naming
++each criterion of the stage met or unmet, with exit code 1 when one is unmet, and the margin (the narrowest run at
++the applied taps per ADC, OOS's report, no criterion: stock accepts a line by its match at the reference's centre, left
++or right tap and requires a run of at least 9 taps of its reference only), with a WARNING naming the lines whose run is
++under 9 taps; a single start prints the line too, and a start that misses a criterion of its own (alignments that
++disagree, a line failing at its tap, a census not valid) ends the run with exit code 1 before any later step); without `--yes` it
++only lists the
+ steps, says what it would do and reads the hardware-code straps. The census's raw words are the unit's: like the `adc` step's,
+ they stay on the owner's terminal or log. With OOS's own clock table it first compares the unit's table with it, register by register and
+ without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index ef7efe0f..905031b7 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -241,7 +241,7 @@ the order below is the stock start's):
+ 7. **the taps**: the reference is the first run of ADC 0's feedback bit 2 that has a change at each end and is at
+    least 9 taps wide; for each group of 14 lines (two per ADC) every line must hold the reference's level at its
+    center, left or right tap, and takes the last matching tap less half the window (the stock window search); per ADC
+-   its selection, then each line's tap (three writes);
++   its selection, then each line's tap (three writes); OOS then checks every line at its tap (below, "What OOS adds");
+ 8. **the core alignment** (0x1014's configuration byte 0x14, data mode 4, a synchronization; per ADC the alignment
+    word 0x1020 disabled; per ADC four observations from 0x1030 at 0x1014 bits 9:8 = 0 to 3; selections from bytes 0
+    and 2 of the first, each modulo 4, a 2 that has a larger code than the other ADC's becoming 4 everywhere; per ADC
+@@ -302,7 +302,12 @@ before anything is switched on; every read of the `adc` step before it must come
+ written; a bridge read without its valid bit stops at once (the stock start takes it as 0); a SYNC scan without an edge
+ stops before the codes; a training without a reference, or with a line no window holds, stops after the scan and data
+ mode 4 with no tap applied; a QADC core not done within 2 s (monotonic) of the first enable stops with the outstanding
+-enables left set, as stock leaves them. A bridge write is the command, 100 us, the command without its strobe, with
++enables left set, as stock leaves them. After the taps OOS checks every line at its applied tap, which stock does not:
++the scan's own test under the scan's conditions (both ADCs to data mode 2, a synchronization, per ADC its selection,
++the calibration pulse and the feedback reads), but with each line at its own tap, then data mode 4 again; only writes
++the scan makes. A line passes when its feedback bit holds the reference's level, which is what the window search
++requires of every tap it counts; a line that fails stops the step before the core alignment, the lines named. A bridge
++write is the command, 100 us, the command without its strobe, with
+ no wait after it, as stock's raw writer makes it; a read waits 100 us after each of its two words. Nothing is written to clean up: the step says to
+ power the unit off. The scan's writes never depend on its reads, so a training that fails has sent exactly the stock
+ scan's words.
+@@ -310,8 +315,22 @@ scan's words.
+ `oos-fpgad bringup --hw-code 3 --until adc-start` runs it after `afe` and `adc` (docs/mho.md), then reads every
+ register but the OTP group twice (census 3, as the `census` step reads) and compares it with the last word written to
+ each register (without the status bits and the bits that read otherwise on a running unit: register 9 bits 10:8,
+-0x0a bits 15 and 7), counts and register names only; the census stops at the first read that is not valid. **Verified on the unit** (an MHO984,
+-hardware code 3, warm).
++0x0a bits 15 and 7), counts and register names only; the census stops at the first read that is not valid. With
++`--repeat N` the ADCs are then restarted N times as the stock low-power exit restarts them (the supply cycle of section
++4, the front ends' set-up, the reads of `adc`, the start and its census again); the starts are compared (the SYNC
++codes, the taps, the alignments' selections, the narrowest runs, QADC's time, as counts and ranges) and one line
++names each criterion of the stage met or not: every start completed, both alignments agreeing, every line passing at
++its tap, census 3 valid, ten restarts; beside them the margin, OOS's report and no criterion: the narrowest run at the
++applied taps per ADC (each line's own run of taps holding the reference's level that contains its tap, which a
++left-only match can make narrower than the width its tap was chosen from), with a WARNING naming every line whose run
++is under 9 taps. The stock training requires 9 taps of its reference only and accepts every other line by its match
++at the reference's centre, left or right tap, so a narrower line is a thin margin, not a rejection. The comparison of
++census 3 with the stock system's own
++`:CALibration:ADC:REG?` is the owner's, under stock, and named as not checked, so the line ends "S4 passes once the
++owner's stock comparison agrees" at best. A start that misses a criterion of its own stops the run before any later
++hardware step (a restart). **Verified on the unit** (an MHO984, hardware code 3, warm): a start
++and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid; ADC 1's narrowest
++run 9 taps.
+ 
+ ## 2. Register window and read-out stream
+ 
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 86fa21eb..3765ca51 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -17,7 +17,10 @@
+ //! `afe` (after `pcie`, hardware code 3 only) sets the four front ends up as the stock start does, from OOS's own image
+ //! and each chip's efuse read twice, with no ADC transaction; `adc-start` (after `afe` and `adc`, hardware code 3
+ //! only) starts the ADCs as the stock start does (`adc_start`: OOS's own bootstrap, the unit's cal_adc.hex, the
+-//! training, the core alignment and QADC), then reads every ADC register but the OTP group twice; it arms nothing.
++//! training, OOS's check of every line at its tap, the core alignment and QADC), then reads every ADC register but the
++//! OTP group twice; it arms nothing. With `--repeat N` the ADCs are then restarted N times as the stock low-power exit
++//! restarts them (the supply cycle of `cycle`, the front ends' set-up, the reads of `adc` and the ADC start), the starts
++//! compared and the S4 criteria printed, met or not.
+ 
+ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles};
+@@ -50,29 +53,88 @@ fn steps_for(until: &str) -> Option<Vec<&'static str>> {
+     Some(STEPS[..=last].iter().copied().filter(keep).collect())
+ }
+ 
+-pub(super) fn run(args: &[String]) -> i32 {
+-    let Some(code) = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()) else {
+-        eprintln!(
+-            "oos-fpgad bringup: --hw-code N is needed: the hardware code tools/mho-check.py reported under the stock \
+-             system (3 on every unit so far)"
+-        );
+-        return 2;
++/// The options of a run, checked (`options`).
++struct Opts<'a> {
++    code: u32,
++    until: &'a str,
++    plan: Vec<&'static str>,
++    twice: bool,
++    values: bool,
++    repeat: usize,
++}
++
++/// The options of `args`, each checked against the others; Err with the exit code after the message is printed.
++fn options(args: &[String]) -> Result<Opts<'_>, i32> {
++    let fail = |m: String| {
++        eprintln!("oos-fpgad bringup: {}", m);
++        2
+     };
++    let code = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).ok_or_else(|| {
++        fail("--hw-code N is needed: the hardware code tools/mho-check.py reported under the stock system (3 on every \
++              unit so far)"
++            .into())
++    })?;
+     let until = super::opt(args, "--until").unwrap_or(DEFAULT_UNTIL);
+-    let Some(plan) = steps_for(until) else {
+-        eprintln!("oos-fpgad bringup: --until takes one of {:?}", STEPS);
+-        return 2;
+-    };
++    let plan = steps_for(until).ok_or_else(|| fail(format!("--until takes one of {:?}", STEPS)))?;
+     let twice = args.iter().any(|a| a == "--census-twice");
+     let values = args.iter().any(|a| a == "--values");
+     if values && until != "afe" && until != "adc-start" {
+-        eprintln!("oos-fpgad bringup: --values needs --until afe or --until adc-start");
+-        return 2;
++        return Err(fail("--values needs --until afe or --until adc-start".into()));
+     }
+     if twice && until != "census" {
+-        eprintln!("oos-fpgad bringup: --census-twice needs --until census");
+-        return 2;
++        return Err(fail("--census-twice needs --until census".into()));
++    }
++    let repeat = match super::opt(args, "--repeat").map(|n| n.parse::<usize>()) {
++        None => 0,
++        Some(Ok(n)) if (1..=MAX_REPEAT).contains(&n) && until == "adc-start" => n,
++        Some(_) => {
++            return Err(fail(format!("--repeat N takes 1 to {} restarts and needs --until adc-start", MAX_REPEAT)))
++        }
++    };
++    Ok(Opts { code, until, plan, twice, values, repeat })
++}
++
++/// What the dry run says the steps beyond `pcie` would do.
++fn beyond(cycles: bool, starts_adcs: bool, front_ends: bool) -> &'static str {
++    if cycles {
++        ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode does, \
++         and writes the clock chip again (twice with --census-twice)"
++    } else if starts_adcs {
++        ", then sets the four front ends up as the stock start does (each chip's efuse read twice), reads both ADCs, and \
++         starts the ADCs as the stock start does: OOS's own bootstrap (the OTP control group exactly as stock writes \
++         it), the mode-0 corrections from cal_adc.hex, the SYNC-delay scan, the data-line training, OOS's check of \
++         every line at its tap, the core alignment twice and QADC; then reads every ADC register but the OTP group; no \
++         acquisition is armed. With --repeat N it then restarts N times, each restart switching the ADCs' and front \
++         ends' supplies off for 1 s and on again as the stock low-power mode does, writing the clock chip again and \
++         repeating the front ends' set-up and the ADC start"
++    } else if front_ends {
++        ", then sets the four front ends up as the stock start does, from OOS's own image, each chip's efuse read twice \
++         through its register 0 (the stock start's read, which writes no efuse) and its correction words; nothing of the \
++         ADCs"
++    } else {
++        ""
++    }
++}
++
++/// The starts' spread and the S4 criteria printed; 1 when restarts ran and a criterion is unmet, else 0.
++fn report_starts(starts: &[adc_start::Summary], repeat: usize) -> i32 {
++    for l in adc_start::spread_lines(starts) {
++        println!("bringup: {}", l);
+     }
++    let (line, met) = adc_start::criteria(starts);
++    println!("bringup: {}", line);
++    if !met && repeat > 0 {
++        println!("bringup: S4 criteria not met (above)");
++        return 1;
++    }
++    0
++}
++
++pub(super) fn run(args: &[String]) -> i32 {
++    let Opts { code, until, plan, twice, values, repeat } = match options(args) {
++        Ok(o) => o,
++        Err(c) => return c,
++    };
+     let (Some(table), Some(image)) = (b::clock_table(code), acq::fpga_image(code)) else {
+         eprintln!("oos-fpgad bringup: no clock table or FPGA image is known for hardware code {}", code);
+         return 2;
+@@ -87,7 +149,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+     };
+     let straps = straps();
+     let cycles = plan.contains(&"cycle") || plan.contains(&"census");
+-    if cycles {
++    if cycles || repeat > 0 {
+         if let Err(e) = b::check_cycle_code(code, straps) {
+             println!("bringup: the supply cycle is refused: {}; nothing switched on or written", e);
+             return 2;
+@@ -120,25 +182,16 @@ pub(super) fn run(args: &[String]) -> i32 {
+         println!(
+             "bringup: this switches on the acquisition board's supplies and writes its clock chip and FPGA (volatile: \
+              all of it is gone at power-off){}. Run again with --yes to go on.",
+-            if cycles {
+-                ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode \
+-                 does, and writes the clock chip again (twice with --census-twice)"
+-            } else if starts_adcs {
+-                ", then sets the four front ends up as the stock start does (each chip's efuse read twice), reads both \
+-                 ADCs, and starts the ADCs as the stock start does: OOS's own bootstrap (the OTP control group exactly as \
+-                 stock writes it), the mode-0 corrections from cal_adc.hex, the SYNC-delay scan, the data-line \
+-                 training, the core alignment twice and QADC; then reads every ADC register but the OTP group; no \
+-                 acquisition is armed"
+-            } else if front_ends {
+-                ", then sets the four front ends up as the stock start does, from OOS's own image, each chip's efuse read \
+-                 twice through its register 0 (the stock start's read, which writes no efuse) and its correction words; \
+-                 nothing of the ADCs"
+-            } else {
+-                ""
+-            }
++            beyond(cycles, starts_adcs, front_ends)
+         );
+         return 0;
+     }
++    let starts = std::cell::RefCell::new(Vec::new());
++    let start_adcs = || {
++        let m = cal.as_ref().ok_or("no cal_adc.hex was read")?;
++        let mut io = AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++        adc_start_step(&mut io, m, values, &mut starts.borrow_mut())
++    };
+     let steps: [Stage; 9] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+         ("clock", &|| clock(&words, &source)),
+@@ -146,25 +199,50 @@ pub(super) fn run(args: &[String]) -> i32 {
+         ("pcie", &pcie),
+         ("afe", &|| afe(&mut afe_init::GpioBus::open()?, values)),
+         ("adc", &|| adc(code, starts_adcs)),
+-        ("adc-start", &|| {
+-            let m = cal.as_ref().ok_or("no cal_adc.hex was read")?;
+-            let mut io = AdcIo::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+-            adc_start_step(&mut io, m, values)
+-        }),
++        ("adc-start", &start_adcs),
+         ("cycle", &|| cycle(&mut Hw::open(&words, &source)?, code).map(|_| ())),
+         ("census", &|| census(&mut Hw::open(&words, &source)?, twice, code)),
+     ];
+-    for (name, step) in steps.iter().filter(|(n, _)| plan.contains(n)) {
++    let mut failed = steps.iter().filter(|(n, _)| plan.contains(n)).find_map(|(name, step)| {
+         println!("---- {}", name);
+-        if let Err(e) = step() {
+-            println!("bringup: {} FAILED: {}", name, e);
+-            return 1;
+-        }
++        step().err().map(|e| println!("bringup: {} FAILED: {}", name, e))
++    });
++    if failed.is_none() && repeat > 0 {
++        let mut hw: Option<Hw> = None;
++        let restart = |i: usize| -> Result<(), String> {
++            println!("---- restart {} of {}: cycle", i, repeat);
++            let hw = match &mut hw {
++                Some(h) => h,
++                None => hw.insert(Hw::open(&words, &source).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?),
++            };
++            cycle(hw, code).map_err(|e| format!("cycle: {}; {}", e, b::POWER_OFF))?;
++            println!("---- restart {} of {}: afe", i, repeat);
++            afe(&mut afe_init::GpioBus::open().map_err(|e| format!("{}; {}", e, b::POWER_OFF))?, values)?;
++            println!("---- restart {} of {}: adc", i, repeat);
++            adc(code, true).map_err(|e| format!("adc: {}; {}", e, b::POWER_OFF))?;
++            println!("---- restart {} of {}: adc-start", i, repeat);
++            start_adcs()
++        };
++        failed = restarts(repeat, restart);
++    }
++    let criteria = if starts_adcs { report_starts(&starts.borrow(), repeat) } else { 0 };
++    if failed.is_some() || criteria != 0 {
++        return 1;
+     }
+-    println!("bringup: done up to {}", until);
++    println!("bringup: done up to {}{}", until, if repeat > 0 { format!(" and {} restarts", repeat) } else { String::new() });
+     0
+ }
+ 
++/// The most restarts `--repeat` takes in one run.
++const MAX_REPEAT: usize = 50;
++
++/// Restarts 1 to `n` with `restart(i)` (which opens the board the supply cycles drive at the first and holds it for the
++/// rest, so the supply lines stay taken, `Supplies`); the first that fails ends them: Some(()) after its failure is
++/// printed, None when all ran.
++fn restarts(n: usize, mut restart: impl FnMut(usize) -> Result<(), String>) -> Option<()> {
++    (1..=n).find_map(|i| restart(i).err().map(|e| println!("bringup: restart {} of {} FAILED: {}", i, n, e)))
++}
++
+ /// The hardware code straps as they read (inputs only), printed, and the code they give (`bringup::strap_code`); None
+ /// when one of them could not be read.
+ fn straps() -> Option<u32> {
+@@ -616,8 +694,13 @@ impl adc_start::Io for AdcIo {
+ /// The ADC start (`adc_start::run`) with the mode-0 fields `m`, its report printed (`adc_start::report_lines`), then
+ /// census 3 of both ADCs, compared with the words the start wrote (`adc_start::after_start`, counts and the registers
+ /// that differ, no words). A failure of the start ends the step with `bringup::POWER_OFF`; so does a census read not
+-/// valid.
+-fn adc_start_step(io: &mut impl adc_start::Io, m: &adc_start::Mode0, values: bool) -> Result<(), String> {
++/// valid. The start's summary goes to `starts` (also of a start that failed), for the S4 criteria.
++fn adc_start_step(
++    io: &mut impl adc_start::Io,
++    m: &adc_start::Mode0,
++    values: bool,
++    starts: &mut Vec<adc_start::Summary>,
++) -> Result<(), String> {
+     let [named, stock, zero, otp] = adc_start::counts();
+     println!(
+         "bringup: OOS's own ADC bootstrap: 110 words to both ADCs in the stock start's order, raw: {} named, {} at the \
+@@ -629,12 +712,16 @@ fn adc_start_step(io: &mut impl adc_start::Io, m: &adc_start::Mode0, values: boo
+     for l in adc_start::report_lines(&report, values) {
+         println!("bringup: {}", l);
+     }
+-    result.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    if let Err(e) = result {
++        starts.push(adc_start::summary(&report, false, false));
++        return Err(format!("{}; {}", e, b::POWER_OFF));
++    }
+     println!("bringup: ADC start done: the ADCs in data mode 4 with the taps, the alignment and QADC; nothing armed");
+     println!("bringup: {}", b::status_bits_line());
+     census_header(3, "after the ADC start");
+-    let reads = adc_start::census_after(io).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+-    census_report(3, &reads).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    let census = adc_start::census_after(io).and_then(|reads| census_report(3, &reads).map(|_| reads));
++    starts.push(adc_start::summary(&report, census.is_ok(), census.is_ok()));
++    let reads = census.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     let c = adc_start::after_start(&report.shadows.written, &reads)?;
+     println!(
+         "bringup: census 3 against the words written: {} of {} registers written and not live read as written ({} \
+@@ -645,6 +732,9 @@ fn adc_start_step(io: &mut impl adc_start::Io, m: &adc_start::Mode0, values: boo
+         c.not_written,
+         if c.differ.is_empty() { String::new() } else { format!("; differ: {}", c.differ.join(", ")) }
+     );
++    if let Some(s) = starts.last() {
++        adc_start::start_ok(s).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++    }
+     Ok(())
+ }
+ 
+@@ -1253,6 +1343,28 @@ mod tests {
+         }
+     }
+ 
++    // Break it catches: a restart after one that failed, a restart left out, the restarts counted from 0.
++    #[test]
++    fn the_restarts_run_in_order_and_stop_at_the_first_failure() {
++        let mut seen = Vec::new();
++        let all = restarts(4, |i| {
++            seen.push(i);
++            Ok(())
++        });
++        assert_eq!(all, None);
++        assert_eq!(seen, [1, 2, 3, 4]);
++        seen.clear();
++        let failed = restarts(10, |i| {
++            seen.push(i);
++            if i == 3 {
++                Err("cycle: not every read came back valid".into())
++            } else {
++                Ok(())
++            }
++        });
++        assert_eq!((failed, seen.as_slice()), (Some(()), &[1, 2, 3][..]));
++    }
++
+     // Break it catches: a cal_adc.hex that fails its CRC taken, the default directory not tried after the preferred
+     // fails, a field out of range taken, a value in the message.
+     #[test]
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index e84f4d1e..6bc1d9ee 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -5,7 +5,7 @@
+ //! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+ //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census]
+-//!                     [--census-twice] [--values] [--clock-table FILE] [--yes]
++//!                     [--census-twice] [--repeat N] [--values] [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+@@ -18,7 +18,8 @@
+ //!       and each chip's efuse read twice (`--values`: the efuse words, the unit's own); with `--until adc-start`
+ //!       (hardware code 3) then the ADCs started from OOS's own bootstrap, the unit's cal_adc.hex, the training, the
+ //!       core alignment and QADC as the stock start does, and every ADC register but the OTP group read after it; no
+-//!       acquisition is armed. Run on an MHO984 (hardware code 3).
++//!       acquisition is armed (`--repeat N`: then N restarts, each a supply cycle, the front ends' set-up and the ADC
++//!       start again, compared with each other, and the S4 criteria met or not). Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -56,8 +57,9 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+ }
+ 
+ /// The options of the commands here that take a value.
+-const VALUED: [&str; 11] = [
++const VALUED: [&str; 12] = [
+     "--hw-code",
++    "--repeat",
+     "--until",
+     "--clock-table",
+     "--compare",
+@@ -90,8 +92,8 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+     match cmd {
+         "help" | "--help" | "-h" => {
+             println!(
+-                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|cycle|census] [--census-twice] \
+-                 [--values] [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
++                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|cycle|census] [--census-twice] \
++                 [--repeat N] [--values] [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                  only. Nothing else drives {} hardware.",
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index 3bbcb17c..e4f5952a 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -20,8 +20,10 @@
+ //! **What OOS adds** (stop where the stock start carries on): a cal_adc.hex that fails its checks or holds
+ //! a field outside its setter's range stops the step before the first ADC write; a bridge read without its valid bit
+ //! stops at once; a SYNC scan without an edge, a data-line training without a reference or with a group that fails, and
+-//! a QADC that is not done in 2 s stop the step, where the stock start ignores each. No step writes anything to clean
+-//! up after a failure: the owner powers the unit off.
++//! a QADC that is not done in 2 s stop the step, where the stock start ignores each. After the taps OOS checks every
++//! line at its applied tap with the scan's own test (`line_check`, which stock does not make: only writes the scan makes,
++//! then data mode 4 again), and a line that fails stops the step before the core alignment. No step writes anything to
++//! clean up after a failure: the owner powers the unit off.
+ //!
+ //! **Verified on the unit** (an MHO984, hardware code 3, warm starts). The
+ //! sequence is the stock program's.
+@@ -775,6 +777,31 @@ pub struct Lines {
+     pub taps: [[Option<[Window; GROUP]>; 2]; UNITS],
+ }
+ 
++/// The check of every line at its applied tap (`line_check`): per unit the reads of 0x1024 and 0x1028, and per line
++/// whether its feedback bit holds the reference's level.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct LineCheck {
++    pub reads: [(u32, u32); UNITS],
++    pub pass: [[bool; LINES]; UNITS],
++}
++
++impl LineCheck {
++    /// The lines that failed, as `ADC u line l`.
++    pub fn failed(&self) -> Vec<String> {
++        (0..UNITS)
++            .flat_map(|u| (0..LINES).filter(move |&l| !self.pass[u][l]).map(move |l| format!("ADC {} line {}", u, l)))
++            .collect()
++    }
++}
++
++/// Whether each line of one unit passes at its applied tap: its bit of the feedback (`feedback`, as the scan combines
++/// it) holds the level of the reference (`Reference::polarity`), which is what the window search requires of a line
++/// at the taps it counts.
++pub fn line_pass(r1024: u32, r1028: u32, r: &Reference) -> [bool; LINES] {
++    let w = feedback(r1024, r1028);
++    std::array::from_fn(|l| (w >> l & 1 != 0) == r.polarity)
++}
++
+ /// What the start did: counts, the results of each step, the words it left.
+ #[derive(Clone, Debug)]
+ pub struct Report {
+@@ -788,6 +815,8 @@ pub struct Report {
+     pub sync_seen: [[bool; 8]; UNITS],
+     pub sync: Option<[u16; UNITS]>,
+     pub lines: Option<Lines>,
++    /// The check of every line at its applied tap, after the taps.
++    pub line_check: Option<LineCheck>,
+     /// What each core alignment read (`codes`) and wrote (`words`).
+     pub align: Vec<dl::CoreAlign>,
+     /// QADC: the time to the last core done, and the polls.
+@@ -1033,6 +1062,26 @@ impl<'a, I: Io> Start<'a, I> {
+         }
+     }
+ 
++    /// The check of every line at its applied tap (OOS's addition): the scan's own test
++    /// under the scan's conditions, at each line's tap instead of one tap for all: data mode 2 (the test pattern) on
++    /// both units, synchronization, per unit its selection, the calibration pulse and the two feedback reads, then data
++    /// mode 4. Every write is one the scan makes; nothing else is written. A line passes when its feedback bit holds
++    /// the reference's level (`line_pass`).
++    fn line_check(&mut self, r: &Reference) -> Result<LineCheck, String> {
++        self.data_mode(MODE_2)?;
++        self.sync();
++        let mut reads = [(0u32, 0u32); UNITS];
++        for (u, read) in reads.iter_mut().enumerate() {
++            self.select_unit(u);
++            self.set_select(self.select & !dl::LATCH);
++            self.set_select(self.select | dl::LATCH);
++            self.set_select(self.select & !dl::LATCH);
++            *read = (self.fpga_rd(dl::CHECK[0]), self.fpga_rd(dl::CHECK[1]));
++        }
++        self.data_mode(MODE_4)?;
++        Ok(LineCheck { reads, pass: reads.map(|(a, c)| line_pass(a, c, r)) })
++    }
++
+     /// One core alignment as the stock start calls it (synchronization requested, alignment enabled): 0x1014's
+     /// configuration byte (`datalines::ALIGN_MODE`), data mode 4,
+     /// synchronization, then `datalines::core_align_with` on the words the stock start keeps (`AlignWords::Kept`: one
+@@ -1089,8 +1138,8 @@ impl<'a, I: Io> Start<'a, I> {
+ }
+ 
+ /// The ADCs' start, in the stock start's order: the bootstrap and its tail, the mode-0 corrections from `m`, the
+-/// SYNC-delay scan, the data-line scan, its taps, the core alignment, QADC, data mode 4, the core alignment again, 1
+-/// ms. The report (so far, after a failure) and Err with the reason (the step's message adds `bringup::POWER_OFF`). Between the
++/// SYNC-delay scan, the data-line scan, its taps, OOS's check of every line at its tap, the core alignment, QADC, data
++/// mode 4, the core alignment again, 1 ms. The report (so far, after a failure) and Err with the reason (the step's message adds `bringup::POWER_OFF`). Between the
+ /// bootstrap and the mode-0 corrections the stock start initializes its processing blocks and tests DDR; this start
+ /// does not.
+ pub fn run(io: &mut impl Io, m: &Mode0) -> (Report, Result<(), String>) {
+@@ -1103,6 +1152,7 @@ pub fn run(io: &mut impl Io, m: &Mode0) -> (Report, Result<(), String>) {
+         sync_seen: [[false; 8]; UNITS],
+         sync: None,
+         lines: None,
++        line_check: None,
+         align: Vec::new(),
+         qadc_us: None,
+         qadc_polls: 0,
+@@ -1155,6 +1205,19 @@ fn steps<I: Io>(st: &mut Start<I>, m: &Mode0) -> Result<(), String> {
+     let taps: [[u32; LINES]; UNITS] =
+         std::array::from_fn(|u| std::array::from_fn(|l| lines.taps[u][l / GROUP].map_or(0, |g| g[l % GROUP].tap)));
+     st.load_taps(&taps);
++    let rf = reference.ok_or("no reference")?;
++    let check = st.line_check(&rf).map_err(|e| format!("line check: {}", e))?;
++    st.r.line_check = Some(check.clone());
++    let failed = check.failed();
++    if !failed.is_empty() {
++        return Err(format!(
++            "line check at the applied taps: {} of {} lines do not hold the reference's level ({}); data mode 4 \
++             restored, nothing aligned",
++            failed.len(),
++            UNITS * LINES,
++            failed.join(", ")
++        ));
++    }
+     st.core_align().map_err(|e| format!("core alignment 1: {}", e))?;
+     st.qadc()?;
+     st.data_mode(MODE_4).map_err(|e| format!("data mode 4: {}", e))?;
+@@ -1205,6 +1268,14 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
+             if let Some(n) = groups.iter().flatten().flat_map(|g| g.iter().map(|x| x.width)).min() {
+                 out.push(format!("data lines: ADC {} narrowest window {} taps", u, n));
+             }
++            if let Some(runs) = line_runs(l)[u] {
++                let n = runs.iter().min().copied().unwrap_or(0);
++                out.push(format!(
++                    "data lines: ADC {} narrowest run of its own at the applied taps {} taps (OOS's margin report)",
++                    u, n
++                ));
++                out.extend(dl::margin_warning(u, &dl::thin_lines(&runs)));
++            }
+         }
+         if values {
+             for (u, row) in l.reads.iter().enumerate() {
+@@ -1213,6 +1284,21 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
+             }
+         }
+     }
++    if let Some(c) = &r.line_check {
++        let per: Vec<String> = (0..UNITS)
++            .map(|u| format!("ADC {} {} of {} lines pass", u, c.pass[u].iter().filter(|&&p| p).count(), LINES))
++            .collect();
++        let failed = c.failed();
++        out.push(format!(
++            "line check at the applied taps (test pattern, each line at its tap): {}{}",
++            per.join(", "),
++            if failed.is_empty() { String::new() } else { format!("; FAILED: {}", failed.join(", ")) }
++        ));
++        if values {
++            let w: Vec<String> = c.reads.iter().map(|(a, b)| format!("{:08x}/{:08x}", a, b)).collect();
++            out.push(format!("line check: 0x1024/0x1028 of ADC 0 and 1: {}", w.join(" ")));
++        }
++    }
+     for (k, a) in r.align.iter().enumerate() {
+         let (m, sel) = (mismatch(a), selections(a));
+         let warn: Vec<String> = (0..UNITS).filter(|&u| m[u]).map(|u| format!("ADC {}", u)).collect();
+@@ -1244,6 +1330,221 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
+     out
+ }
+ 
++/// The restarts the stage's pass asks for after the first start: ten, each after a supply cycle.
++pub const RESTARTS: usize = 10;
++
++/// One start as the S4 criteria and the comparison of restarts see it (`summary`).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Summary {
++    /// The start ran to its end (the census after it included).
++    pub completed: bool,
++    pub census_valid: bool,
++    pub sync: Option<[u16; UNITS]>,
++    pub taps: Option<[[u32; LINES]; UNITS]>,
++    /// The narrowest window per unit.
++    pub narrowest: [Option<usize>; UNITS],
++    /// Per unit the lines whose run at the applied tap is under OOS's margin (`datalines::thin_lines`), with their
++    /// runs.
++    pub thin: [Vec<(usize, usize)>; UNITS],
++    /// Each core alignment's selections.
++    pub selections: Vec<[[u32; 2]; UNITS]>,
++    /// Whether every line passed the check at its applied tap; None when the check did not run.
++    pub lines_pass: Option<bool>,
++    pub qadc_us: Option<u64>,
++}
++
++/// The summary of the start `r` reported, whether it `completed` and whether its census came back valid.
++pub fn summary(r: &Report, completed: bool, census_valid: bool) -> Summary {
++    let lines = r.lines.as_ref();
++    let narrowest = lines.map_or([None; UNITS], applied_runs);
++    let thin =
++        lines.map_or([Vec::new(), Vec::new()], |l| line_runs(l).map(|r| r.map_or(Vec::new(), |r| dl::thin_lines(&r))));
++    let taps = lines.and_then(|l| {
++        l.taps.iter().all(|g| g.iter().all(Option::is_some)).then(|| {
++            std::array::from_fn(|u| std::array::from_fn(|i| l.taps[u][i / GROUP].map_or(0, |g| g[i % GROUP].tap)))
++        })
++    });
++    Summary {
++        completed,
++        census_valid,
++        sync: r.sync,
++        taps,
++        narrowest,
++        thin,
++        selections: r.align.iter().map(selections).collect(),
++        lines_pass: r.line_check.as_ref().map(|c| c.failed().is_empty()),
++        qadc_us: r.qadc_us,
++    }
++}
++
++/// The width of the run of taps on line `line` of the feedback words `words` that holds the reference's level
++/// (`polarity`) and contains `tap`; 0 when the tap itself does not hold it. This is the line's own window at its applied
++/// tap, which can be narrower than the width the window search chose the tap from (a left-only match takes the
++/// reference's width).
++pub fn run_at(words: &[u32; TAPS], line: usize, tap: u32, polarity: bool) -> usize {
++    let at = |t: usize| (words[t] >> line & 1 != 0) == polarity;
++    let t = tap as usize;
++    if t >= TAPS || !at(t) {
++        return 0;
++    }
++    let lo = (0..t).rev().take_while(|&k| at(k)).count();
++    let hi = (t + 1..TAPS).take_while(|&k| at(k)).count();
++    lo + 1 + hi
++}
++
++/// Per unit every line's own run at its applied tap (`run_at`), line n at index n (lines 0 to 13 group 0, 14 to 27
++/// group 1); None for a unit the training gave no taps.
++pub fn line_runs(l: &Lines) -> [Option<[usize; LINES]>; UNITS] {
++    let Some(r) = l.reference else { return [None; UNITS] };
++    std::array::from_fn(|u| {
++        let words: [u32; TAPS] = std::array::from_fn(|t| feedback(l.reads[u][t].0, l.reads[u][t].1));
++        (0..LINES)
++            .map(|i| l.taps[u][i / GROUP].map(|g| run_at(&words, i, g[i % GROUP].tap, r.polarity)))
++            .collect::<Option<Vec<usize>>>()
++            .and_then(|v| v.try_into().ok())
++    })
++}
++
++/// Per unit the narrowest of its lines' own runs at their applied taps (`line_runs`), None when the training gave no
++/// taps.
++pub fn applied_runs(l: &Lines) -> [Option<usize>; UNITS] {
++    line_runs(l).map(|r| r.and_then(|r| r.into_iter().min()))
++}
++
++type Check = (&'static str, fn(&Summary) -> bool);
++
++/// The criteria every start must meet (the stage's pass, per start).
++const CHECKS: [Check; 4] = [
++    ("start completed", |s| s.completed),
++    ("both core alignments agree", |s| s.selections.len() == 2 && s.selections[0] == s.selections[1]),
++    ("every line passes at its applied tap", |s| s.lines_pass == Some(true)),
++    ("census 3 valid", |s| s.census_valid),
++];
++
++/// Whether start `s` meets every criterion of a single start; Err names those it does not meet. The bring-up checks it
++/// before any later hardware step (a restart).
++pub fn start_ok(s: &Summary) -> Result<(), String> {
++    let unmet: Vec<&str> = CHECKS.iter().filter(|(_, ok)| !ok(s)).map(|(n, _)| *n).collect();
++    if unmet.is_empty() {
++        Ok(())
++    } else {
++        Err(format!("the start does not meet: {}; nothing more is started", unmet.join("; ")))
++    }
++}
++
++/// The S4 criteria over `starts` (the first start, then each restart): one line naming each criterion met or unmet,
++/// with the count of starts that met it, and whether every criterion checked here is met. The comparison of census 3
++/// with the stock system's own `:CALibration:ADC:REG?` is the owner's, under stock, and is named as not checked here.
++pub fn criteria(starts: &[Summary]) -> (String, bool) {
++    let n = starts.len();
++    let mut all = n > 0;
++    let mut parts: Vec<String> = CHECKS
++        .iter()
++        .map(|(name, ok)| {
++            let k = starts.iter().filter(|s| ok(s)).count();
++            all &= k == n;
++            format!("{}: {} ({} of {} starts)", name, if k == n && n > 0 { "met" } else { "UNMET" }, k, n)
++        })
++        .collect();
++    let narrowest: Vec<String> = (0..UNITS)
++        .map(|u| {
++            let w: Vec<usize> = starts.iter().filter_map(|s| s.narrowest[u]).collect();
++            w.iter().min().map_or(format!("ADC {} no taps", u), |m| format!("ADC {} {} taps", u, m))
++        })
++        .collect();
++    parts.push(format!(
++        "margin: narrowest run {} (OOS's report; stock accepts a line by its match at the reference positions)",
++        narrowest.join(", ")
++    ));
++    let restarts = n.saturating_sub(1);
++    all &= restarts >= RESTARTS;
++    parts.push(format!(
++        "{} restarts: {} ({} done)",
++        RESTARTS,
++        if restarts >= RESTARTS { "met" } else { "UNMET" },
++        restarts
++    ));
++    parts.push(
++        "census 3 against the stock system's :CALibration:ADC:REG?: not checked here (the owner's comparison under \
++         stock)"
++            .into(),
++    );
++    let verdict =
++        if all { "; the automated criteria met: S4 passes once the owner's stock comparison agrees" } else { "" };
++    (format!("S4 criteria: {}{}", parts.join("; "), verdict), all)
++}
++
++/// How the starts' results spread (`starts` as in `criteria`): the SYNC codes, the taps, the alignment selections, the
++/// narrowest windows and QADC's time, as counts and ranges.
++pub fn spread_lines(starts: &[Summary]) -> Vec<String> {
++    let n = starts.len();
++    let distinct = |v: Vec<String>| {
++        let mut v = v;
++        v.sort();
++        v.dedup();
++        v.len()
++    };
++    let mut out = Vec::new();
++    let syncs: Vec<[u16; UNITS]> = starts.iter().filter_map(|s| s.sync).collect();
++    let k = distinct(syncs.iter().map(|s| format!("{:?}", s)).collect());
++    let range = |u: usize| {
++        let c = syncs.iter().map(|s| s[u]);
++        format!("{} to {}", c.clone().min().unwrap_or(0), c.max().unwrap_or(0))
++    };
++    out.push(format!(
++        "SYNC codes: {} distinct pair(s) over {} of {} starts (ADC 0 {}, ADC 1 {})",
++        k,
++        syncs.len(),
++        n,
++        range(0),
++        range(1)
++    ));
++    let taps: Vec<[[u32; LINES]; UNITS]> = starts.iter().filter_map(|s| s.taps).collect();
++    if let Some(first) = taps.first() {
++        let mut moved = 0;
++        let mut widest = 0;
++        for u in 0..UNITS {
++            for l in 0..LINES {
++                let (lo, hi) =
++                    taps.iter().fold((first[u][l], first[u][l]), |(a, b), t| (a.min(t[u][l]), b.max(t[u][l])));
++                moved += (hi != lo) as usize;
++                widest = widest.max(hi - lo);
++            }
++        }
++        out.push(format!(
++            "taps: {} of {} lines took more than one tap over {} starts, at most {} taps apart",
++            moved,
++            UNITS * LINES,
++            taps.len(),
++            widest
++        ));
++    }
++    let sel = distinct(starts.iter().flat_map(|s| s.selections.iter().map(|x| format!("{:?}", x))).collect());
++    out.push(format!("core alignment selections: {} distinct over {} starts (both passes)", sel, n));
++    for u in 0..UNITS {
++        let w: Vec<usize> = starts.iter().filter_map(|s| s.narrowest[u]).collect();
++        out.push(format!(
++            "narrowest run at the applied taps, ADC {}: {} to {} taps over {} starts",
++            u,
++            w.iter().min().unwrap_or(&0),
++            w.iter().max().unwrap_or(&0),
++            w.len()
++        ));
++    }
++    for u in 0..UNITS {
++        let thin: Vec<&[(usize, usize)]> = starts.iter().map(|s| &s.thin[u][..]).collect();
++        out.extend(dl::spread_warning(u, &thin));
++    }
++    let q: Vec<u64> = starts.iter().filter_map(|s| s.qadc_us).collect();
++    out.push(format!(
++        "QADC: {} to {} ms over {} starts",
++        q.iter().min().unwrap_or(&0) / 1000,
++        q.iter().max().unwrap_or(&0) / 1000,
++        q.len()
++    ));
++    out
++}
++
+ /// The `adc` step's reads before the start (registers of both ADCs as `(register, answer word)`): Ok only when every
+ /// read came back valid. The start writes 226 words before its first read, so an ADC that does not answer is refused
+ /// before them. Err names the reads that were not valid.
+@@ -1430,7 +1731,6 @@ mod tests {
+         log: Vec<(char, u32, u32)>,
+         answer: u32,
+         control: u32,
+-        delay: u32,
+         now: u64,
+         /// Codes of register 6 at which bit 1 of register 7 reads 1, per unit.
+         sync_high: [std::ops::Range<u16>; UNITS],
+@@ -1445,6 +1745,12 @@ mod tests {
+         invalid_at: Option<u8>,
+         adc_reads: Vec<(usize, u8)>,
+         adc_writes: Vec<(usize, u8, u16)>,
++        /// Per unit and line the tap loaded (0x1018 writes with a group bit load the masked lines of the selected unit).
++        taps: [[u32; LINES]; UNITS],
++        /// Rising edges of the calibration pulse (0x1014 bit 2) so far, and a line whose feedback bit is inverted after
++        /// this many: (pulses, unit, line).
++        latches: usize,
++        flip: Option<(usize, usize, usize)>,
+     }
+ 
+     impl Board {
+@@ -1454,7 +1760,9 @@ mod tests {
+                 log: Vec::new(),
+                 answer: 0,
+                 control: 0,
+-                delay: 0,
++                taps: [[0; LINES]; UNITS],
++                latches: 0,
++                flip: None,
+                 now: 0,
+                 sync_high: [0..3, 0..5],
+                 window: 8..20,
+@@ -1507,8 +1815,20 @@ mod tests {
+                         self.regs[unit][reg as usize] = v as u16;
+                     }
+                 }
+-                0x1014 => self.control = v,
+-                0x1018 => self.delay = v,
++                0x1014 => {
++                    self.latches += (v & dl::LATCH != 0 && self.control & dl::LATCH == 0) as usize;
++                    self.control = v;
++                }
++                0x1018 => {
++                    let unit = if self.control >> 12 & 0xff == 2 { 1 } else { 0 };
++                    for j in 0..GROUP {
++                        for (g, base) in [(1 << 28, 0), (1 << 29, GROUP)] {
++                            if v & g != 0 && v >> (12 + j) & 1 != 0 {
++                                self.taps[unit][base + j] = v & 0x1ff;
++                            }
++                        }
++                    }
++                }
+                 _ => {}
+             }
+         }
+@@ -1519,10 +1839,14 @@ mod tests {
+                 0x1024 | 0x1028 => {
+                     let unit = if self.control >> 12 & 0xff == 2 { 1 } else { 0 };
+                     let first = if off == 0x1024 { 0 } else { GROUP };
+-                    let tap = self.delay & 0x1ff;
+                     (0..GROUP).fold(0, |w, j| {
+-                        let s = self.shift[unit][first + j];
+-                        w | ((tap >= s && self.window.contains(&(tap - s))) as u32) << j
++                        let (line, tap) = (first + j, self.taps[unit][first + j]);
++                        let s = self.shift[unit][line];
++                        let mut bit = tap >= s && self.window.contains(&(tap - s));
++                        if let Some((after, u, l)) = self.flip {
++                            bit ^= self.latches > after && u == unit && l == line;
++                        }
++                        w | (bit as u32) << j
+                     })
+                 }
+                 0x1030 => 0x0065_0065,
+@@ -1874,6 +2198,151 @@ mod tests {
+         assert!(selects.contains(&2));
+     }
+ 
++    /// The bus events from the last tap written to the first alignment word (the line check's place).
++    fn check_events(board: &Board) -> Vec<(char, u32, u32)> {
++        let last_tap = board.log.iter().rposition(|x| x.0 == 'w' && x.1 == 0x1018).unwrap();
++        let first_align = board.log.iter().position(|x| x.0 == 'w' && x.1 == 0x1020).unwrap();
++        board.log[last_tap + 1..first_align].to_vec()
++    }
++
++    // Break it catches: the check before the taps or after the alignment, a write the scan does not make (a tap, a
++    // carried bit), a line judged against the other level, data mode 2 left on.
++    #[test]
++    fn every_line_is_checked_at_its_tap_with_the_scans_writes_only() {
++        let mut board = Board::new();
++        let r = started(&mut board);
++        let c = r.line_check.unwrap();
++        assert!(c.failed().is_empty());
++        assert_eq!(c.pass, [[true; LINES]; UNITS]);
++        let ev = check_events(&board);
++        let reads: Vec<u32> = ev.iter().filter(|x| x.0 == 'r').map(|x| x.1).collect();
++        assert_eq!(reads[reads.len() - 4..], [0x1024, 0x1028, 0x1024, 0x1028]);
++        assert!(ev.iter().filter(|x| x.0 == 'w').all(|x| [0x3000, 0x1000, 0x1014].contains(&x.1)), "{:x?}", ev);
++        let modes: Vec<u16> = board.adc_writes.iter().filter(|w| w.1 == 0x0d).map(|w| w.2).collect();
++        let n = modes.len();
++        // scan: mode 2, mode 4; check: mode 2, mode 4; then the alignments' and QADC's mode 4
++        assert_eq!(modes[n - 10..n - 6], [0x550f, 0x550f, 0x520f, 0x520f], "{:x?}", modes);
++        assert!(line_pass(0, 0, &Reference { polarity: false, ..reference_of_test() }).iter().all(|&p| p));
++        assert!(line_pass(0, 0, &reference_of_test()).iter().all(|&p| !p));
++    }
++
++    fn reference_of_test() -> Reference {
++        Reference { center: 14, polarity: true, left: 9, right: 19, width: 12, end: 20 }
++    }
++
++    // Break it catches: a line that fails at its tap taken as passing, the core alignment after a failed check, data
++    // mode 4 not restored by the check.
++    #[test]
++    fn a_line_that_fails_at_its_tap_stops_the_start() {
++        let mut board = Board::new();
++        board.flip = Some((2 * TAPS, 1, 5));
++        let (r, e) = failed(&mut board);
++        assert!(e.contains("1 of 56 lines") && e.contains("ADC 1 line 5"), "{}", e);
++        assert_eq!(r.line_check.as_ref().unwrap().failed(), ["ADC 1 line 5"]);
++        assert!(r.align.is_empty());
++        assert!(!board.log.iter().any(|x| x.1 == 0x1020), "nothing aligned");
++        assert_eq!(board.adc_writes.last().map(|w| (w.1, w.2)), Some((0x0d, 0x520f)), "data mode 4 again");
++        let text = report_lines(&r, false).join("\n");
++        assert!(text.contains("ADC 1 27 of 28 lines pass; FAILED: ADC 1 line 5"), "{}", text);
++    }
++
++    // Break it catches: a criterion met by fewer than every start, ten restarts counted with the first start, the stock
++    // comparison claimed, a line under OOS's margin failing the start or left out of the spread's warning.
++    #[test]
++    fn the_s4_criteria_need_every_start_and_ten_restarts() {
++        let mut board = Board::new();
++        let r = started(&mut board);
++        let good = summary(&r, true, true);
++        assert_eq!(good.narrowest, [Some(12), Some(12)]);
++        assert_eq!(good.lines_pass, Some(true));
++        let (line, ok) = criteria(&vec![good.clone(); 11]);
++        assert!(ok, "{}", line);
++        assert!(line.contains("margin: narrowest run ADC 0 12 taps, ADC 1 12 taps (OOS's report"), "{}", line);
++        assert!(!line.contains("at least 9 taps"), "the margin is no criterion: {}", line);
++        assert!(line.ends_with("S4 passes once the owner's stock comparison agrees"), "{}", line);
++        assert!(line.contains("10 restarts: met (10 done)"), "{}", line);
++        assert!(line.contains(":CALibration:ADC:REG?: not checked here"), "{}", line);
++        let (line, ok) = criteria(&vec![good.clone(); 10]);
++        assert!(!ok && line.contains("10 restarts: UNMET (9 done)"), "{}", line);
++        // a line under OOS's margin is reported and warned of, never a failure: stock accepts a line by its match
++        let mut narrow = good.clone();
++        narrow.narrowest[1] = Some(8);
++        narrow.thin[1] = vec![(7, 8), (12, 8)];
++        let mut v = vec![good.clone(); 11];
++        v[4] = narrow;
++        let (line, ok) = criteria(&v);
++        assert!(ok && line.contains("margin: narrowest run ADC 0 12 taps, ADC 1 8 taps"), "{}", line);
++        assert!(start_ok(&v[4]).is_ok());
++        assert!(start_ok(&good).is_ok());
++        let w = spread_lines(&v).join("\n");
++        assert!(w.contains("WARNING: ADC 1 data line(s) 7+12 under OOS's margin of 9 taps in 1 of 11 starts"), "{}", w);
++        assert!(!spread_lines(std::slice::from_ref(&good)).join("\n").contains("WARNING"));
++        let mut other = good.clone();
++        other.selections[1][0][1] = 4;
++        assert!(criteria(&[other.clone()]).0.contains("both core alignments agree: UNMET (0 of 1"));
++        let mut moved = good.clone();
++        moved.taps.as_mut().unwrap()[0][3] += 2;
++        moved.sync = Some([3, 4]);
++        let s = spread_lines(&[good.clone(), moved, other]).join("\n");
++        assert!(s.contains("SYNC codes: 2 distinct pair(s) over 3 of 3 starts (ADC 0 2 to 3, ADC 1 4 to 4)"), "{}", s);
++        assert!(s.contains("taps: 1 of 56 lines took more than one tap over 3 starts, at most 2 taps apart"), "{}", s);
++        assert!(s.contains("core alignment selections: 2 distinct"), "{}", s);
++    }
++
++    // Break it catches: the S4 window taken from the width the tap was chosen with (a left-only match takes the
++    // reference's), not the line's own run at its tap; a tap off the run counted.
++    #[test]
++    fn the_s4_window_is_each_lines_own_run_at_its_tap() {
++        let w: [u32; TAPS] = std::array::from_fn(|t| if (8..13).contains(&t) { 1 } else { 0 });
++        assert_eq!(run_at(&w, 0, 10, true), 5);
++        assert_eq!(run_at(&w, 0, 8, true), 5);
++        assert_eq!(run_at(&w, 0, 13, true), 0);
++        assert_eq!(run_at(&w, 0, 13, false), 32 - 13);
++        // a left-only match: the reference (bit 2) holds taps 8 to 19, line 5 only 7 to 11
++        let words: [u32; TAPS] = std::array::from_fn(|t| {
++            (((8..20).contains(&t) as u32) << 2)
++                | (((7..12).contains(&t) as u32) << 5)
++                | if (8..20).contains(&t) { 0x3fdb } else { 0 } & !(1 << 5)
++        });
++        let r = reference(&words, 2).unwrap();
++        let g = windows(&words, 0, &r).unwrap();
++        assert_eq!(g[5].width, 12, "chosen with the reference's width");
++        assert_eq!(run_at(&words, 5, g[5].tap, r.polarity), 0, "its own run does not reach its tap");
++        let mut board = Board::new();
++        let st = started(&mut board);
++        assert_eq!(applied_runs(st.lines.as_ref().unwrap()), [Some(12), Some(12)]);
++    }
++
++    // Break it catches: a line of 9 taps at its tap warned of, a line of 8 not warned of or without its index and run,
++    // the margin taken for a failure of the start.
++    #[test]
++    fn a_line_under_the_margin_is_a_warning_not_a_failure() {
++        // a training whose ADC 1 line 20 (0x1028 bit 6) holds only taps 9 to 17 around its tap 13
++        let mut board = Board::new();
++        let mut st = started(&mut board);
++        for (t, read) in st.lines.as_mut().unwrap().reads[1].iter_mut().enumerate() {
++            if !(9..18).contains(&t) {
++                read.1 &= !(1 << 6);
++            }
++        }
++        let text = report_lines(&st, false).join("\n");
++        assert!(text.contains("ADC 1 narrowest run of its own at the applied taps 9 taps"), "{}", text);
++        assert!(text.contains("(OOS's margin report)"), "{}", text);
++        assert!(!text.contains("WARNING"), "9 taps is not under the margin");
++        assert!(summary(&st, true, true).thin.iter().all(Vec::is_empty));
++        // line 20 over 8 taps: warned of, with its run
++        for (t, read) in st.lines.as_mut().unwrap().reads[1].iter_mut().enumerate() {
++            if t == 17 {
++                read.1 &= !(1 << 6);
++            }
++        }
++        let text = report_lines(&st, false).join("\n");
++        assert!(text.contains("WARNING: ADC 1 data line(s) 20 (8 taps) hold the reference's level"), "{}", text);
++        let s = summary(&st, true, true);
++        assert_eq!(s.thin[1], [(20, 8)]);
++        assert!(start_ok(&s).is_ok());
++    }
++
+     // Break it catches: an ADC start after a prerequisite read that was not valid; a census that goes on after an
+     // answer without its valid bit or reads the OTP group.
+     #[test]
+diff --git a/hal/src/mho/datalines.rs b/hal/src/mho/datalines.rs
+index ecdffec8..42da3cf5 100644
+--- a/hal/src/mho/datalines.rs
++++ b/hal/src/mho/datalines.rs
+@@ -29,9 +29,59 @@ pub const CHECK: [u32; 2] = [0x1024, 0x1028];
+ pub const LINES: usize = 28;
+ pub const GROUP: usize = 14;
+ pub const TAPS: usize = 32;
+-/// The narrowest run of equal check bits taken as a window.
++/// The narrowest run of equal check bits taken as a window: the stock training's minimum for its reference (ADC 0's
++/// feedback bit 2), which accepts the other lines by their match at the reference's taps (`MARGIN_RUN`);
++/// and the windows of the calibration here.
+ pub const MIN_RUN: usize = 9;
+ 
++/// OOS's margin report on the data lines: a line whose own run at its applied tap (`adc_start::run_at`) is narrower
++/// than this is named in a warning. It is OOS's margin, not a stock limit: the stock training requires a run of at least
++/// `MIN_RUN` taps only of its reference (ADC 0's feedback bit 2) and accepts every line whose feedback holds
++/// the reference's level at the reference's centre, left or right tap, whatever that line's own run; OOS's line check
++/// (every line at its applied tap) is what stops a start.
++pub const MARGIN_RUN: usize = MIN_RUN;
++
++/// The lines (by index) whose run in `runs` is under `MARGIN_RUN`, with their runs.
++pub fn thin_lines(runs: &[usize; LINES]) -> Vec<(usize, usize)> {
++    (0..LINES).filter(|&i| runs[i] < MARGIN_RUN).map(|i| (i, runs[i])).collect()
++}
++
++/// The margin report's warning for unit `u` with the lines under the margin `thin`, None when there are none.
++pub fn margin_warning(u: usize, thin: &[(usize, usize)]) -> Option<String> {
++    (!thin.is_empty()).then(|| {
++        let l: Vec<String> = thin.iter().map(|(i, n)| format!("{} ({} taps)", i, n)).collect();
++        format!(
++            "WARNING: ADC {} data line(s) {} hold the reference's level over fewer than {} taps around their applied \
++             taps (OOS's margin report, not a failure: stock accepts a line by its match at the reference's centre, \
++             left or right tap)",
++            u,
++            l.join(", "),
++            MARGIN_RUN
++        )
++    })
++}
++
++/// The margin report's warning over several starts for unit `u`, `thin` the lines under the margin of each start: the
++/// lines under it in any start and in how many starts; None when none was.
++pub fn spread_warning(u: usize, thin: &[&[(usize, usize)]]) -> Option<String> {
++    let k = thin.iter().filter(|t| !t.is_empty()).count();
++    let mut l: Vec<usize> = thin.iter().flat_map(|t| t.iter().map(|x| x.0)).collect();
++    l.sort();
++    l.dedup();
++    let l: Vec<String> = l.iter().map(usize::to_string).collect();
++    (k > 0).then(|| {
++        format!(
++            "WARNING: ADC {} data line(s) {} under OOS's margin of {} taps in {} of {} starts (OOS's margin report, not \
++             a failure)",
++            u,
++            l.join("+"),
++            MARGIN_RUN,
++            k,
++            thin.len()
++        )
++    })
++}
++
+ /// The ADC register whose bits 11:8 choose the output: test pattern while scanning, normal data otherwise.
+ pub const ADC_MODE: u32 = 0x0d;
+ const MODE_FIELD: u16 = 0xf << 8;

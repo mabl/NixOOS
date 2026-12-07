@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 05:20:00 +0100
+Subject: [PATCH] clk: rockchip: rk3399: report the MIPI D-PHY reference clock
+ rate
+
+The internal D-PHY of the RK3399 MIPI DSI hosts takes its PLL reference
+from SCLK_DPHY_PLL, a gate of the 24 MHz oscillator (clk_dphy_pll from
+clk_mipidphy_ref from xin24m in Linux's clk-rk3399.c). It is the "ref"
+clock of the dsi@ff960000 and dsi@ff968000 nodes, and
+dw_mipi_dsi_rockchip computes the D-PHY PLL dividers from its rate.
+
+rk3399_clk_get_rate() does not know the clock and returns -ENOENT,
+which the DSI driver then uses as the reference frequency, so no
+divider search on the RK3399 can succeed. Report the oscillator rate.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/clk/rockchip/clk_rk3399.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/clk/rockchip/clk_rk3399.c b/drivers/clk/rockchip/clk_rk3399.c
+index 6e87db18..c0b1c9cb 100644
+--- a/drivers/clk/rockchip/clk_rk3399.c
++++ b/drivers/clk/rockchip/clk_rk3399.c
+@@ -977,6 +977,7 @@ static ulong rk3399_clk_get_rate(struct clk *clk)
+ 	case SCLK_UART3:
+ 	case SCLK_USB3OTG0_REF:
+ 	case SCLK_USB3OTG1_REF:
++	case SCLK_DPHY_PLL:
+ 		return OSC_HZ;
+ 	case PCLK_HDMI_CTRL:
+ 		break;

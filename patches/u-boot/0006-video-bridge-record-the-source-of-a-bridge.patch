@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:08:09 +0100
+Subject: [PATCH] video: bridge: record the source of a bridge
+
+A bridge with more than one input, such as a Rockchip DSI host that
+either VOP can feed, has to know which input is in use to route it, and
+a display controller has to know whether another controller already
+drives a bridge. The display uclass has this in struct display_plat
+(src_dev and source_id, set by the controller before it probes the
+display); bridges have nothing alike, so a bridge driver can only guess
+its source.
+
+Add struct video_bridge_plat with the same two fields as uclass
+platform data: the device that drives the bridge, NULL while none does,
+and the input endpoint it drives. The source sets them before it
+attaches the bridge.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/bridge/video-bridge-uclass.c |  1 +
+ include/video_bridge.h                     | 17 +++++++++++++++++
+ 2 files changed, 18 insertions(+)
+
+diff --git a/drivers/video/bridge/video-bridge-uclass.c b/drivers/video/bridge/video-bridge-uclass.c
+index 1b8aa12b..e57afccd 100644
+--- a/drivers/video/bridge/video-bridge-uclass.c
++++ b/drivers/video/bridge/video-bridge-uclass.c
+@@ -147,5 +147,6 @@ UCLASS_DRIVER(video_bridge) = {
+ 	.id		= UCLASS_VIDEO_BRIDGE,
+ 	.name		= "video_bridge",
+ 	.per_device_auto	= sizeof(struct video_bridge_priv),
++	.per_device_plat_auto	= sizeof(struct video_bridge_plat),
+ 	.pre_probe	= video_bridge_pre_probe,
+ };
+diff --git a/include/video_bridge.h b/include/video_bridge.h
+index 00e98045..f7802411 100644
+--- a/include/video_bridge.h
++++ b/include/video_bridge.h
+@@ -22,6 +22,23 @@ struct video_bridge_priv {
+ 	struct gpio_desc hotplug;
+ };
+ 
++/**
++ * struct video_bridge_plat - uclass platform data for video bridges
++ *
++ * The device that sends a bridge its video data sets these before it
++ * attaches the bridge, so that a bridge with several inputs can select
++ * the one in use and a second source can see that the bridge is taken.
++ *
++ * @src_dev:	Device that sends the bridge its video data (e.g. a display
++ *		controller), NULL while no device uses the bridge
++ * @source_id:	Input endpoint of the bridge that @src_dev drives: the
++ *		"reg" of the endpoint in the bridge's input port
++ */
++struct video_bridge_plat {
++	struct udevice *src_dev;
++	int source_id;
++};
++
+ /**
+  * Operations for video bridges
+  */

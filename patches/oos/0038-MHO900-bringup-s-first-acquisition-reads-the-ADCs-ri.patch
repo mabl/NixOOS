@@ -1,0 +1,339 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 21:01:43 +0100
+Subject: [PATCH] MHO900: bringup's first acquisition reads the ADCs right
+ after their channel mode (census 4)
+
+Census 3 reads both ADCs after the ADC start, before the first
+acquisition's ADC channel-mode writes, which set the input mux and the
+mode's corrections (22 registers per ADC: 0x54, 0x55, 0x09, 0x01, 0x04,
+0x05, 0x14 + 8k, 0x15 + 8k). A comparison with the stock system's own
+read-back (:CALibration:ADC:REG?) of a unit acquiring in the same
+channel mode needs the ADCs as that step leaves them.
+
+first_frame reads every ADC register but the OTP group 0x5f to 0x65
+twice back to back right after the ADC channel-mode writes, before any
+acquisition word and before anything is armed (census 4,
+first_frame::CENSUS; adc_start::census, which census_after calls for
+census 3, with the same checks: no read of the OTP group, a read not
+valid stops). The reads go into first_frame::Report::census, outside the
+step's counts. bringup prints them as census 3's lines (`census 4 ADC n:
+...`, raw words, for the owner's terminal or log only), the live
+registers, and census 4 against the last words written
+(adc_start::after_start), also when a later part of the step fails.
+Tests: census 4 holds every census register of both ADCs, read ADC 0
+then ADC 1, each register twice in a row, with the words as read; its
+reads come right after the channel mode's last bridge transfer and
+before the acquisition's first word (the ADC ordering) and the arm, none
+reaches the OTP group, and a read not valid stops the step before any
+frame is read.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --until first-frame` prints
+census 4 after the ADC channel-mode writes; the acquisition's writes are
+unchanged. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-census-4.md       |  4 ++
+ docs/mho.md                       |  2 +-
+ docs/protocols/mho-acquisition.md | 14 +++++--
+ fpgad/src/mho/bringup.rs          | 38 ++++++++++++------
+ hal/src/mho/adc_start.rs          | 12 ++++--
+ hal/src/mho/first_frame.rs        | 67 ++++++++++++++++++++++++++++++-
+ 6 files changed, 115 insertions(+), 22 deletions(-)
+ create mode 100644 changelog.d/mho-census-4.md
+
+diff --git a/changelog.d/mho-census-4.md b/changelog.d/mho-census-4.md
+new file mode 100644
+index 00000000..38f7103f
+--- /dev/null
++++ b/changelog.d/mho-census-4.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900 bring-up: `--until first-frame` reads every ADC register but the OTP group right after the ADC channel-mode
++  writes (census 4, read only), for a comparison with the stock system in the same channel mode ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index ff9b4815..d5f3aeee 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -207,7 +207,7 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+ | `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+-| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, default 0), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, default 0; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single. The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
++| `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, default 0), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, default 0; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index e5cc420e..1ea45ef4 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -339,9 +339,10 @@ at the reference's centre, left or right tap, so a narrower line is a thin margi
+ census 3 with the stock system's own
+ `:CALibration:ADC:REG?` is the owner's, under stock, and named as not checked, so the line ends "S4 passes once the
+ owner's stock comparison agrees" at best. A start that misses a criterion of its own stops the run before any later
+-hardware step (a restart, the first acquisition). **Verified on the unit** (an MHO984, hardware code 3, warm): a start
+-and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid; ADC 1's narrowest
+-run 9 taps.
++hardware step (a restart, the first acquisition). The comparison with the stock system itself uses census 4 (section
++1.4), which reads the ADCs in the first acquisition's channel mode. **Verified on the unit** (an MHO984, hardware code
++3, warm): a start and ten restarts completed, every line passing at its tap, both alignments agreeing, census 3 valid;
++ADC 1's narrowest run 9 taps.
+ 
+ ### 1.4 The first acquisition without a recording (hardware code 3)
+ 
+@@ -371,7 +372,8 @@ are the bench's choice (0 and 0 by default, the traced case). In order:
+    route (CH4's codes 6 and 7) and pattern (2, 1, 2, 1) with a read of 0x201c that is only diagnostic, mode 0, the IIR
+    word for DC, holdoff type 4 and 8 ns, 0x2264 bit 16 cleared, AUTO's enable and its timers (5 ms, 200 ms);
+ 4. **the scope configuration**: ADC channel mode 3 (`adc_start::apply_mode3`: the mux words 0x1084 and 0x0002 per ADC,
+-   then section 1.3's corrections with `cal_adc`'s mode-3 fields, the offset bypass branch); the acquisition (0x1004:
++   then section 1.3's corrections with `cal_adc`'s mode-3 fields, the offset bypass branch); census 4 (OOS's addition,
++   below); the acquisition (0x1004:
+    ADC ordering, the Average/Sinc rate selection, inversion, filter flags, mode 0; 0x4008 analog processing; the channel
+    delays 0x1080/0x1084 with the preprocessing reset; the rate 0x10d0, 0x10d8 = 50, 0x10d4; the Stray bypass again;
+    0x1328 delay code 13; 0x10b0, 0x1148, 0x404c = 5; 0x10dc; depth 10,000, pre and post 5000 each, allocation 512); the
+@@ -411,6 +413,10 @@ a read that returns another size (no second read completes a short one) stops it
+ edges at 1 kHz within 1 % (the probe compensation output), and every Run frame must agree with it (frequency within 1
+ %, levels within 3 % of its swing). Before the first write the 0x1000 word the ADC start left must hold only the bits
+ its owner sets, and no front-end write may select an efuse read or a fuse type (0x2a bit 9, 0x2b bit 12 and bits 9:8).
++Right after the ADC channel-mode writes, before anything is armed, it reads every ADC register of both ADCs but the OTP
++group 0x5f to 0x65 twice back to back (census 4, read only, as census 3 reads; a read not valid stops the step), so
++that the ADCs' state in channel mode 3 can be compared with the stock system's in the same mode (CH4 alone); its
++bridge accesses are not in the step's counts.
+ 
+ `oos-fpgad bringup --hw-code 3 --until first-frame` runs it after `adc-start` (docs/mho.md), saves the raw frames to
+ a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (readable by root alone; `single.bin`, `run.bin`), then runs the stop
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 7ae0d26d..5dfb5348 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -40,7 +40,8 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ ///
+ /// `first-frame` runs only when named, after `adc-start` (and so `afe` and `adc`): the first acquisition
+ /// (`first_frame`): CH4's front end, the edge trigger and the scope configuration from OOS's formulas and the unit's
+-/// calibration, one Single and then continuous Run, each frame read from the card-to-host stream.
++/// calibration, with census 4 of both ADCs right after the ADC channel-mode writes (read only), one Single and then
++/// continuous Run, each frame read from the card-to-host stream.
+ const STEPS: [&str; 10] = ["power", "clock", "fpga", "pcie", "afe", "adc", "adc-start", "first-frame", "cycle", "census"];
+ const DEFAULT_UNTIL: &str = "adc";
+ 
+@@ -114,8 +115,9 @@ fn beyond(cycles: bool, acquires: bool, starts_adcs: bool, front_ends: bool) ->
+     } else if acquires {
+         ", then sets the four front ends up and starts the ADCs as `--until adc-start` does, then takes the first \
+          acquisition: CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, an edge trigger on CH4 (sets CH4's front end \
+-         and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's calibration), one \
+-         Single, then continuous Run, each frame read over the card-to-host stream and saved under /tmp"
++         and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's calibration, \
++         reads every ADC register but the OTP group right after the ADC channel mode, census 4), one Single, then \
++         continuous Run, each frame read over the card-to-host stream and saved under /tmp"
+     } else if starts_adcs {
+         ", then sets the four front ends up as the stock start does (each chip's efuse read twice), reads both ADCs, and \
+          starts the ADCs as the stock start does: OOS's own bootstrap (the OTP control group exactly as stock writes \
+@@ -770,15 +772,7 @@ fn adc_start_step(
+     starts.push(adc_start::summary(&report, census.is_ok(), census.is_ok()));
+     let reads = census.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     let c = adc_start::after_start(&report.shadows.written, &reads)?;
+-    println!(
+-        "bringup: census 3 against the words written: {} of {} registers written and not live read as written ({} \
+-         live, {} not written; the status bits and the bits known to read otherwise left out){}",
+-        c.equal,
+-        c.equal + c.differ.len(),
+-        c.live,
+-        c.not_written,
+-        if c.differ.is_empty() { String::new() } else { format!("; differ: {}", c.differ.join(", ")) }
+-    );
++    println!("bringup: {}", against_written(3, &c));
+     if let Some(s) = starts.last() {
+         adc_start::start_ok(s).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     }
+@@ -786,6 +780,20 @@ fn adc_start_step(
+     Ok(())
+ }
+ 
++/// A census against the words written (`adc_start::after_start`), for the log: counts and the registers that differ.
++fn against_written(pass: u32, c: &adc_start::AfterStart) -> String {
++    format!(
++        "census {} against the words written: {} of {} registers written and not live read as written ({} live, {} \
++         not written; the status bits and the bits known to read otherwise left out){}",
++        pass,
++        c.equal,
++        c.equal + c.differ.len(),
++        c.live,
++        c.not_written,
++        if c.differ.is_empty() { String::new() } else { format!("; differ: {}", c.differ.join(", ")) }
++    )
++}
++
+ /// The first acquisition's settings from `--offset-mv`, `--level-mv` (the vertical offset and the trigger level at
+ /// CH4's input, mV, default 0: the traced case), `--auto-sweep` (AUTO instead of NORMAL) and `--frames` (the Run's
+ /// frames, 1 to 100, default 10), None without `--until first-frame` (where the options are refused).
+@@ -1051,6 +1059,12 @@ fn first_frame_step(
+         let w: Vec<String> = report.afe_ch4.iter().map(|(r, v)| format!("{:#04x}={:#06x}", r, v)).collect();
+         println!("bringup: CH4's front-end shadows after the application: {}", w.join(" "));
+     }
++    if let Some(reads) = &report.census {
++        census_header(ff::CENSUS, "after the ADC channel-mode writes, before the arm");
++        census_report(ff::CENSUS, reads).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++        let c = adc_start::after_start(&shadows.written, reads).map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
++        println!("bringup: {}", against_written(ff::CENSUS, &c));
++    }
+     let got = res.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     let dir = save_frames(FRAMES_DIR, &got.single, &got.run).map_err(|e| format!("frames not saved: {}; {}", e, b::POWER_OFF))?;
+     println!(
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index eff7c7dd..db5b46a5 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -1824,6 +1824,12 @@ pub fn check_prerequisite(reads: &[(u32, u32)]) -> Result<(), String> {
+ /// The census after the start (census 3): every register of `bringup::census_regs` of ADC 0, then ADC 1, read twice
+ /// back to back, each read after `check_read` and stopped at the first answer without its valid bit (Err names it).
+ pub fn census_after(io: &mut impl Io) -> Result<[b::CensusReads; UNITS], String> {
++    census(io, 3)
++}
++
++/// Census `pass` of both ADCs, read as `census_after` reads census 3 (read only; Err names the pass and the first read
++/// without its valid bit).
++pub fn census(io: &mut impl Io, pass: u32) -> Result<[b::CensusReads; UNITS], String> {
+     let mut read = |unit: usize, reg: u32| -> Result<u32, String> {
+         check_read(reg as u8)?;
+         let words = acq::adc_read(unit as u32, reg)
+@@ -1833,9 +1839,9 @@ pub fn census_after(io: &mut impl Io) -> Result<[b::CensusReads; UNITS], String>
+             io.sleep_us(acq::ADC_SPI_WAIT_US);
+         }
+         let answer = io.rd(acq::ADC_SPI_READ);
+-        b::bridge_value(answer)
+-            .map(|_| answer)
+-            .ok_or_else(|| format!("census 3: the read of ADC {} register {:#04x} came back not valid", unit, reg))
++        b::bridge_value(answer).map(|_| answer).ok_or_else(|| {
++            format!("census {}: the read of ADC {} register {:#04x} came back not valid", pass, unit, reg)
++        })
+     };
+     let mut out: [b::CensusReads; UNITS] = [Vec::new(), Vec::new()];
+     for (u, reads) in out.iter_mut().enumerate() {
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index 6c56d686..c8ffa8a0 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -25,7 +25,10 @@
+ //! **What OOS adds** (stop where stock carries on): the inputs are checked before the first write (the record's key
+ //! and selectors, the
+ //! gain, the coefficient, the mode-3 fields); a trigger that does not come within the limit stops the step, and so does
+-//! a read that returns another size than the frames asked for. Nothing writes to clean up after a failure.
++//! a read that returns another size than the frames asked for. Right after the ADC channel-mode writes it reads every
++//! ADC register but the OTP group twice (census 4, read only, `CENSUS`), so that the ADCs' state in this channel mode
++//! can be compared with the stock system's in the same mode; a read without its valid bit stops the step. Nothing
++//! writes to clean up after a failure.
+ //!
+ //! **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides), with 0x4020 written 0: its stock
+ //! word (`spu::SCU_MASK_OFF`) has not run.
+@@ -64,6 +67,8 @@ pub const HOLDOFF_TYPE: u32 = 4;
+ pub const AVERAGE_COUNT: u32 = 2;
+ /// The reset time the mask configuration requests with mask testing off (15 s... in fs: 15 * 10^12).
+ pub const MASK_OFF_RESET_FS: i64 = 15_000_000_000_000;
++/// The pass number of the census right after the ADC channel-mode writes (census 3 follows the ADC start).
++pub const CENSUS: u32 = 4;
+ /// The limit on one capture: the poll for readable frames gives up after it.
+ pub const TRIGGER_LIMIT_US: u64 = 2_000_000;
+ /// The wait between two polls (the stock Single loop's 10 ms).
+@@ -1065,6 +1070,10 @@ pub struct Report {
+     /// 0x20 to 0x37; from the unit's calibration and efuse: printed only on request).
+     pub overrides: usize,
+     pub afe_ch4: Vec<(u8, u16)>,
++    /// Census 4: every ADC register but the OTP group of both ADCs, read twice back to back right after the ADC
++    /// channel-mode writes (raw words: for the owner's terminal or log only). Its bridge accesses are not in the
++    /// counts.
++    pub census: Option<[super::bringup::CensusReads; start::UNITS]>,
+ }
+ 
+ /// The sequence over an `Io`, with every shadow it owns (whole words; the bits no operation assigns stay 0).
+@@ -1241,6 +1250,8 @@ impl<I: Io> Seq<'_, I> {
+         self.fpga = fpga;
+         self.r.fpga_writes += done.fpga_writes;
+         self.r.mode3 = Some(done);
++        // census 4 (OOS's addition, read only): the ADCs as the channel mode leaves them, before anything is armed
++        self.r.census = Some(start::census(&mut *self.io, CENSUS)?);
+         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
+         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
+         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
+@@ -1968,6 +1979,10 @@ mod tests {
+         frames: u32,
+         short: usize,
+         answer: u32,
++        /// bridge reads after the channel mode's last write answer not valid from this read on
++        invalid_after: Option<usize>,
++        census_reads: usize,
++        mode3_done: bool,
+     }
+ 
+     impl Bus for Board {
+@@ -1979,7 +1994,16 @@ mod tests {
+                     self.polls = 0;
+                 }
+                 0x4018 if !self.overrun => self.upper = Some(v),
+-                0x3000 if v & 1 << 26 == 0 && v & 1 << 23 != 0 => self.answer = 1 << 16 | 0x0123,
++                0x3000 if v & 1 << 23 == 0 && v >> 16 & 0x7f == 0x01 => self.mode3_done = true,
++                0x3000 if v & 1 << 26 == 0 && v & 1 << 23 != 0 => {
++                    let invalid = self.mode3_done
++                        && v >> 16 & 0x7f != 0x01
++                        && self.invalid_after.is_some_and(|n| self.census_reads >= n);
++                    self.census_reads += self.mode3_done as usize;
++                    // a distinct word per unit and register
++                    let word = (v >> 25 & 1) << 8 | (v >> 16 & 0x7f);
++                    self.answer = if invalid { 0 } else { 1 << 16 | word };
++                }
+                 _ => {}
+             }
+         }
+@@ -2110,6 +2134,7 @@ mod tests {
+                 x.0 == 'w'
+                     && x.1 == 0x3000
+                     && x.2 & 1 << 26 != 0
++                    && x.2 & 1 << 23 == 0
+                     && x.2 >> 16 & 0x7f >= 0x54
+                     && x.2 >> 16 & 0x7f <= 0x55
+             })
+@@ -2183,6 +2208,44 @@ mod tests {
+         }
+     }
+ 
++    // Break it catches: census 4 not right after the channel mode's last bridge write (before the acquisition words,
++    // the arm), a register read once, a read of the OTP group, a write to an ADC in it, a read not valid let through.
++    #[test]
++    fn census_4_reads_the_adcs_right_after_the_channel_mode() {
++        let mut board = Board { gate_after: 2, frames: 1, ..Default::default() };
++        let (r, res, _) = go(&mut board, 1);
++        res.unwrap();
++        let census = r.census.as_ref().unwrap();
++        let regs: Vec<u32> = crate::mho::bringup::census_regs().collect();
++        for reads in census {
++            assert_eq!(reads.iter().map(|c| c.reg).collect::<Vec<u32>>(), regs);
++        }
++        let bridge: Vec<(usize, u32)> =
++            board.log.iter().enumerate().filter(|(_, x)| x.0 == 'w' && x.1 == 0x3000).map(|(i, x)| (i, x.2)).collect();
++        let last_write = bridge.iter().rposition(|(_, w)| w & 1 << 23 == 0).unwrap();
++        // after the last write: unit 1's clock-delay read-back (two transfers), then the census
++        let reads: Vec<&(usize, u32)> = bridge[last_write + 3..].iter().collect();
++        assert_eq!(reads.len(), 2 * 2 * 2 * regs.len(), "two transfers a read, two reads a register, both ADCs");
++        assert!(reads.iter().all(|(_, w)| w & 1 << 23 != 0), "reads only after the channel mode");
++        assert!(reads.iter().all(|(_, w)| !(0x5f..=0x65).contains(&(w >> 16 & 0x7f))));
++        let order: Vec<(u32, u32)> =
++            reads.iter().filter(|(_, w)| w & 1 << 26 == 0).map(|(_, w)| (w >> 25 & 1, w >> 16 & 0x7f)).collect();
++        let want: Vec<(u32, u32)> = (0..2).flat_map(|u| regs.iter().flat_map(move |&r| [(u, r), (u, r)])).collect();
++        assert_eq!(order, want, "ADC 0 then ADC 1, each register twice in a row");
++        for (u, reads) in census.iter().enumerate() {
++            assert!(reads.iter().all(|c| c.words == [1 << 16 | (u as u32) << 8 | c.reg; 2]), "the words as read");
++        }
++        let census_end = reads.last().unwrap().0;
++        let ordering = board.log.iter().position(|x| x.0 == 'w' && x.1 == 0x1004 && x.2 & 1 << 26 != 0).unwrap();
++        let first = |off: u32| board.log.iter().position(|x| x.0 == 'w' && x.1 == off).unwrap();
++        assert!(census_end < ordering, "before the acquisition's first word (the ADC ordering)");
++        assert!(census_end < first(0x10d0) && census_end < first(0x4010), "before the acquisition words and the arm");
++        let mut board = Board { gate_after: 2, frames: 1, invalid_after: Some(0), ..Default::default() };
++        let (r, res, _) = go(&mut board, 1);
++        assert!(res.unwrap_err().contains("census 4: the read of ADC 0 register 0x00 came back not valid"));
++        assert!(r.census.is_none() && board.reads.is_empty());
++    }
++
+     // Break it catches: a front-end write that selects an efuse read or a fuse type, or a 0x1000 shadow with bits the
+     // start does not own, let through: nothing may be written then.
+     #[test]

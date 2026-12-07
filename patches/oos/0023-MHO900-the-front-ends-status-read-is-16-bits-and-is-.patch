@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 04:34:58 +0100
+Subject: [PATCH] MHO900: the front ends' status read is 16 bits and is
+ reported, not taken as their set-up
+
+A front end's register 0 is read with 0x80, then the stock driver
+clocks 24 bits in, of which the register's value is the first 16, high
+byte first; the stock system takes those two bytes and leaves the
+third, which is not data. OOS's read (dho::afe::AfeBus::read) already
+takes the two bytes, but the docs and acq::afe gave the read as a
+24-bit word (0x0440ff, 0x0c40ff, a 50 ohm bit 19), and mho-start
+printed the word against "stock reads 0x0440 at 1 MOhm" as if it showed
+whether a front end was set up. The docs took 0x0000ff on two MHO98
+(mho-dev-12) as a sign that the front ends missed the stock program's
+set-up. That does not hold: the stock system reads bits 6 and 10 of the
+value (0x0440) set already while it reads a front end's efuse through
+register 0 at its start, before the set-up.
+
+acq::afe now describes the read as the stock driver's 32-clock frame
+whose value is its first 16 bits (READ, STATUS_FIFTY in bit 11 of the
+value, STATUS_BEFORE_SET_UP for bits 6 and 10). mho-start's
+diagnostics and the recipe line `status` print register 0 as a 16-bit
+word, reported only, with the note that it shows no set-up. Section 8
+of docs/protocols/mho-acquisition.md describes the frame and the bits;
+section 10 says that the 0x0000 of mho-dev-12 is no sign of a missing
+set-up and that the 0x0440 of mho-dev-15 shows none either; the
+"overload watch" reading of the 50 ohm reads is dropped (not known).
+
+Tests (hal): the frames 0x0c40ff and 0x0440ff give the values 0x0c40
+and 0x0440, the 50 ohm bit is set in the first only, bits 6 and 10 are
+set in 0x0440; the read command is 0x80.
+
+Behaviour: on the MHO900 mho-start's diagnostics and the recipe line
+`status` report register 0 of each front end as 16 bits with a note
+that it shows no set-up, instead of next to the stock value; nothing
+else changes. The DHO800/DHO900 are unchanged.
+---
+ docs/protocols/mho-acquisition.md | 34 ++++++++++++++++++-------------
+ fpgad/src/mho/start.rs            | 12 +++++++----
+ hal/src/mho/acq.rs                | 23 ++++++++++++++-------
+ hal/src/mho/recipe.rs             |  2 +-
+ 4 files changed, 45 insertions(+), 26 deletions(-)
+
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 322e0d4e..a8927196 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -448,10 +448,14 @@ nothing of it driven by OOS:
+     drove it with the clock resting high and without pauses up to mho-dev-14, and no front end took a word: every
+     register and the status read 0x0000ff (two MHO98, mho-dev-13, issues #4 and #491).
+   - A read frame is 32 clocks: the driver sends 0x80 (assumed: bit 7 read, register 0) and 24 bits come back on the
+-    data-in line. The stock system reads twice, 2 ms apart, every few hundred ms while a channel is at 50 ohm, and once
+-    more when it goes back to 1 MOhm; nowhere else. It read 0x0c40ff at 50 ohm and 0x0440ff after (MHO934, every
+-    channel; the same on every channel of the third MHO98). Assumed: bit 19 is a state of the 50 ohm path, and the
+-    reads watch it for an overload.
++    data-in line. The register's value is the first 16 of them, high byte first; the stock system takes those two
++    bytes and leaves the third, which is not data. It reads twice, 2 ms apart, every few hundred ms while a channel is
++    at 50 ohm, and once more when it goes back to 1 MOhm; nowhere else. The frames read 0x0c40ff at 50 ohm and
++    0x0440ff after (MHO934, every channel; the same on every channel of the third MHO98): register 0 is 0x0c40, then
++    0x0440. Assumed: bit 11 of the value is a state of the 50 ohm path; what the stock system reads it for is not
++    known. Bits 6 and 10 (0x0440) are set already while the stock system reads a front end's efuse through register
++    0 at its start, before the front end is set up: they show no set-up. OOS reads the 16 bits and only reports
++    them.
+   - Chip select per channel: CH1 cs3 (gpio 68), CH2 cs2 (gpio 69), CH3 cs1 (gpio 66), CH4 cs0 (gpio 76).
+   - A scale change sends 28 frames in a fixed order (some registers two or three times), the offset one frame
+     (0x28), AC or DC coupling one (0x07), the bandwidth limit the scale's 28 frames with 0x2e and 0x28 changed. A
+@@ -554,8 +558,9 @@ and 4); a step that does not read back as written does not stop the run, it is r
+    points around the record's middle, then one read of the stream. The FSM's channel mask is the snapshot's (bits
+    3:0 of 0x4008). Up to three tries.
+ 
+-8. Diagnostics, each variant with one acquisition read and reported: the front ends' status read on all four
+-   channels (32 clocks, 0x80 out, 24 bits in; the stock system reads 0x0440ff at 1 MOhm, section 8), and the snapshot
++8. Diagnostics, each variant with one acquisition read and reported: the front ends' register 0 on all four
++   channels (0x80 out, the 16 bits of the value in, section 8; the stock system reads 0x0440 at 1 MOhm, which shows
++   no set-up: the word is reported only), and the snapshot
+    channel's registers read the same way with 0x80 | register (assumed: the stock system reads register 0 only); the FSM channel
+    masks 0x1, 0x2, 0x4, 0x8 and 0xf (all four split into the words 4i+k); 0x1004 written again; and the ADC registers
+    that did not read back written once more and read at once. A variant that holds the square wave ends the run with
+@@ -568,26 +573,27 @@ as in the snapshot; in each eight-register block of the ADCs' lanes bit 6 of the
+ read 0x0004), nor bit 15 of 0x0a; 0x1004 read 0x04004084 for 0x04004a84 written.
+ 
+ **Seen on two units** (hp197's and skluehspies' MHO98, mho-dev-12, issues #4 and #491): every channel mask and all
+-four lanes held flat lines of real samples, and the front ends' status read 0x0000ff on all four channels, where the
+-stock system reads 0x0440ff: the bus answers, but bits 18 and 10 are not set, also on the channel that got its 53
+-frames. Assumed: the front ends are not in their working state, because they miss the set-up the stock program gives
+-them when it starts (registers 0x22, 0x26 and 0x36 were in none of the recorded steps). `mho-check.py --afe-init`
+-records that set-up (section 7).
++four lanes held flat lines of real samples, and the front ends' register 0 read 0x0000 on all four channels (the
++frame 0x0000ff), where the stock system reads 0x0440: the bus answers, but bits 10 and 6 are not set, also on the
++channel that got its 53 frames. This was taken then as a sign that the front ends miss the set-up the stock program
++gives them when it starts (registers 0x22, 0x26 and 0x36 were in none of the recorded steps), and `mho-check.py
++--afe-init` records that set-up (section 7). It is no such sign: the stock system reads both bits set already before
++its set-up (section 8). Why OOS read them clear is not known.
+ 
+ **Recipes.** With the capture (`/oos/mho-capture.txt`) or a recipe (`/oos/mho-recipe.txt`) on the unit,
+ `mho-start` runs a recipe after the bring-up instead of the steps above: one line per item, the steps in the form
+ `wr OFFSET VALUE`, `wait MS`, `adc N REG DATA`, `adcread N REG`, `afe CH REG DATA`, `select NAME LEVEL`, and
+ `plan PHASE` (a phase of the snapshot's start), `capture` (the capture's steps), `adc-sync` (every ADC register
+ that reads otherwise than in the snapshot written with the snapshot's value), `acquire [MASK]` (one acquisition,
+-reported), `status` (the front ends' status reads), `afe-power-cycle` and `label TEXT`
++reported), `status` (the front ends' register 0, reported only), `afe-power-cycle` and `label TEXT`
+ (hal/src/mho/recipe.rs lists them). Without a recipe but with a capture it runs the capture, then the snapshot's
+ configuration and channel, `adc-sync`, and one acquisition.
+ 
+ **Verified on the unit** (hp197's MHO98, mho-dev-15, issue #4, 2026-11-22): with the front ends on the bus of
+ section 8, the capture of the stock cold start, the snapshot's link, configuration and CH2 front end, and then the
+ ADC registers brought to the snapshot's values, the acquisition held the probe compensation signal: 0.000 V and
+-0.312 V, mean 0.156 V, as the stock system measured it (0 to 0.32 V, mean 0.156 V). All four front ends' status read
+-0x0440 as under the stock system, and the input relays clicked. Without the ADC step the frame was flat: the cold
++0.312 V, mean 0.156 V, as the stock system measured it (0 to 0.32 V, mean 0.156 V). All four front ends' register 0
++read 0x0440 as under the stock system (which shows no set-up, section 8), and the input relays clicked. Without the ADC step the frame was flat: the cold
+ start leaves the ADCs' input selection 0x54/0x55 (0x9460/0x0004 against the snapshot's 0x1803/0x0005) and the lanes'
+ trims (0x04, 0x05, 0x14, 0x15 ... of each eight-register block) as the program's start had them. The read-back and the diagnostics follow either way. A recipe
+ changes what is tried without a new build.
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index dabc4d0b..de8b4ef3 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -317,7 +317,7 @@ fn run_recipe(bar: &mut Bar1, afe: &Afe, c: &Ctx, items: &[Item]) -> Option<Stri
+             }
+             Item::Status => {
+                 let st: Vec<String> = (1..=4).map(|ch| format!("CH{} {:#06x}", ch, afe.read(ch, 0))).collect();
+-                println!("recipe: front ends' status (stock 0x0440): {}", st.join(", "));
++                println!("recipe: front ends' register 0 (reported only, {}): {}", STATUS_NOTE, st.join(", "));
+             }
+             Item::AfePowerCycle => {
+                 let r = Line::output(b::line::AFE_POWER, false).and_then(|l| {
+@@ -498,7 +498,7 @@ fn diagnose(bar: &mut Bar1, afe: &Afe, s: &Snapshot, plan: &[(&str, Vec<Step>)],
+         }
+     };
+     for ch in 1..=4 {
+-        println!("diag: front end CH{} status read: {:#06x} (stock reads 0x0440 at 1 MOhm)", ch, afe.read(ch, 0));
++        println!("diag: front end CH{} register 0: {:#06x} (reported only, {})", ch, afe.read(ch, 0), STATUS_NOTE);
+     }
+     // the snapshot channel's registers as last written, read back with the status frame's read bit (assumed: the
+     // read of register r is 0x80 | r, as the status read is register 0)
+@@ -622,11 +622,15 @@ fn judge(s: &Snapshot, words: &[u16]) -> i32 {
+     }
+ }
+ 
++/// What a front end's register 0 does not show (`acq::afe::STATUS_BEFORE_SET_UP`), for the report of its reads.
++const STATUS_NOTE: &str = "the stock system reads 0x0440 at 1 MOhm, its bits 6 and 10 set already before a front end is \
++                           set up: no sign of a set-up";
++
+ /// The front ends' bus: the bit-banged bus of the DHO800/DHO900 (`dho::afe::GpioAfe`: SPI mode 0, the clock idle
+ /// low, a byte at a time, 5 us half period), which is how the stock MHO900 driver drives it too (its raw trace,
+ /// mho-acquisition.md section 8: the clock low between bytes, about 7 us per half period). The MHO900 numbers the chip
+-/// selects the other way round: CH1 is cs3 (`acq::afe::CS_NAMES`). A read is the address with bit 7, then 16 bits;
+-/// the stock system's status read gives 0x0440 (then 0xff) at 1 MOhm.
++/// selects the other way round: CH1 is cs3 (`acq::afe::CS_NAMES`). A read is the address with bit 7, then the
++/// register's 16 bits, high byte first, as the stock driver takes them (it clocks a third byte, which is not data).
+ struct Afe {
+     bus: std::cell::RefCell<oos_hal::dho::afe::GpioAfe>,
+ }
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 3700868c..9b2897b0 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -188,12 +188,17 @@ pub mod afe {
+     pub const FILTER_20M: u16 = 0x1905;
+     /// The bits of `FILTER` that differed on the MHO934 before and after the licence change.
+     pub const FILTER_LICENCE_BITS: u16 = 0x0202;
+-    /// A read: 32 clocks, the first byte 0x80 (bit 7 read, register 0), then 24 bits come back on `MISO`. The stock
+-    /// system reads it twice, 2 ms apart, every few hundred ms while the channel is at 50 ohm, and once when it goes
+-    /// back to 1 MOhm. It read 0x0c40ff at 50 ohm and 0x0440ff after (assumed: bit 19 a state of the 50 ohm path).
++    /// A read: the stock driver's frame is 32 clocks, the register with bit 7 (`READ`; register 0: 0x80), then 24 bits
++    /// back on `MISO`, of which the register's value is the first 16, high byte first; the third byte is not data. OOS
++    /// reads the 16 bits (`dho::afe::AfeBus::read`). The stock system reads register 0 twice, 2 ms apart, every few
++    /// hundred ms while the channel is at 50 ohm, and once when it goes back to 1 MOhm: 0x0c40 at 50 ohm and 0x0440
++    /// after (the frames 0x0c40ff and 0x0440ff with the third byte; assumed: bit 11 a state of the 50 ohm path).
+     pub const READ_FRAME_BITS: u32 = 32;
+-    pub const STATUS_READ: u32 = 0x8000_0000;
+-    pub const STATUS_FIFTY: u32 = 1 << 19;
++    pub const READ: u8 = 0x80;
++    pub const STATUS_FIFTY: u16 = 1 << 11;
++    /// Bits 6 and 10 of register 0, set in 0x0440: the stock system's reads see them set already while it reads a
++    /// front end's efuse, before its set-up. So the word is reported, never taken to show that a front end is set up.
++    pub const STATUS_BEFORE_SET_UP: u16 = 1 << 10 | 1 << 6;
+ 
+     /// The 24-bit frame of one register write: the address in bits 23:16, the data in bits 15:0.
+     pub fn frame(reg: u8, data: u16) -> u32 {
+@@ -312,8 +317,12 @@ mod tests {
+         assert_eq!(afe::frame(afe::FILTER, afe::FILTER_20M), 0x2e_1905);
+         // the coupling word of CH1 at 10 mV/div, DC, 50 ohm (MHO934 --fifty)
+         assert_eq!(0x8440 | afe::COUPLING_HIGH_GAIN | afe::COUPLING_FIFTY, 0xe440);
+-        assert_eq!(afe::STATUS_READ >> 24, 0x80);
+-        assert_eq!((0x0c40ff & afe::STATUS_FIFTY, 0x0440ff & afe::STATUS_FIFTY), (afe::STATUS_FIFTY, 0));
++        // register 0 read as the stock driver's frames 0x0c40ff and 0x0440ff: the first 16 bits are the value
++        assert_eq!(afe::READ, 0x80, "bit 7 with register 0");
++        let value = |frame: u32| (frame >> 8) as u16;
++        assert_eq!((value(0x0c40ff), value(0x0440ff)), (0x0c40, 0x0440));
++        assert_eq!((0x0c40 & afe::STATUS_FIFTY, 0x0440 & afe::STATUS_FIFTY), (afe::STATUS_FIFTY, 0));
++        assert_eq!(0x0440 & afe::STATUS_BEFORE_SET_UP, afe::STATUS_BEFORE_SET_UP);
+         let mut lines: Vec<u32> =
+             afe::CS.iter().chain(&afe::SELECT_A).chain(&afe::SELECT_B).chain(&afe::SELECT_C).copied().collect();
+         lines.extend([afe::SCLK, afe::MOSI, afe::MISO]);
+diff --git a/hal/src/mho/recipe.rs b/hal/src/mho/recipe.rs
+index c81c661b..1cf023a4 100644
+--- a/hal/src/mho/recipe.rs
++++ b/hal/src/mho/recipe.rs
+@@ -20,7 +20,7 @@
+ //! | `capture` | the steps of the capture, in its order |
+ //! | `adc-sync` | every ADC register that reads otherwise than in the snapshot written with the snapshot's value |
+ //! | `acquire [MASK]` | one acquisition, its levels reported (the snapshot's channel mask if none) |
+-//! | `status` | the four front ends' status read, reported |
++//! | `status` | the four front ends' register 0 read (16 bits), reported only: it does not show a set-up |
+ //! | `afe-power-cycle` | the front ends' supply off for 100 ms and on again |
+ //! | `label TEXT` | a heading in the report |
+ 

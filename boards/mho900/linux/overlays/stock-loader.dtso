@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Side-install profile: started by the stock Rockchip loader (U-Boot 2014.10, TF-A 1.3 with OP-TEE).
+ *  - The stock trust OS keeps 0x08400000..0x0a200000 (manual, boot chain: memory left in use).
+ *  - The loader leaves its logo in a 32 MiB buffer at 0xf5c00000 (its kernel argument uboot_logo=0x02000000@0xf5c00000)
+ *    and the display scanning it out; a mainline kernel does not take that picture over, so the buffer stays
+ *    reserved and is not reused while it may still be on screen.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&{/reserved-memory} {
+	trust-os@8400000 {
+		reg = <0x0 0x08400000 0x0 0x01e00000>;
+		no-map;
+	};
+
+	loader-logo@f5c00000 {
+		reg = <0x0 0xf5c00000 0x0 0x02000000>;
+		no-map;
+	};
+};

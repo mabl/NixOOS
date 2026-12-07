@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:33:20 +0100
+Subject: [PATCH] TEST ONLY: RAM-boot trace in PMUGRF OS_REG1, hang() resets
+
+For a RAM boot of a Rigol MHO900 (RK3399) without a UART: SPL writes a
+progress marker into PMUGRF OS_REG1, which survives a software reset and
+is read back under the stock system afterwards (nix run .#ram-boot).
+OS_REG1 is used by nothing in this chain: OS_REG0 is the boot-mode
+register, OS_REG2 and OS_REG3 hold the DRAM init's geometry, which
+rockchip_sdram_size() reads. hang() clears the mask ROM request in
+OS_REG0 and resets through the CRU, so a failed stage comes back by
+itself instead of waiting for a power cycle; a failed DRAM init hangs
+(U-Boot 0030) and so resets.
+
+Markers (arch/arm/mach-rockchip/spl.c, common/spl/spl.c); the last one
+left is the step reached, so a marker that precedes a check which can
+hang() names the failure:
+  0x10 board_init_f entered
+  0x11 spl_early_init() returned (last: it failed)
+  0x12 rockchip_stimer_init() done
+  0x13 dram_init() returned (last: it failed)
+  0x14 caches enabled
+  0x15 preloader_console_init() done
+  0x20 board_boot_order() about to run
+  0x21 boot order set, loading from the first device
+  0x30 ramboot_load_image() entered (the ROM reported a USB boot)
+  0x31 a FIT found at binman's payload position, about to be moved
+  0x32 spl_load_simple_fit() about to run
+  0x33 spl_load_simple_fit() returned (last: it failed)
+  0x40 image loaded, fixups
+  0x41 about to dispatch on the image's OS type
+  0x42 spl_board_prepare_for_boot() done, about to jump to the image
+0x42 says SPL handed over; it does not say what BL31 or U-Boot did.
+
+Never part of an image: oos.uboot.ramBootTrace (default false) appends
+this patch after patches/u-boot/series; it is not in that series.
+---
+ arch/arm/mach-rockchip/spl.c  | 16 +++++++++++++++-
+ common/spl/spl.c              |  6 ++++++
+ include/ramboot/debug-trace.h | 33 +++++++++++++++++++++++++++++++++
+ lib/hang.c                    |  2 ++
+ 4 files changed, 56 insertions(+), 1 deletion(-)
+ create mode 100644 include/ramboot/debug-trace.h
+
+diff --git a/arch/arm/mach-rockchip/spl.c b/arch/arm/mach-rockchip/spl.c
+index c674ebf4..2064d867 100644
+--- a/arch/arm/mach-rockchip/spl.c
++++ b/arch/arm/mach-rockchip/spl.c
+@@ -15,6 +15,7 @@
+ #include <ram.h>
+ #include <spl.h>
+ #include <asm/arch-rockchip/bootrom.h>
++#include <ramboot/debug-trace.h>
+ #include <asm/arch-rockchip/timer.h>
+ #include <asm/global_data.h>
+ #include <asm/io.h>
+@@ -96,9 +97,11 @@ void board_init_f(ulong dummy)
+ {
+ 	int ret;
+ 
++	dbg_mark(0x10);
+ 	board_early_init_f();
+ 
+ 	ret = spl_early_init();
++	dbg_mark(0x11);
+ 	if (ret) {
+ 		printf("spl_early_init() failed: %d\n", ret);
+ 		hang();
+@@ -106,6 +109,7 @@ void board_init_f(ulong dummy)
+ 	arch_cpu_init();
+ 
+ 	rockchip_stimer_init();
++	dbg_mark(0x12);
+ 
+ #ifdef CONFIG_SYS_ARCH_TIMER
+ 	/* Init ARM arch timer in arch/arm/cpu/armv7/arch_timer.c */
+@@ -114,6 +118,7 @@ void board_init_f(ulong dummy)
+ #if !defined(CONFIG_TPL) || defined(CONFIG_SPL_RAM)
+ 	debug("\nspl:init dram\n");
+ 	ret = dram_init();
++	dbg_mark(0x13);
+ 	if (ret) {
+ 		printf("DRAM init failed: %d\n", ret);
+ 		hang();
+@@ -127,7 +132,9 @@ void board_init_f(ulong dummy)
+ 		enable_caches();
+ 	}
+ #endif
++	dbg_mark(0x14);
+ 	preloader_console_init();
++	dbg_mark(0x15);
+ }
+ 
+ void spl_board_prepare_for_boot(void)
+@@ -156,17 +163,21 @@ static int ramboot_load_image(struct spl_image_info *spl_image,
+ 			      struct spl_boot_device *bootdev)
+ {
+ 	struct legacy_img_hdr *header;
++	int ret;
+ 	ulong addr = IF_ENABLED_INT(CONFIG_SPL_LOAD_FIT,
+ 				    CONFIG_SPL_LOAD_FIT_ADDRESS);
+ 	ulong image_pos = binman_sym(ulong, payload, image_pos);
+ 	ulong size = binman_sym(ulong, payload, size);
+ 
++	dbg_mark(0x30);
++
+ 	if (addr == CFG_SYS_SDRAM_BASE || addr == CONFIG_SPL_TEXT_BASE)
+ 		return -ENODEV;
+ 
+ 	if (image_pos != BINMAN_SYM_MISSING && size != BINMAN_SYM_MISSING) {
+ 		header = map_sysmem(image_pos, 0);
+ 		if (image_get_magic(header) == FDT_MAGIC) {
++			dbg_mark(0x31);
+ 			memmove(map_sysmem(addr, 0), header, size);
+ 			memset(header, 0, sizeof(*header));
+ 		}
+@@ -177,7 +188,10 @@ static int ramboot_load_image(struct spl_image_info *spl_image,
+ 		struct spl_load_info load;
+ 
+ 		spl_load_init(&load, ramboot_load_read, NULL, 1);
+-		return spl_load_simple_fit(spl_image, &load, 0, header);
++		dbg_mark(0x32);
++		ret = spl_load_simple_fit(spl_image, &load, 0, header);
++		dbg_mark(0x33);
++		return ret;
+ 	}
+ 
+ 	return -ENODEV;
+diff --git a/common/spl/spl.c b/common/spl/spl.c
+index 722b18c9..07f9d4bd 100644
+--- a/common/spl/spl.c
++++ b/common/spl/spl.c
+@@ -22,6 +22,7 @@
+ #include <spl_load.h>
+ #include <system-constants.h>
+ #include <asm/global_data.h>
++#include <ramboot/debug-trace.h>
+ #include <asm-generic/gpio.h>
+ #include <nand.h>
+ #include <fat.h>
+@@ -752,7 +753,9 @@ void board_init_r(gd_t *dummy1, ulong dummy2)
+ 	if (IS_ENABLED(CONFIG_SPL_OS_BOOT))
+ 		spl_image.arg = (void *)SPL_PAYLOAD_ARGS_ADDR;
+ 	spl_image.boot_device = BOOT_DEVICE_NONE;
++	dbg_mark(0x20);
+ 	board_boot_order(spl_boot_list);
++	dbg_mark(0x21);
+ 
+ 	ret = boot_from_devices(&spl_image, spl_boot_list,
+ 				ARRAY_SIZE(spl_boot_list));
+@@ -765,9 +768,11 @@ void board_init_r(gd_t *dummy1, ulong dummy2)
+ 		hang();
+ 	}
+ 
++	dbg_mark(0x40);
+ 	spl_perform_arch_fixups(&spl_image);
+ 	spl_perform_board_fixups(&spl_image);
+ 
++	dbg_mark(0x41);
+ 	os = spl_image.os;
+ 	if (os == IH_OS_U_BOOT) {
+ 		debug("Jumping to %s...\n", xpl_name(xpl_next_phase()));
+@@ -839,6 +844,7 @@ void board_init_r(gd_t *dummy1, ulong dummy2)
+ 	}
+ 
+ 	spl_board_prepare_for_boot();
++	dbg_mark(0x42);
+ 
+ 	if (CONFIG_IS_ENABLED(RELOC_LOADER)) {
+ 		int ret;
+diff --git a/include/ramboot/debug-trace.h b/include/ramboot/debug-trace.h
+new file mode 100644
+index 00000000..8143d186
+--- /dev/null
++++ b/include/ramboot/debug-trace.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * TEST ONLY: RAM-boot trace on the Rigol MHO900 (RK3399, no UART attached).
++ * SPL writes a progress marker into PMUGRF OS_REG1, which nothing in this
++ * boot chain reads or writes (OS_REG0 is the boot-mode register, OS_REG2 and
++ * OS_REG3 hold the DRAM init's geometry, which rockchip_sdram_size() reads);
++ * it survives a global reset and is read back from the stock system. hang()
++ * clears the mask ROM request in OS_REG0 and resets, so a failed stage comes
++ * back by itself.
++ */
++#ifndef __RAMBOOT_DEBUG_TRACE_H
++#define __RAMBOOT_DEBUG_TRACE_H
++
++#include <asm/io.h>
++
++#define DBG_OS_REG0	0xff320300
++#define DBG_OS_REG1	0xff320304
++#define DBG_CRU_SRST	0xff760500
++
++static inline void dbg_mark(u32 m)
++{
++	writel(m, (void *)DBG_OS_REG1);
++}
++
++static inline void dbg_reset(void)
++{
++	writel(0, (void *)DBG_OS_REG0);
++	writel(0xfdb9, (void *)DBG_CRU_SRST);
++	for (;;)
++		;
++}
++
++#endif
+diff --git a/lib/hang.c b/lib/hang.c
+index f3c3c896..6db19438 100644
+--- a/lib/hang.c
++++ b/lib/hang.c
+@@ -11,6 +11,7 @@
+ #include <hang.h>
+ #include <stdio.h>
+ #include <os.h>
++#include <ramboot/debug-trace.h>
+ 
+ /**
+  * hang - stop processing by staying in an endless loop
+@@ -28,6 +29,7 @@ void hang(void)
+ 	puts("### ERROR ### Please RESET the board ###\n");
+ #endif
+ 	bootstage_error(BOOTSTAGE_ID_NEED_RESET);
++	dbg_reset();
+ 	if (IS_ENABLED(CONFIG_SANDBOX))
+ 		os_exit(1);
+ 	for (;;)

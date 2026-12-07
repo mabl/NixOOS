@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 11:42:44 +0100
+Subject: [PATCH] clk: rockchip: rk3399: read the PLL rates back from the
+ registers
+
+The RK3399 clock driver has no way to tell the rate of a PLL: get_rate
+answers 0 for the PLL clock IDs (PLL_APLLL to PLL_VPLL) and the
+constant PPLL_HZ for the PMU CRU's PLL_PPLL, and code that divides a PLL
+uses the rate rkclk_init() programs (GPLL_HZ, CPLL_HZ) whether or not
+that ran. When an earlier boot stage left a PLL at another rate, or in
+slow mode, the dividers computed from those constants are wrong and
+nothing notices. That happens on a board whose first stage is
+Rockchip's DDR init (CONFIG_ROCKCHIP_EXTERNAL_TPL) and whose SPL probes
+no clock consumer, e.g. when it is started over USB: CPLL then still
+has its reset configuration, 768 MHz, where the VOP's bus clock divider
+assumes 384 MHz.
+
+Add rkclk_pll_get_rate(), which computes a PLL's output from PLL_CON0-3
+as its consumers see it, through the mode mux in PLL_CON3: the 24 MHz
+oscillator in slow mode, the 32.768 kHz clock in deep slow mode, and in
+normal mode FREF / REFDIV * (FBDIV + FRAC / 2^24) / POSTDIV1 / POSTDIV2,
+with FRAC only in fractional mode (DSMPD = 0), in 64-bit arithmetic and
+truncated to whole Hz once. A PLL in normal mode with its power-down bit
+set gives no clock, 0; the reserved mode value and a zero divider give
+-EINVAL. The mode handling follows Rockchip's U-Boot
+(rkclk_pll_get_rate() in drivers/clk/rockchip/clk_rk3399.c, branch
+next-dev of https://github.com/rockchip-linux/u-boot), which computes
+whole MHz and ignores the fraction and the power-down bit; Linux reports
+the same rate for these IDs, which name the mode mux's output there.
+
+get_rate now returns the read-back rate for PLL_APLLL to PLL_VPLL and
+for PLL_PPLL. set_rate is unchanged: the PLL IDs are still accepted
+without effect for assigned-clocks, and PLL_PPLL reports PPLL_HZ. The
+callers that divide a PLL are left to later changes.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/clk/rockchip/clk_rk3399.c | 82 ++++++++++++++++++++++++++++++-
+ 1 file changed, 80 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/rockchip/clk_rk3399.c b/drivers/clk/rockchip/clk_rk3399.c
+index c0b1c9cb..1f5fc8a9 100644
+--- a/drivers/clk/rockchip/clk_rk3399.c
++++ b/drivers/clk/rockchip/clk_rk3399.c
+@@ -22,6 +22,7 @@
+ #include <dt-bindings/clock/rk3399-cru.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
++#include <linux/math64.h>
+ #include <linux/printk.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+@@ -100,6 +101,8 @@ enum {
+ 	PLL_DSMPD_SHIFT			= 3,
+ 	PLL_DSMPD_MASK			= 1 << PLL_DSMPD_SHIFT,
+ 	PLL_INTEGER_MODE		= 1,
++	PLL_POWER_DOWN_SHIFT		= 0,
++	PLL_POWER_DOWN_MASK		= 1 << PLL_POWER_DOWN_SHIFT,
+ 
+ 	/* PMUCRU_CLKSEL_CON0 */
+ 	PMU_PCLK_DIV_CON_MASK		= 0x1f,
+@@ -320,7 +323,78 @@ enum {
+  * REFDIV = Fractional PLL input reference clock divider
+  * FBDIV = Integer value programmed into feedback divide
+  *
++ * If DSMPD = 0 (DSM is enabled, "fractional mode")
++ * FOUTVCO = FREF / REFDIV * (FBDIV + FRAC / 2^24)
++ * FOUTPOSTDIV = FOUTVCO / POSTDIV1 / POSTDIV2
++ * Where:
++ * FRAC = 24-bit fractional value programmed into the DSM
++ *
++ * What a PLL's consumers get is selected by the mode field of PLL_CON3:
++ * the 24 MHz oscillator in slow mode, FOUTPOSTDIV in normal mode and the
++ * 32.768 kHz clock in deep slow mode. A PLL with its power-down bit set
++ * in normal mode gives no clock.
+  */
++#define XIN32K_HZ	32768
++
++static ulong rkclk_pll_get_rate(u32 *pll_con)
++{
++	u32 con1, con3 = readl(&pll_con[3]);
++	u32 fbdiv, refdiv, postdiv1, postdiv2, frac = 0;
++	u64 vco;
++
++	switch ((con3 & PLL_MODE_MASK) >> PLL_MODE_SHIFT) {
++	case PLL_MODE_SLOW:
++		return OSC_HZ;
++	case PLL_MODE_NORM:
++		break;
++	case PLL_MODE_DEEP:
++		return XIN32K_HZ;
++	default:
++		return -EINVAL;
++	}
++
++	if (con3 & PLL_POWER_DOWN_MASK)
++		return 0;
++
++	fbdiv = (readl(&pll_con[0]) & PLL_FBDIV_MASK) >> PLL_FBDIV_SHIFT;
++	con1 = readl(&pll_con[1]);
++	postdiv2 = (con1 & PLL_POSTDIV2_MASK) >> PLL_POSTDIV2_SHIFT;
++	postdiv1 = (con1 & PLL_POSTDIV1_MASK) >> PLL_POSTDIV1_SHIFT;
++	refdiv = (con1 & PLL_REFDIV_MASK) >> PLL_REFDIV_SHIFT;
++	if (!(con3 & PLL_DSMPD_MASK))
++		frac = (readl(&pll_con[2]) & PLL_FRACDIV_MASK) >>
++		       PLL_FRACDIV_SHIFT;
++	if (!refdiv || !postdiv1 || !postdiv2)
++		return -EINVAL;
++
++	/* FREF * (FBDIV * 2^24 + FRAC) / REFDIV / POSTDIV1 / POSTDIV2 / 2^24 */
++	vco = (u64)OSC_HZ * (((u64)fbdiv << 24) | frac);
++
++	return div_u64(vco, refdiv * postdiv1 * postdiv2) >> 24;
++}
++
++static ulong rk3399_pll_get_rate(struct rockchip_cru *cru, ulong clk_id)
++{
++	switch (clk_id) {
++	case PLL_APLLL:
++		return rkclk_pll_get_rate(cru->apll_l_con);
++	case PLL_APLLB:
++		return rkclk_pll_get_rate(cru->apll_b_con);
++	case PLL_DPLL:
++		return rkclk_pll_get_rate(cru->dpll_con);
++	case PLL_CPLL:
++		return rkclk_pll_get_rate(cru->cpll_con);
++	case PLL_GPLL:
++		return rkclk_pll_get_rate(cru->gpll_con);
++	case PLL_NPLL:
++		return rkclk_pll_get_rate(cru->npll_con);
++	case PLL_VPLL:
++		return rkclk_pll_get_rate(cru->vpll_con);
++	default:
++		return -ENOENT;
++	}
++}
++
+ static void rkclk_set_pll(u32 *pll_con, const struct pll_div *div)
+ {
+ 	/* All 8 PLLs have same VCO and output frequency range restrictions. */
+@@ -951,7 +1025,11 @@ static ulong rk3399_clk_get_rate(struct clk *clk)
+ 	ulong rate = 0;
+ 
+ 	switch (clk->id) {
+-	case 0 ... 63:
++	case PLL_APLLL ... PLL_VPLL:
++		rate = rk3399_pll_get_rate(priv->cru, clk->id);
++		break;
++	case 0:
++	case PLL_VPLL + 1 ... 63:
+ 		return 0;
+ 	case HCLK_SDIO:
+ 	case SCLK_SDIO:
+@@ -1611,7 +1689,7 @@ static ulong rk3399_pmuclk_get_rate(struct clk *clk)
+ 
+ 	switch (clk->id) {
+ 	case PLL_PPLL:
+-		return PPLL_HZ;
++		return rkclk_pll_get_rate(priv->pmucru->ppll_con);
+ 	case PCLK_RKPWM_PMU:
+ 	case PCLK_WDT_M0_PMU:
+ 		rate = rk3399_pwm_get_clk(priv->pmucru);

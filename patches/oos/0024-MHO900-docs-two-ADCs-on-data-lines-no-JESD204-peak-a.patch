@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 04:36:14 +0100
+Subject: [PATCH] MHO900 docs: two ADCs on data lines, no JESD204; peak,
+ average, roll and 0x1118 as the stock system sets them
+
+The docs described the MHO900's two ADCs as behind a JESD204 link,
+from the name of the clock chip's line sysref_reset and of the block
+0x20000. They are not: each ADC sends its samples to the FPGA over 28
+data lines with an input delay per line (section 4 described the lines
+already), the block is the generators' serial DAC link, and where
+sysref_reset goes on the board is not known. The EEVblog forum's MHO98
+teardown thread names the ADCs RT8847IQ (forum, not verified here).
+
+Corrected, in docs/protocols/mho-acquisition.md:
+
+- section 4: the ADCs and their data lines, no JESD204; the XOR masks
+  and the first words the stock start writes to the ADCs are fixed
+  tables of the stock software, the same on every unit; the stock
+  system reads 0x1210 = 49999 too (its start compares the count with
+  the DHO's 62494 to 62506, finds it off and goes on); 0x101c and
+  0x102c belong to a bit-slip calibration the stock start does not run
+  (also in the table of section 3);
+- section 12.3: Peak also sets the acquisition delay code in 0x1328
+  bits 15:4 to 15 (13 in Normal), which a plan does not do yet
+  (settings::PEAK_1004 says so); the average count is written as
+  max(count - 1, 1) with the subtraction wrapping, so 0 gives
+  0xffffffff; 0x1118 is the selected memory length + 56, which was the
+  depth in the settings seen (also in section 11); on entering Roll the
+  stock system asks for a record of at least 1 M points (its depth
+  rules may limit it) and reads it out in a framing of its own.
+
+docs/mho.md (the sample clock row, the next steps), docs/porting.md,
+the header of hal/src/mho/mod.rs and ADR 0084 (proposed) drop the
+JESD204 ADCs; tools/mho-check.py names the block the generators'
+serial DAC link in its report.
+
+Behaviour: unchanged (docs and comments; tools/mho-check.py labels two
+registers of its report differently).
+---
+ ...acquisition-from-the-units-own-snapshot.md |  4 +-
+ docs/mho.md                                   |  6 +--
+ docs/porting.md                               |  3 +-
+ docs/protocols/mho-acquisition.md             | 43 ++++++++++++-------
+ hal/src/mho/mod.rs                            |  5 ++-
+ hal/src/mho/settings.rs                       |  4 +-
+ tools/mho-check.py                            |  8 ++--
+ 7 files changed, 44 insertions(+), 29 deletions(-)
+
+diff --git a/docs/adr/hardware/0084-mho900-first-acquisition-from-the-units-own-snapshot.md b/docs/adr/hardware/0084-mho900-first-acquisition-from-the-units-own-snapshot.md
+index 484f1dc8..9a0e6e12 100644
+--- a/docs/adr/hardware/0084-mho900-first-acquisition-from-the-units-own-snapshot.md
++++ b/docs/adr/hardware/0084-mho900-first-acquisition-from-the-units-own-snapshot.md
+@@ -9,7 +9,7 @@
+ ADR 0028 ported the MHO900's platform without its acquisition. Since then the bring-up has run on two units (an MHO98
+ and an MHO934, mho-dev-6, GitHub issues #4 and #248, verified on the unit): the clock chip takes the unit's table, the
+ FPGA its image, PCIe comes up and both ADCs answer behind the FPGA's bridge. What is still missing for a first
+-acquisition is the start of the two ADCs (JESD204), of the receiver in the FPGA and of the front ends. Their registers
++acquisition is the start of the two ADCs, of their data lines into the FPGA and of the front ends. Their registers
+ are known only in part. The front ends' words differ from unit to unit (their calibration, assumed,
+ docs/protocols/mho-acquisition.md section 8), and the ADCs' register set and masks are not known.
+ 
+@@ -26,7 +26,7 @@ DHO800/DHO900. The values come from the unit's own file on the unit; OOS ships n
+ 
+ ## Alternatives
+ 
+-- Working out the ADC, JESD204 and front-end settings register by register: needed for a scope that sets every
++- Working out the ADC and front-end settings register by register: needed for a scope that sets every
+   range by itself, but many round trips before anything is measured. It follows the first acquisition, which it can
+   then check against.
+ - A warm hand-over (starting OOS from the running stock system without a power cycle): it worked on the DHO800/DHO900
+diff --git a/docs/mho.md b/docs/mho.md
+index 899edf3d..c9ee4b29 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -42,7 +42,7 @@ From the probe (reported by one unit, not checked on hardware by us):
+ |---|---|---|
+ | FPGA | a bitstream the SoC loads at every start (`sparrow3_K160T.bit`, `sparrow3_RT688.bit`), over GPIOs (`programb` GPIO1_B5, `initb` GPIO2_C7, `done` GPIO2_C4) | Zynq XC7Z015 from its own flash |
+ | PCIe | XDMA `10ee:7024`, PERST# on GPIO1_A3 | `10ee:7022`, PERST# on GPIO2_C2 |
+-| sample clock | a 3-wire bus on GPIO1_C1..C3 and a `sysref_reset` line (GPIO1_C6): JESD204 ADCs (assumed from the name) | LMX2582 on GPIO0_A2/A3/A6 |
++| sample clock | a TI LMK04826 on a 3-wire bus on GPIO1_C1..C3, and a `sysref_reset` line (GPIO1_C6) whose destination is not known (the ADCs have no JESD204 link: protocols/mho-acquisition.md, section 4) | LMX2582 on GPIO0_A2/A3/A6 |
+ | front ends | the same AFE chip selects, plus four sets of select lines (`a`, `b`, `c` on GPIO3_D2..D7, GPIO4_A1..A3, GPIO4_C5, GPIO4_D0, GPIO4_D1) and four `afe_rms` inputs (GPIO4_D2..D5) | four RT1642 on the AFE bus |
+ | generator | an option on its own board with its own MCU firmware (`afg_uart`) | on the main board |
+ | fan | PWM1 (GPIO4_C6), 25 kHz, `pwm-fan` | on/off line GPIO4_A5 |
+@@ -215,7 +215,7 @@ five ID registers read the LMK04826's values before and after the table, and PLL
+ `hal/src/mho/bringup.rs`, the steps in `fpgad/src/mho/bringup.rs`.
+ 
+ What it answers: whether the board's supplies, clock chip and FPGA come up under OOS, and whether the FPGA's registers
+-read as under the stock system. The next steps (the JESD204 link, the ADCs, the front ends, a first record) build on
++read as under the stock system. The next steps (the ADCs and their data lines, the front ends, a first record) build on
+ its output.
+ 
+ ## Next: the acquisition
+@@ -231,7 +231,7 @@ board delivers frames.
+ An owner can check these assumptions under the stock system with `tools/mho-check.py <scope-ip>` (read-only on the
+ hardware; over SCPI it changes settings and sets them back) and attach the report to the GitHub issue.
+ 
+-Still to be measured on a unit at the bench: the clock and ADC settings, the JESD204 link, the front ends and their
++Still to be measured on a unit at the bench: the clock and ADC settings, the generators' serial DAC link, the front ends and their
+ select lines, the calibration files, the generator board and the front panel. Nothing of it is turned on before it
+ has run on a unit (ADR 0010); `Target::acquisition` stays false until then.
+ 
+diff --git a/docs/porting.md b/docs/porting.md
+index fa185548..793ca33a 100644
+--- a/docs/porting.md
++++ b/docs/porting.md
+@@ -102,7 +102,8 @@ Everything that talks to the acquisition board, which on the DHO800/DHO900 is in
+ Reported for the MHO900 (forum, not verified here): two ADCs, interleaved to 4 GSa/s; a 1 GHz front end with a 50 Ω
+ path; a two-channel generator on its own board; a logic analyser path apart from the ADC words. The platform probe of
+ an MHO954 (GitHub issue #4) adds: a Kintex-7 bitstream the SoC loads at every start over GPIOs, XDMA `10ee:7024`, a
+-`sysref_reset` line (JESD204 ADCs), other front-end lines and calibration files ([mho.md](mho.md)). So a port means
++`sysref_reset` line (taken then for a sign of JESD204 ADCs, which they are not: [mho.md](mho.md)), other front-end
++lines and calibration files. So a port means
+ working out the whole acquisition part again, measured on a unit at the bench.
+ 
+ The model limits (sample rates, memory depths, channel count, generator) live in `hal/src/model.rs`; the GUI takes
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index a8927196..634f391b 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -27,7 +27,7 @@ depend on it. Code 1 is an early board; codes 2 and up are later ones.
+ | 9 | PCIe | `pcie-rockchip`, then `xdma`; when no `/dev/xdma0_*` appears, both are unloaded and loaded again, up to 10 times |
+ | 10 | front-end bus, generator | the AFE bus on GPIOs (`/dev/spi_simulate`, one chip select per channel, 24-bit frames: section 8); the generator board on `ttyS4` (codes 2 and up) |
+ | 11 | others | DAC range driver, LA probe detect GPIO3_D0 (gpio 120, input), front-end overload inputs (`afe_rms`) |
+-| 12 | application | per channel the front-end init, the SCU init, the ADCs (section 4), then the generators with their serial DAC link (section 12.5) |
++| 12 | application | per channel the front-end init, the SCU init, the ADCs and their data lines (section 4), then the generators with their serial DAC link (section 12.5) |
+ 
+ The clock tables are TI register words: 136 lines `R<n> 0x<aaaadd>`, 24 bits = register address (bits 23:8) and data
+ (bits 7:0), the fields apart by a tab; the first line, a reset of R0, carries a label: `R0 (INIT)` then `0x000090`
+@@ -132,7 +132,7 @@ table above that are new as a whole):
+ 
+ | register | what the stock system does |
+ |---|---|
+-| 0x101c, 0x102c | ADC bit slip: set and read back |
++| 0x101c, 0x102c | ADC bit slip: set and read back by a calibration the stock start does not run (section 4) |
+ | 0x1098 to 0x10a0 | a second output filter: control, coefficients, bypass |
+ | 0x10dc | anti-alias setting of the acquisition |
+ | 0x1104, 0x110c | wave range: start and end as two words each (assumed: 64-bit values for depths over 4 G) |
+@@ -155,10 +155,14 @@ table above that are new as a whole):
+ | 0x4044, 0x4048 | FPGA DNA |
+ | 0x4100 | stop reason (read, written to clear); 0x4104 an AUX output control |
+ 
+-## 4. ADCs and their link
++## 4. ADCs and their data lines
+ 
+-Two ADCs, interleaved (data sheet: 4 GSa/s), each behind a JESD204 link into the FPGA. The processor reaches their
+-registers through an SPI bridge in the FPGA:
++Two ADCs, interleaved (the scope's data sheet: 4 GSa/s), named RT8847IQ in the EEVblog forum's MHO98 teardown thread
++(forum, not verified here: their markings are not read under OOS). Each sends its samples to the FPGA over 28 data lines, every line
++with an input delay of its own (ADC data lines, below); there is no JESD204 link to the ADCs. The block OOS took for
++a JESD204 receiver is the generators' serial DAC link (section 12.5), and `sysref_reset`, a line of the clock chip's
++(section 1), goes to a place on the board that is not known. The processor reaches the ADCs' registers through an SPI
++bridge in the FPGA:
+ 
+ ```
+ 0x3000 = strobe | select | addr << 16 | data     ; strobe = bit 26, select = bit 24 (ADC 0) or bit 25 (ADC 1)
+@@ -174,11 +178,13 @@ register is written the raw words differ from ADC to ADC and from unit to unit;
+ (0x8080), 0x0b (0) and 0x0e (0x0080) read the same on all four ADCs.
+ 
+ The ADC clock count 0x1210 read **49999** on both units under OOS (the DHO800/DHO900 reads 62500 at its 1.25 GHz, and
+-the same count goes as the clock: docs/models.md). Whether the stock system reads the same on the MHO900 is not yet
++the same count goes as the clock: docs/models.md). The stock system reads 49999 as well in its starts: its start
++compares the count with the DHO's (62494 to 62506), finds it off, and goes on. What count shows a right clock is not
+ known; `tools/mho-check.py` reads it from version 7.
+ 
+ The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
+-(adc-spu-init.md); the masks are not known yet.
++(adc-spu-init.md). The masks and the words its start writes to the ADCs first are fixed tables of the stock software,
++the same on every unit: they hold nothing of the unit's own. What they mean is not known yet.
+ 
+ The ADCs' start writes nothing in the block 0x20000 to 0x20818, nor 0x2003c or 0x10120: in the stock system's
+ starts, traced with their callers, the words of that block and the 1, 0 pairs of 0x10120 come from the generators'
+@@ -186,7 +192,8 @@ start after the ADCs', and 0x2003c is written (1, 5 ms, 0, then the link and 0x1
+ system leaves its low-power mode. The block is the generators' serial DAC link (section 12.5). OOS took it for a
+ JESD204 receiver of the ADCs and wrote it with a reset pulse of 0x2003c in its ADC start; `mho-poll` had seen 0x2003c
+ and 0x10120 change in a mapping it only read, which does not tell who changed them. The ADC bit slip words 0x101c
+-and 0x102c point to a remaining alignment step.
++and 0x102c belong to a bit-slip calibration that the stock software offers but does not run in its start or in an
++ordinary acquisition.
+ 
+ **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
+ taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
+@@ -841,7 +848,7 @@ From mho-dev-34 on (**not yet verified on hardware**), from section 12's words a
+   From mho-dev-52 on a deeper setting records 1 M points over the same span (up to mho-dev-51 it fell back to the
+   recorded depth), and of the recorded rates the nearest one is taken at which the span fits in 1 M points (1 M points
+   at 200 us/div, 500 MSa/s asked, took 1 GSa/s on an MHO934 and filled half the screen with a broken record, mho-dev-51,
+-  issue #248; whether 1 M points of two channels read whole is not yet verified). Auto keeps the recorded depth (10 k at most time bases). The stock system also sets 0x1118 = depth + 56; OOS leaves
++  issue #248; whether 1 M points of two channels read whole is not yet verified). Auto keeps the recorded depth (10 k at most time bases). The stock system also sets 0x1118 = memory length + 56 (12.3); OOS leaves
+   it as recorded.
+ - **50 ohm** replays the channel's recorded 50 ohm setting (`CHn_impedance=FIFTy`): its front-end words and the
+   channel's gain and offset words in each of its slots (`vertical::fifty`). The stock system records it at one scale
+@@ -1155,13 +1162,17 @@ hardware.**
+ 
+ - Roll: with ROLL on the stock system rolls from 50 ms/div on (1 M points): 0x4008 bit 17 set (0x0880d101 to
+   0x0882d101); 0x11fc 1000 to 100 with one channel, 50 with two; 0x1154 0x4c3 to 0xc3 (bit 10 cleared) at 50 ms/div,
+-  0x3 at 100 ms/div; 0x1170 0x40000001 to 0xc000000a (bit 31 and a ratio of 10), 0xc0000014 with two channels. How
+-  the record is read in roll mode is not yet seen. The scan mode (ROLL off) was refused over the remote commands, so
+-  its words are not seen.
+-- Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s. Average: 0x1004 bit 3, 0x10b0 =
+-  the number of averages - 1 (16: 0xf, 256: 0xff). High resolution sets no bit of 0x1004 but runs the digital filter
+-  (0x1098 1 to 0).
+-- Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points).
++  0x3 at 100 ms/div; 0x1170 0x40000001 to 0xc000000a (bit 31 and a ratio of 10), 0xc0000014 with two channels. On
++  entering Roll the stock system asks for a record of at least 1 M points (its depth rules may limit it), and it
++  reads the record out in a framing of its own, not that of an ordinary record; how is not yet described here (OOS rolls in software, section 11). The scan mode (ROLL off) was
++  refused over the remote commands, so its words are not seen.
++- Peak detect: 0x1004 bit 1 (1 ms/div: 0x04004a84 to 0x04004a86), not set at 4 GSa/s; the stock system also changes
++  the acquisition delay code in 0x1328 bits 15:4 from 13 (Normal) to 15 (Peak), which a plan does not do yet
++  (`settings::PEAK_1004`). Average: 0x1004 bit 3, 0x10b0 = the number of averages - 1 (16: 0xf, 256: 0xff); the stock
++  system writes max(count - 1, 1) with the subtraction wrapping, so a count of 0 gives 0xffffffff and 1 and 2 give 1.
++  High resolution sets no bit of 0x1004 but runs the digital filter (0x1098 1 to 0).
++- Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points). 0x1118 is the selected memory length + 56,
++  which is the depth in these settings; where the two differ it is the memory length, not the depth.
+ - 50 ohm changes, of the FPGA's words, only the channel's gain and offset (0x14c8 0x41d to 0x42f, 0x14d0 0xfffffc52
+   to 0xfffffa1f); no SPU word of its own. The front end's words are section 11's.
+ - Zoom: the stock system writes each lane's zoom offset to 0x14f8 + 4k and its zoom gain to 0x1508 + 4k (k the lane,
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index c0a28a64..c63c9ec5 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -3,8 +3,9 @@
+ 
+ //! The Rigol MHO900 (MHO934, MHO954, MHO984, MHO98), a port of the platform alone (docs/mho.md): the same RK3399 main
+ //! board family as the DHO800/DHO900 with another acquisition board (a Kintex-7 the SoC loads at every start, two ADCs
+-//! behind JESD204, other front ends). OOS does not drive that board: `target::MHO` says so (`acquisition: false`),
+-//! and nothing here touches it. `acq` describes the board (registers, read-out format) for the bring-up to come.
++//! on 28 data lines each, no JESD204, other front ends). OOS does not drive that board: `target::MHO` says so
++//! (`acquisition: false`), and nothing here touches it. `acq` describes the board (registers, read-out format) for
++//! the bring-up to come.
+ 
+ pub mod acq;
+ pub mod afg;
+diff --git a/hal/src/mho/settings.rs b/hal/src/mho/settings.rs
+index a6a5ac76..1c69af90 100644
+--- a/hal/src/mho/settings.rs
++++ b/hal/src/mho/settings.rs
+@@ -133,7 +133,9 @@ pub fn delays_every_lane(words: &[(u32, u32)]) -> Vec<(u32, u32)> {
+ }
+ 
+ /// The SPU's peak-detect bit in 0x1004: an MHO98 under the stock system sets it at 1 ms/div (0x04004a84 to
+-/// 0x04004a86) and not at 4 GSa/s (issue #4), as the DHO800/DHO900 do (horizontal-config.md, acquire modes).
++/// 0x04004a86) and not at 4 GSa/s (issue #4), as the DHO800/DHO900 do (horizontal-config.md, acquire modes). The
++/// stock system's Peak also sets the acquisition delay code in 0x1328 bits 15:4 to 15 (13 in Normal); `Plan::peak`
++/// leaves the recorded Normal setting's 0x1328 (mho-acquisition.md 12.3), until the horizontal words are computed.
+ pub const PEAK_1004: u32 = 1 << 1;
+ 
+ impl Plan {
+diff --git a/tools/mho-check.py b/tools/mho-check.py
+index 834638a6..f650324a 100755
+--- a/tools/mho-check.py
++++ b/tools/mho-check.py
+@@ -91,8 +91,8 @@ STATIC_REGS = [
+     (0x2438, "WAU mask control"),
+     (0x6110, "mask control (moved from 0x1190)"),
+     (0x10100, "peripheral PWM"),
+-    (0x20004, "JESD204 receiver"),
+-    (0x20400, "JESD204 receiver, second bank"),
++    (0x20004, "generators' serial DAC link"),
++    (0x20400, "generators' serial DAC link, second bank"),
+     (0x30000, "multi-channel sync"),
+     (0x11E8, "TX state"),
+     (0x1208, "recorded range"),
+@@ -1249,8 +1249,8 @@ def afe_main(a, adb):
+ SNAPSHOT_FORMAT = 1
+ SNAPSHOT_MARK = "---- oos snapshot ----"
+ # The configuration registers read at the snapshot: the offsets the stock system itself writes or reads in the SPU, TPU
+-# and SCU blocks, the JESD204 receiver, the PWM outputs and the multi-channel sync (docs/protocols/mho-acquisition.md,
+-# section 3). Not the FPGA DNA (0x4044, 0x4048): it would identify the unit.
++# and SCU blocks, the generators' serial DAC link, the PWM outputs and the multi-channel sync
++# (docs/protocols/mho-acquisition.md, section 3). Not the FPGA DNA (0x4044, 0x4048): it would identify the unit.
+ SNAPSHOT_REGS = sorted(
+     [0x1000, 0x1004, 0x1008, 0x1010, 0x1014, 0x1018, 0x101c, 0x1020, 0x1024, 0x1028, 0x102c, 0x1030, 0x1040, 0x1044,
+      0x1048, 0x1058, 0x105c, 0x1080, 0x1084, 0x1098, 0x109c, 0x10a0, 0x10b0, 0x10b4, 0x10d0, 0x10d4, 0x10d8, 0x10dc,

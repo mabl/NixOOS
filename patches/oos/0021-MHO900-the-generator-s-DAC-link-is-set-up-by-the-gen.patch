@@ -1,0 +1,749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 04:31:34 +0100
+Subject: [PATCH] MHO900: the generator's DAC link is set up by the generator
+ start, not the ADC start
+
+mho-start's ADC start had a phase `link`: 0x2003c = 1, 5 ms, 0, the
+snapshot's words of the block 0x20000 to 0x20fff in address order, then
+0x10120 with bit 0 set for 50 ms. OOS took the block for a JESD204
+receiver of the two ADCs and 0x2003c for its reset, from what mho-poll
+saw change in a mapping it only read. In the stock system's starts,
+traced with their callers, the ADCs' start writes nothing of it: the
+block's words come from the generators' start that follows, which
+writes the serial DAC link's 17 words (0x20004 last) and then 0x10120
+= 1, 0 with no wait, four times; 0x2003c (with 0x10120 held for 50 ms)
+is written only when the stock system leaves its low-power mode. The
+block also holds the generators' amplitude words (0x2001c, 0x20020),
+and 0x10100/0x10108, called a PWM output of unknown use in the block
+table, are the generators' offsets (section 12.5 had them already).
+
+So the ADC start no longer writes the generators' words: the plan's
+phase `link` is gone, its configuration phase leaves out the block and
+0x10120 (snapshot::generators), and the read-back does not count them.
+A recipe that names `plan link` is refused with the reason and what to
+do; the recipe
+run with a capture lost its `plan link` line. The acquisition thread's
+settings no longer write the recorded words of the block with every
+setting either (settings::skipped; up to now only the two amplitude
+words and the offsets were left out).
+
+The generators' start sets the link up instead (afg::link_start): the
+17 words of the stock order (afg::LINK) with the values of the unit's
+snapshot, 0x20004 last, then 0x10120 = 1, then 0. oos-ui's acquisition
+thread runs it once when it starts, before its first acquisition and
+whether an output is ever switched on, as the stock start sets its
+generators up (Units::start). A snapshot without one of the words
+leaves the link as it is and the log says which word is missing, again
+whenever an output goes on; a window that cannot be mapped yet keeps
+the words for the first generator's set-up. Once is assumed to be
+enough: the stock start's four passes write the same words, but on an
+FPGA the stock system had configured; after OOS's load of the FPGA that
+is not known. A capture of the stock cold start is still replayed as
+recorded and may write the block itself: mho-start now says how many of
+its steps do, so that a run can tell whether a pass shows anything
+about the link. No 0x2003c pulse and no 50 ms hold: those belong to the
+low-power exit.
+
+The block table (acq::BLOCKS), the docs of the snapshot's start and
+docs/protocols/mho-acquisition.md (sections 1, 3, 4, 7, 9, 10, 12.2,
+12.5) name the block as the generators' serial DAC link.
+
+Tests (hal, OOS_BOARD=mho, synthetic snapshot): the link's words come
+in the stock order with 0x20004 last, then the sync request 1 and 0,
+with no multiplier, no 0x2003c and nothing outside the block; a
+snapshot without one of the words is refused with that word named; the
+ADC start's plan has no generator word and no phase `link`; a setting
+writes none of the block, 0x10120 or the offsets and keeps its own
+words; `plan link` is refused with the reason.
+
+Behaviour: on the MHO900 mho-start no longer writes 0x2003c, the block
+0x20000 to 0x20fff or 0x10120; the acquisition thread's settings no
+longer write the block; oos-ui's acquisition thread writes the
+generators' link from the snapshot and the DAC sync request once at its
+start. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-generator-link.md |  6 +++
+ docs/protocols/mho-acquisition.md | 53 +++++++++++++++++------
+ fpgad/src/mho/mod.rs              |  6 +--
+ fpgad/src/mho/start.rs            | 16 +++++--
+ hal/src/mho/acq.rs                |  7 +--
+ hal/src/mho/afg.rs                | 49 ++++++++++++++++++++-
+ hal/src/mho/recipe.rs             | 23 +++++++---
+ hal/src/mho/settings.rs           | 25 ++++++-----
+ hal/src/mho/snapshot.rs           | 71 ++++++++++++++-----------------
+ ui/src/board/mho/hw.rs            |  1 +
+ ui/src/board/mho/units.rs         | 62 +++++++++++++++++++++++----
+ 11 files changed, 228 insertions(+), 91 deletions(-)
+ create mode 100644 changelog.d/mho-generator-link.md
+
+diff --git a/changelog.d/mho-generator-link.md b/changelog.d/mho-generator-link.md
+new file mode 100644
+index 00000000..0e7cb0f6
+--- /dev/null
++++ b/changelog.d/mho-generator-link.md
+@@ -0,0 +1,6 @@
++Changed:
++
++- MHO900: the generators' serial DAC link (the block OOS took for a JESD204 receiver of the ADCs) is set up by the
++  generators' start in oos-ui, once before the first acquisition, then the DAC sync request; `mho-start` and the
++  settings of the acquisition no longer write it, and a recipe's `plan link` is refused
++  ([MHO900 acquisition](docs/protocols/mho-acquisition.md)).
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index a0d1a184..8a4ebf51 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -27,7 +27,7 @@ depend on it. Code 1 is an early board; codes 2 and up are later ones.
+ | 9 | PCIe | `pcie-rockchip`, then `xdma`; when no `/dev/xdma0_*` appears, both are unloaded and loaded again, up to 10 times |
+ | 10 | front-end bus, generator | the AFE bus on GPIOs (`/dev/spi_simulate`, one chip select per channel, 24-bit frames: section 8); the generator board on `ttyS4` (codes 2 and up) |
+ | 11 | others | DAC range driver, LA probe detect GPIO3_D0 (gpio 120, input), front-end overload inputs (`afe_rms`) |
+-| 12 | application | per channel the front-end init, the SCU init, then the JESD204 link (section 4) |
++| 12 | application | per channel the front-end init, the SCU init, the ADCs (section 4), then the generators with their serial DAC link (section 12.5) |
+ 
+ The clock tables are TI register words: 136 lines `R<n> 0x<aaaadd>`, 24 bits = register address (bits 23:8) and data
+ (bits 7:0), the fields apart by a tab; the first line, a reset of R0, carries a label: `R0 (INIT)` then `0x000090`
+@@ -93,8 +93,9 @@ into the waveform buffer. That is a copy on the processor's side, not part of th
+ | 0x5000 to 0x5040 | Bode analysis | new |
+ | 0x6058 to 0x6064 | WAU: Bode source | new |
+ | 0x610c to 0x6158 | WAU: mask and pass/fail | the DHO has this block at 0x1184 to 0x11cc |
+-| 0x10100, 0x10108 | a PWM output (assumed: an offset or level DAC) | new |
+-| 0x20004 to 0x20818 | JESD204 receiver of the two ADCs | new |
++| 0x10100, 0x10108 | generator 1 and 2: offset, a PWM code (section 12.5) | new |
++| 0x10120 | generators: DAC sync request (section 12.5) | new |
++| 0x20004 to 0x20818 | generators: serial DAC link (section 12.5) | new |
+ | 0x2001c, 0x20020 | generator 1 and 2: amplitude (section 12.5) | new |
+ | 0x40004, 0x50004 | generator 1 and 2: output (section 12.5) | new |
+ | 0x100000 to 0x107ffc, 0x200000 to 0x207ffc | generator 1 and 2: waveform memory (section 12.5) | new |
+@@ -179,10 +180,13 @@ known; `tools/mho-check.py` reads it from version 7.
+ The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
+ (adc-spu-init.md); the masks are not known yet.
+ 
+-At a cold start the application pulses 0x2003c (1, 5 ms, 0; assumed: the link reset), sets up the receiver
+-(0x20004 to 0x2002c, 0x20400 to 0x2040c, 0x2080c to 0x20818) and enables the DAC sync for 50 ms. Assumed: the JESD204
+-link takes the place of the DHO's lane alignment (adc-spu-init.md); the ADC bit slip words 0x101c and 0x102c point to a
+-remaining alignment step.
++The ADCs' start writes nothing in the block 0x20000 to 0x20818, nor 0x2003c or 0x10120: in the stock system's
++starts, traced with their callers, the words of that block and the 1, 0 pairs of 0x10120 come from the generators'
++start after the ADCs', and 0x2003c is written (1, 5 ms, 0, then the link and 0x10120 for 50 ms) only when the stock
++system leaves its low-power mode. The block is the generators' serial DAC link (section 12.5). OOS took it for a
++JESD204 receiver of the ADCs and wrote it with a reset pulse of 0x2003c in its ADC start; `mho-poll` had seen 0x2003c
++and 0x10120 change in a mapping it only read, which does not tell who changed them. The ADC bit slip words 0x101c
++and 0x102c point to a remaining alignment step.
+ 
+ **ADC data lines.** Each ADC sends its samples to the FPGA over 28 data lines, and each line has an input delay of 32
+ taps. 0x1018 sets them: bits 8:0 the tap, bits 27:12 a one-hot line mask, bit 28 for lines 0 to 13, bit 29 for lines
+@@ -324,7 +328,8 @@ its set is the snapshot's channel: the owner connects the probe compensation out
+ to it, and the tool steps it through every scale (28 frames each), then sets it to 1 V/div (0.1 V/div when the signal
+ is under 1 V peak to peak, behind a 10:1 probe), 1 MOhm, DC, 200 us/div, edge trigger at the signal's mean, and lets
+ the stock system acquire. Then it reads the select lines, the FPGA's configuration registers (the offsets of section
+-3 the stock system uses in the SPU, TPU and SCU blocks, the JESD204 receiver, the PWM words and 0x30000; not the DNA),
++3 the stock system uses in the SPU, TPU and SCU blocks, the generators' serial DAC link, the PWM words and 0x30000;
++not the DNA),
+ the 128 registers of each ADC through the bridge of section 4, twice (a register counts when both reads are valid and
+ equal), and the stock system's measurements and trace of the signal as a reference. Everything is set back. The
+ report `mho-snapshot-<model>-<date>.txt` ends with a part for OOS, after the line `---- oos snapshot ----`:
+@@ -504,7 +509,7 @@ nothing of it driven by OOS:
+ 
+ - the LMK04826 settings (what each register of the unit's table sets) and the ADC register set and masks (sections 1
+   and 4);
+-- the JESD204 link values and how to see that it is up;
++- the generators' serial DAC link: what its words set and how to see that it is up;
+ - the front ends: what the registers of section 8 mean bit by bit; how the unit's own values follow from its
+   calibration files (or, failing that, a table of them per unit taken under the stock system with `--afe`); what the
+   50 ohm trim of 0x2c and 0x2d does and what the read of register 0 reports; which bandwidth 0x2e's full-bandwidth value stands for;
+@@ -521,8 +526,9 @@ and 4); a step that does not read back as written does not stop the run, it is r
+ 2. The ADCs: every register of the snapshot that read valid and the same twice, ADC 0 then ADC 1, in address order,
+    written through the bridge (section 4) with the data as read. The stock system's masks are already in that data:
+    it is what the ADC holds.
+-3. The link: 0x2003c = 1, 5 ms, 0; the JESD204 receiver's words of the snapshot (0x20004 to 0x20818); 0x10120 with
+-   bit 0 set for 50 ms (assumed: the sync enable of the stock cold start), then with it cleared.
++3. Nothing of the generators': their serial DAC link (0x20004 to 0x20818), 0x10120 and 0x2003c are left to their
++   own start (section 12.5). Up to mho-dev-70 this step wrote 0x2003c = 1, 5 ms, 0, the snapshot's words of the
++   block and 0x10120 with bit 0 set for 50 ms (the phase `link`; a recipe naming it is refused now).
+ 4. The FPGA's configuration: the snapshot's words in address order, the SCU's mode word 0x4008 last. Left out: the
+    status and read-back words (0x11e8, 0x1208, 0x120c, 0x1210, 0x1438, 0x401c, 0x4030, 0x4034, 0x40b0, 0x40b4,
+    0x40c0, 0x40c4, 0x4100) and the words the arm writes itself (0x1000, 0x4004, 0x400c, 0x4010 to 0x4018, 0x4080).
+@@ -572,7 +578,7 @@ records that set-up (section 7).
+ that reads otherwise than in the snapshot written with the snapshot's value), `acquire [MASK]` (one acquisition,
+ reported), `status` (the front ends' status reads), `afe-power-cycle` and `label TEXT`
+ (hal/src/mho/recipe.rs lists them). Without a recipe but with a capture it runs the capture, then the snapshot's
+-link, configuration and channel, `adc-sync`, and one acquisition.
++configuration and channel, `adc-sync`, and one acquisition.
+ 
+ **Verified on the unit** (hp197's MHO98, mho-dev-15, issue #4, 2026-11-22): with the front ends on the bus of
+ section 8, the capture of the stock cold start, the snapshot's link, configuration and CH2 front end, and then the
+@@ -1129,8 +1135,11 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit,
+ 
+ **Verified on the unit** (hp197's MHO98, mho-dev-32, under OOS): `mho-start` with a recipe without its `link` phase
+ (no 0x2003c pulse, no 0x200xx words, no 0x10120 pulse) measured the probe compensation signal on CH2 (0 to 0.32 V) in
+-all three acquisitions. **Assumed:** the 0x20000 block is not needed for the ADCs' read-out. Only the start was tried
+-that way; the live path still writes the recorded 0x200xx words with each setting.
++all three acquisitions. **Assumed:** the 0x20000 block is not needed for the ADCs' read-out. The stock start's ADC
++part does not write it either (section 4): it is the generators' serial DAC link (12.5). So neither `mho-start` nor a
++setting of the acquisition thread writes it any longer (up to mho-dev-70 every setting wrote the recorded 0x200xx
++words again); the generators' start of oos-ui sets it up once, before the first acquisition. **Not yet verified on
++hardware.**
+ 
+ ### 12.3 Acquisition
+ 
+@@ -1197,3 +1206,19 @@ off left generator 1 unchanged (1.036 Vpp).
+   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
+   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on
+   is not yet seen.
++- Start: generator 1's and 2's words share a serial DAC link to the DAC, set up in the block 0x20000 to 0x20818
++  (with the amplitude words 0x2001c and 0x20020 in it). In each of the stock system's starts, traced with their
++  callers, the generators' start writes its 17 words (0x20008 to 0x2002c without the amplitudes, 0x20400 to 0x2040c,
++  0x2080c to 0x20818, then 0x20004 last; with them 0 into generator 2's amplitude 0x20020, which OOS leaves to the
++  generator's own words) four times, each followed by 0x10120 = 1, then 0 with no wait between: the DAC sync request.
++  The ADCs' start writes none of it (section 4). What the words set is not known; their values are
++  the unit's own snapshot's (`afg::LINK`, OOS ships none). OOS's generators' start (`afg::link_start`, run by the
++  acquisition thread of oos-ui once when it starts, before its first acquisition and whether an output is ever on)
++  writes them once in that order, then the sync request; **assumed** that once is enough, as the four passes write the
++  same words. Up to mho-dev-70 `mho-start` wrote them in its ADC start, in address order, after a pulse of 0x2003c
++  and with 0x10120 held at 1 for 50 ms (the stock system does that only when it leaves its low-power mode). The
++  stock starts that show the four passes inherit a configured FPGA; whether one pass is enough after OOS's load of the
++  FPGA is not known. A capture of the stock cold start (section 10, recipes) is replayed as recorded and may itself
++  write the block, 0x2003c and 0x10120; `mho-start` says how many of its steps do, so that a run can tell. When the
++  window cannot be mapped at the start, the words wait and go out before the first generator's words; a snapshot
++  without them is said again whenever an output goes on. **Not yet verified on hardware.**
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index dc110352..d111a5c3 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -12,9 +12,9 @@
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+-//!       the first acquisition, by hand (docs/mho.md, "First acquisition"): the bring-up, then the ADCs, the JESD204
+-//!       receiver, the FPGA's configuration and one front end set from the unit's own snapshot of the stock system
+-//!       (`tools/mho-check.py --snapshot`, default /oos/mho-snapshot.txt), the front ends' set-up of the stock
++//!       the first acquisition, by hand (docs/mho.md, "First acquisition"): the bring-up, then the ADCs, the FPGA's
++//!       configuration (not the generators' words) and one front end set from the unit's own snapshot of the stock
++//!       system (`tools/mho-check.py --snapshot`, default /oos/mho-snapshot.txt), the front ends' set-up of the stock
+ //!       program's start before it (`--afe-init`, default /oos/mho-afe-init.txt, if there), all read back, then one
+ //!       acquisition of the
+ //!       probe compensation signal with the read-out of the DHO800/DHO900. With the capture of the stock system's cold
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index 86fb4837..34e1bc1c 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -3,8 +3,9 @@
+ 
+ //! `oos-fpgad mho-start`: the first acquisition of the MHO900 under OOS, run by hand (docs/mho.md, "First
+ //! acquisition"; docs/protocols/mho-acquisition.md, section 10). It brings the board up as `bringup` does, sets the
+-//! ADCs, the JESD204 receiver, the FPGA's configuration and one front end from the unit's own snapshot of the stock
+-//! system (`tools/mho-check.py --snapshot`), reads all of it back, then arms one acquisition with the read-out of the
++//! ADCs, the FPGA's configuration and one front end from the unit's own snapshot of the stock system
++//! (`tools/mho-check.py --snapshot`; not the generators' words, which oos-ui's generator start sets), reads all of it
++//! back, then arms one acquisition with the read-out of the
+ //! DHO800/DHO900 and says whether the probe compensation signal came back. Everything it sets is volatile: a
+ //! power-off undoes it. It goes on past a step that does not read back as written, so one run shows every step.
+ //! Not yet verified on hardware.
+@@ -122,6 +123,13 @@ pub(super) fn run(args: &[String]) -> i32 {
+         capture.len(),
+         items.as_ref().map_or("none".into(), |r| { format!("{} lines", r.len()) })
+     );
++    // the capture is replayed as recorded, the generators' words with it: say so, as the start then sets them up too
++    let gen = capture.iter().filter(|st| matches!(st, Step::Wr(a, _) if snap::generators(*a))).count();
++    println!(
++        "mho-start: capture: {} of its steps write the generators' words (their DAC link block, 0x2003c, 0x10120){}",
++        gen,
++        if gen > 0 { "; a copy of the capture without them (--capture) starts the ADCs without the link" } else { "" }
++    );
+     if args.iter().any(|a| a == "--dry") {
+         for (name, steps) in &plan {
+             for st in steps {
+@@ -364,9 +372,9 @@ fn adc_read(bar: &mut Bar1, n: u32, r: u8) -> Option<u16> {
+ 
+ /// The FPGA's words and the ADCs' registers against the snapshot: how many read as the stock system had them, and
+ /// the first that do not. A word may read otherwise and be right (a write-only register, a status bit): this is for
+-/// the report, it decides nothing.
++/// the report, it decides nothing. The generators' words are left out: this start does not write them.
+ fn read_back(bar: &mut Bar1, s: &Snapshot) {
+-    let skip = |a: &u32| snap::NOT_REPLAYED.iter().any(|(n, _)| n == a) || *a == snap::SYNC;
++    let skip = |a: &u32| snap::NOT_REPLAYED.iter().any(|(n, _)| n == a) || snap::generators(*a);
+     let mut differ = Vec::new();
+     let words: Vec<(u32, u32)> = s.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| (a, v)).collect();
+     for &(a, v) in &words {
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index f64d43ff..3700868c 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -27,7 +27,7 @@ pub const C2H_DEVICE: &str = "/dev/xdma0_c2h_0";
+ pub type Block = (u32, u32, &'static str);
+ 
+ /// The register blocks of the MHO900's FPGA, in address order.
+-pub const BLOCKS: [Block; 12] = [
++pub const BLOCKS: [Block; 13] = [
+     (0x0004, 0x0004, "version"),
+     (0x1000, 0x1574, "SPU: ADC lanes, sample rate, memory, filters, interpolation, read-out window, LA, probes"),
+     (0x2000, 0x2274, "TPU: trigger, serial triggers, auto trigger"),
+@@ -37,8 +37,9 @@ pub const BLOCKS: [Block; 12] = [
+     (0x5000, 0x5040, "Bode analysis"),
+     (0x6058, 0x6064, "WAU: Bode source"),
+     (0x610c, 0x6158, "WAU: mask and pass/fail (DHO800/DHO900: 0x1184..0x11cc)"),
+-    (0x10100, 0x10108, "peripheral PWM"),
+-    (0x20004, 0x20818, "JESD204 receiver of the two ADCs"),
++    (0x10100, 0x10108, "generators 1 and 2: offset (a PWM code)"),
++    (0x10120, 0x10120, "generators: DAC sync request"),
++    (0x20004, 0x20818, "generators: serial DAC link and digital multipliers (not the ADCs')"),
+     (0x30000, 0x30000, "multi-channel sync"),
+ ];
+ 
+diff --git a/hal/src/mho/afg.rs b/hal/src/mho/afg.rs
+index 5084004f..e24d37b9 100644
+--- a/hal/src/mho/afg.rs
++++ b/hal/src/mho/afg.rs
+@@ -10,7 +10,34 @@
+ //! offset's 0.304 V for DC (hp197). The memory reads back 0. From mho-dev-38 on (a start of the FPGA by OOS, not the
+ //! stock system's state): the output's scale words (`Regs::scale`) start at 0 and must be set, and noise plays the
+ //! memory in random order. Amplitude is set in the relays' gear of 1 Vpp (all relays off), from about
+-//! 0.8 to 2 Vpp in the stock system; OOS uses that gear for every amplitude.
++//! 0.8 to 2 Vpp in the stock system; OOS uses that gear for every amplitude. The generators' start, the serial DAC
++//! link and the DAC sync request (`link_start`), moved here from the ADCs' start: **not yet verified on hardware**.
++
++/// The generators' serial DAC link, shared by both (protocols/mho-acquisition.md section 12.5): the words of its set-up
++/// in the stock start's order, 0x20004 last. What each word sets is not known; the values are the unit's own, from its
++/// snapshot (OOS ships none, ADR 0013). The ADCs' start does not write them: the stock start sets the link up for the
++/// generators, each time followed by the DAC sync request (`DAC_SYNC`).
++pub const LINK: [u32; 17] = [
++    0x20008, 0x2000c, 0x20010, 0x20014, 0x20018, 0x20024, 0x20028, 0x2002c, 0x20400, 0x20404, 0x20408, 0x2040c,
++    0x2080c, 0x20810, 0x20814, 0x20818, 0x20004,
++];
++/// The block the link lies in, with the generators' digital multipliers (`Regs::ampl`) and the pulse 0x2003c of the
++/// stock system's exit from its low-power mode: the generators' words, never an acquisition setting's.
++pub const LINK_BLOCK: std::ops::RangeInclusive<u32> = 0x2_0000..=0x2_0fff;
++/// The DAC sync request: the stock start writes 1, then 0, with no wait between, right after the link's words.
++pub const DAC_SYNC: u32 = 0x1_0120;
++
++/// The generators' start: the link's words with the values of the unit's snapshot `unit` (offset to value), then the
++/// DAC sync request. Err naming the words the snapshot lacks; then nothing is to be written.
++pub fn link_start(unit: &std::collections::BTreeMap<u32, u32>) -> Result<Vec<(u32, u32)>, String> {
++    let missing: Vec<String> = LINK.iter().filter(|a| !unit.contains_key(a)).map(|a| format!("{:#x}", a)).collect();
++    if !missing.is_empty() {
++        return Err(format!("the snapshot lacks the generators' link words {}", missing.join(" ")));
++    }
++    let mut w: Vec<(u32, u32)> = LINK.iter().map(|a| (*a, unit[a])).collect();
++    w.extend([(DAC_SYNC, 1), (DAC_SYNC, 0)]);
++    Ok(w)
++}
+ 
+ /// The frequency word's clock: f / 250 MHz x (2^51 - 1) (1 kHz: 0x2_18def416, read under the stock system).
+ pub const CLOCK_HZ: f64 = 250e6;
+@@ -246,6 +273,26 @@ mod tests {
+         assert!(is_generator_board("RIGOL,AFG(01),x,00.01.06"));
+     }
+ 
++    // Break it catches: the link written in address order (0x20004 not last), a word of another block or a multiplier
++    // taken along, the sync request left at 1 or before the link, a snapshot without a link word taken as a whole one.
++    #[test]
++    fn the_link_is_set_up_in_the_stock_order_then_synced() {
++        let mut unit: std::collections::BTreeMap<u32, u32> = LINK.iter().map(|&a| (a, a & 0xfff)).collect();
++        unit.extend([(0x2001c, 0x1234), (0x20020, 0x5678), (0x2003c, 0), (0x1004, 9)]);
++        let w = link_start(&unit).unwrap();
++        assert_eq!(w.len(), LINK.len() + 2);
++        assert_eq!(w[..2], [(0x20008, 0x008), (0x2000c, 0x00c)]);
++        assert_eq!(w[LINK.len() - 1..], [(0x20004, 0x004), (DAC_SYNC, 1), (DAC_SYNC, 0)]);
++        assert!(w.iter().all(|x| LINK_BLOCK.contains(&x.0) || x.0 == DAC_SYNC));
++        assert!(!w.iter().any(|x| [0x2001c, 0x20020, 0x2003c].contains(&x.0)));
++        assert!(
++            LINK.iter().all(|a| LINK_BLOCK.contains(a))
++                && [regs(1).ampl, regs(2).ampl].iter().all(|a| LINK_BLOCK.contains(a))
++        );
++        unit.remove(&0x20810);
++        assert!(link_start(&unit).unwrap_err().contains("0x20810"));
++    }
++
+     // Break it catches: the square of the test on the unit not reproduced, a table of the wrong length, a sine that
+     // does not start at 0 or misses its peak, a ramp's symmetry ignored, noise as two levels (the square's table gave
+     // a random square on the unit) or with an offset, a noise table that changes between starts.
+diff --git a/hal/src/mho/recipe.rs b/hal/src/mho/recipe.rs
+index 38773a45..c81c661b 100644
+--- a/hal/src/mho/recipe.rs
++++ b/hal/src/mho/recipe.rs
+@@ -16,7 +16,7 @@
+ //! | `adcread N REG` | an ADC register read through the bridge, reported |
+ //! | `afe CH REG DATA` | a frame on a channel's front end |
+ //! | `select NAME LEVEL` | a front-end select line (`afe_sel_c_ch2`, or the snapshot's `c131`) |
+-//! | `plan PHASE` | a phase of the snapshot's start: `adc`, `link`, `fpga`, `afe-init`, `afe` |
++//! | `plan PHASE` | a phase of the snapshot's start: `adc`, `fpga`, `afe-init`, `afe` |
+ //! | `capture` | the steps of the capture, in its order |
+ //! | `adc-sync` | every ADC register that reads otherwise than in the snapshot written with the snapshot's value |
+ //! | `acquire [MASK]` | one acquisition, its levels reported (the snapshot's channel mask if none) |
+@@ -44,7 +44,7 @@ pub enum Item {
+ }
+ 
+ /// The phases `plan` may name.
+-pub const PHASES: [&str; 5] = ["adc", "link", "fpga", "afe-init", "afe"];
++pub const PHASES: [&str; 4] = ["adc", "fpga", "afe-init", "afe"];
+ 
+ fn num(s: &str) -> Result<u32, String> {
+     let r = match s.strip_prefix("0x") {
+@@ -124,6 +124,14 @@ pub fn parse(text: &str) -> Result<Vec<Item>, String> {
+                 None => continue,
+             },
+             ["plan", p] if PHASES.contains(p) => Item::Plan(p.to_string()),
++            ["plan", "link"] => {
++                return Err(bad(
++                    "the phase `link` is gone: the generators' start in oos-ui sets their serial DAC link, \
++                                the ADCs' start does not (afg::link_start); remove the line and try the recipe with \
++                                --dry"
++                        .into(),
++                ))
++            }
+             ["capture"] => Item::Capture,
+             ["adc-sync"] => Item::AdcSync,
+             ["acquire"] => Item::Acquire(None),
+@@ -175,14 +183,15 @@ pub fn parse_capture(text: &str) -> Result<Vec<Step>, String> {
+ }
+ 
+ /// The recipe `mho-start` runs when the unit's capture is there and no recipe is given: the stock program's cold
+-/// start in its order, then the snapshot's link, configuration and channel, the ADC registers brought to the
++/// start in its order, then the snapshot's configuration and channel, the ADC registers brought to the
+ /// snapshot's values, two acquisitions while the board settles (the first after the set-up came with spikes on an
+ /// MHO98, issue #491), the acquisition and the status read. **Verified on the unit** (hp197's MHO98, mho-dev-15, issue
+-/// #4): in this order the probe compensation signal came back; without the ADC registers it did not (the cold start
+-/// leaves the ADCs' input selection 0x54/0x55 and the lanes' trims as the program's start had them).
++/// #4): in this order, then with the snapshot's link phase after the capture, the probe compensation signal came
++/// back; without the ADC registers it did not (the cold start leaves the ADCs' input selection 0x54/0x55 and the lanes'
++/// trims as the program's start had them). The link phase is the generators' (`afg::link_start`), and a start without
++/// it measured too (hp197's MHO98, mho-dev-32, issue #4).
+ pub const WITH_CAPTURE: &str = "label the stock program's cold start (capture), then the snapshot
+ capture
+-plan link
+ plan fpga
+ plan afe
+ adc-sync
+@@ -232,6 +241,8 @@ mod tests {
+         {
+             assert!(parse(bad).is_err(), "{}", bad);
+         }
++        // a recipe of an earlier build: the link is the generators' start's now, and the error says so
++        assert!(parse("plan link").unwrap_err().contains("generators"));
+         assert!(parse(WITH_CAPTURE).is_ok());
+     }
+ 
+diff --git a/hal/src/mho/settings.rs b/hal/src/mho/settings.rs
+index 8fe57a38..2624a226 100644
+--- a/hal/src/mho/settings.rs
++++ b/hal/src/mho/settings.rs
+@@ -11,7 +11,7 @@
+ //! time base's words. The front end gets the channel's switch-on set and the scale's words, the ADCs the channel's
+ //! registers (their input selection follows the channel).
+ 
+-use super::snapshot::{NOT_REPLAYED, SYNC};
++use super::snapshot::{generators, NOT_REPLAYED};
+ use std::collections::BTreeMap;
+ 
+ /// The line that starts the machine-readable part of `mho-settings.py`.
+@@ -240,18 +240,19 @@ fn unroll(mut p: Plan, normal: Option<Setting>) -> Result<Plan, String> {
+     Ok(p)
+ }
+ 
+-/// Generator 1's and 2's offset and amplitude (`afg::regs`): the generator's, set by its own thread. A plan replaying
+-/// the recording's (taken with the generators off) put generator 1's offset back to 0 V whenever a channel changed
+-/// (an MHO98, mho-dev-45, issue #4).
+-const GENERATOR: [u32; 4] = [0x1_0100, 0x1_0108, 0x2_001c, 0x2_0020];
++/// Generator 1's and 2's offset (`afg::regs`): the generator's, set by its own thread. A plan replaying the
++/// recording's (taken with the generators off) put generator 1's offset back to 0 V whenever a channel changed (an
++/// MHO98, mho-dev-45, issue #4). Their amplitudes lie in the block of their serial DAC link (`snapshot::generators`),
++/// which a plan does not write either: up to mho-dev-70 every setting wrote the recording's link words again.
++const GENERATOR_OFFSET: [u32; 2] = [0x1_0100, 0x1_0108];
+ 
+-/// Words a plan never writes: not settings, live values, the sync, the SCU's mode word (the arm's), the generators'.
++/// Words a plan never writes: not settings, live values, the SCU's mode word (the arm's), the generators'.
+ fn skipped(a: u32) -> bool {
+     NOT_REPLAYED.iter().any(|(n, _)| *n == a)
+         || LIVE.contains(&a)
+-        || a == SYNC
+         || a == super::snapshot::MODE
+-        || GENERATOR.contains(&a)
++        || generators(a)
++        || GENERATOR_OFFSET.contains(&a)
+ }
+ 
+ /// All settings of a unit's file.
+@@ -767,15 +768,17 @@ mod tests {
+         assert_eq!(delays_every_lane(&[(0x1128, 0xc001_0007)]), vec![(0x1128, 0xc001_0007)]);
+     }
+ 
+-    // Break it catches: a channel's setting putting the generator's offset or amplitude back to the recording's.
++    // Break it catches: a channel's setting putting the generator's offset or amplitude back to the recording's, or
++    // writing the generators' serial DAC link or its sync request.
+     #[test]
+     fn a_plan_leaves_the_generators_alone() {
+         let t = file().replace(
+             "fpga 0x4008 0x188832a3\n",
+-            "fpga 0x4008 0x188832a3\nfpga 0x10100 0x4811000\nfpga 0x2001c 0x7b08\n",
++            "fpga 0x4008 0x188832a3\nfpga 0x10100 0x4811000\nfpga 0x2001c 0x7b08\nfpga 0x20004 0x1\nfpga 0x10120 0\n",
+         );
+         let p = Settings::parse(&t).unwrap().plan(2, 2e-4, 0.1).unwrap();
+-        assert!(!p.fpga.iter().any(|w| super::GENERATOR.contains(&w.0)));
++        assert!(!p.fpga.iter().any(|w| [0x10100, 0x2001c, 0x20004, 0x10120].contains(&w.0)));
++        assert!(p.fpga.iter().any(|w| w.0 == 0x10d8), "the setting's own words stay");
+     }
+ 
+     // Break it catches: a fixed depth taken at the screen's time base's own rate, the depth words of the shallow record
+diff --git a/hal/src/mho/snapshot.rs b/hal/src/mho/snapshot.rs
+index 175b61ef..e830c6d7 100644
+--- a/hal/src/mho/snapshot.rs
++++ b/hal/src/mho/snapshot.rs
+@@ -3,13 +3,14 @@
+ 
+ //! Starting the acquisition board from a snapshot of the stock system (docs/protocols/mho-acquisition.md, sections 7
+ //! and 10): the machine-readable part of `tools/mho-check.py --snapshot`, read on the unit from the unit's own file,
+-//! and the steps that set the ADCs, the JESD204 receiver, the FPGA's configuration and one front end as the stock
+-//! system had them. Pure: text in, steps out; `oos-fpgad mho-start` runs them.
++//! and the steps that set the ADCs, the FPGA's configuration and one front end as the stock system had them. Pure:
++//! text in, steps out; `oos-fpgad mho-start` runs them. The generators' words (`afg::LINK_BLOCK`, `afg::DAC_SYNC`) are
++//! not among them: the generators' start sets them (`afg::link_start`).
+ //!
+ //! **Not yet verified on hardware.** The order of the steps and the registers left out are assumed (section 10).
+ //! OOS ships none of the values: they are the unit's own (ADR 0013).
+ 
+-use super::acq;
++use super::{acq, afg};
+ use crate::dho::bus::Bus;
+ use crate::dho::scu::{self, Shadows, Window};
+ use std::collections::BTreeMap;
+@@ -18,15 +19,13 @@ use std::collections::BTreeMap;
+ pub const MARK: &str = "---- oos snapshot ----";
+ pub const FORMAT: u32 = 1;
+ 
+-/// The FPGA's link reset (pulsed 1, 5 ms, 0 at a cold start), the JESD204 receiver's words, and the sync enable the
+-/// stock system sets for 50 ms after them (assumed: the PWM block's 0x10120).
+-pub const LINK_RESET: u32 = 0x2003c;
+-pub const JESD: (u32, u32) = (0x20000, 0x20fff);
+-pub const SYNC: u32 = 0x10120;
++/// A pulse the stock system writes (1, 5 ms, 0) only when it leaves its low-power mode, never in a start: no step
++/// writes it.
++pub const LOW_POWER_EXIT: u32 = 0x2003c;
+ 
+ /// Configuration words that are not written back, and why: status, counters and read-back words, and the words the
+-/// start writes itself (the run control and the frame window of the arm, the SPU's reset pulses, the link reset and
+-/// the sync enable).
++/// start writes itself (the run control and the frame window of the arm, the SPU's reset pulses), and the pulse of the
++/// low-power exit.
+ pub const NOT_REPLAYED: [(u32, &str); 23] = [
+     (0x1000, "SPU control: reset pulses, written by the arm's stop sequence"),
+     (acq::ADC_SPI, "ADC SPI bridge: a write is a transfer to an ADC (the ADC phase sends the snapshot's registers)"),
+@@ -50,7 +49,7 @@ pub const NOT_REPLAYED: [(u32, &str); 23] = [
+     (0x40c0, "time stamp (read)"),
+     (0x40c4, "time stamp (read)"),
+     (0x4100, "stop reason (read, written to clear)"),
+-    (LINK_RESET, "link reset: pulsed by the start"),
++    (LOW_POWER_EXIT, "the pulse of the low-power exit: not part of a start"),
+ ];
+ 
+ /// The stock system's SPU control word 0x1000 between its pulses: bit 7 set. It reads set after the FPGA is loaded
+@@ -206,19 +205,14 @@ impl Snapshot {
+         Ok([on, scale].concat())
+     }
+ 
+-    /// The start in its phases, in order: the ADCs' registers, the link (reset pulse, the receiver's words, the sync
+-    /// enable for 50 ms), the FPGA's configuration (the SCU's mode word last), the front ends' set-up of the stock
++    /// The start in its phases, in order: the ADCs' registers, the FPGA's configuration (the SCU's mode word last; not
++    /// the generators' words, which their own start sets: `afg::link_start`), the front ends' set-up of the stock
+     /// program's start (`init`, from `parse_afe_init`; left out when empty), the snapshot channel's front end and the
+     /// select lines.
+     pub fn plan(&self, init: &[Step]) -> Result<Vec<(&'static str, Vec<Step>)>, String> {
+         let adc: Vec<Step> =
+             (0..2u32).flat_map(|n| self.adc[n as usize].iter().map(move |(&r, &d)| Step::Adc(n, r, d))).collect();
+-        let jesd = |a: &u32| (JESD.0..=JESD.1).contains(a) && *a != LINK_RESET;
+-        let mut link = vec![Step::Wr(LINK_RESET, 1), Step::Wait(5), Step::Wr(LINK_RESET, 0)];
+-        link.extend(self.fpga.iter().filter(|(a, _)| jesd(a)).map(|(&a, &v)| Step::Wr(a, v)));
+-        let sync = self.fpga.get(&SYNC).copied().unwrap_or(0);
+-        link.extend([Step::Wr(SYNC, sync | 1), Step::Wait(50), Step::Wr(SYNC, sync & !1)]);
+-        let skip = |a: &u32| jesd(a) || *a == SYNC || *a == MODE || NOT_REPLAYED.iter().any(|(n, _)| n == a);
++        let skip = |a: &u32| generators(*a) || *a == MODE || NOT_REPLAYED.iter().any(|(n, _)| n == a);
+         let mut cfg: Vec<Step> = self.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| Step::Wr(a, v)).collect();
+         if self.fpga.contains_key(&MODE) {
+             cfg.push(Step::Wr(MODE, self.shadows().s4008));
+@@ -235,7 +229,7 @@ impl Snapshot {
+         if adc.is_empty() {
+             return Err("the snapshot holds no ADC register".into());
+         }
+-        let mut plan = vec![("adc", adc), ("link", link), ("fpga", cfg)];
++        let mut plan = vec![("adc", adc), ("fpga", cfg)];
+         if !init.is_empty() {
+             plan.push(("afe-init", init.to_vec()));
+         }
+@@ -289,6 +283,12 @@ impl Snapshot {
+     }
+ }
+ 
++/// The generators' words of a snapshot: their block (the serial DAC link, the multipliers, the low-power exit's pulse)
++/// and the DAC sync request. Neither the ADCs' start nor a setting writes them.
++pub fn generators(a: u32) -> bool {
++    afg::LINK_BLOCK.contains(&a) || a == afg::DAC_SYNC
++}
++
+ /// The line that starts the machine-readable part of `mho-check.py --afe-init`.
+ pub const AFE_INIT_MARK: &str = "---- oos afe init ----";
+ 
+@@ -532,31 +532,22 @@ mod tests {
+         assert!(none.afe_frames().is_err());
+     }
+ 
+-    // Break it catches: a status, counter or run-control word written back, the JESD words before the link reset,
+-    // the mode word before the rest of the configuration, the sync enable left on.
++    // Break it catches: a status, counter or run-control word written back, a word of the generators' (their serial
++    // DAC link, the sync request, the low-power exit's pulse) written by the ADCs' start, the mode word before the rest
++    // of the configuration.
+     #[test]
+     fn the_plan_writes_the_configuration_but_no_status_and_the_mode_last() {
+         let p = Snapshot::parse(TEXT).unwrap().plan(&[]).unwrap();
+         let names: Vec<&str> = p.iter().map(|(n, _)| *n).collect();
+-        assert_eq!(names, ["adc", "link", "fpga", "afe"]);
++        assert_eq!(names, ["adc", "fpga", "afe"]);
+         assert_eq!(p[0].1, [Step::Adc(0, 0x0a, 0x8080), Step::Adc(1, 0x09, 0x0700)]);
+-        assert_eq!(
+-            p[1].1,
+-            [
+-                Step::Wr(0x2003c, 1),
+-                Step::Wait(5),
+-                Step::Wr(0x2003c, 0),
+-                Step::Wr(0x20004, 0x11),
+-                Step::Wr(0x10120, 1),
+-                Step::Wait(50),
+-                Step::Wr(0x10120, 0)
+-            ]
+-        );
+         // the mode word: the DHO's with the snapshot's channel mask and bit 27, not its state bits
+-        assert_eq!(p[2].1, [Step::Wr(0x1004, 0x0400_4a50), Step::Wr(0x10e4, 0x2710), Step::Wr(0x4008, 0x0880_0102)]);
++        assert_eq!(p[1].1, [Step::Wr(0x1004, 0x0400_4a50), Step::Wr(0x10e4, 0x2710), Step::Wr(0x4008, 0x0880_0102)]);
++        assert!(!p.iter().flat_map(|x| &x.1).any(|w| matches!(w, Step::Wr(a, _) if generators(*a))));
++        assert!(generators(0x20004) && generators(0x2003c) && generators(0x10120) && !generators(0x10100));
+         // the PMIC's VSEL lines, the panel's reset and sysref_reset are in the snapshot, never in the plan
+         assert_eq!(
+-            p[3].1[4..],
++            p[2].1[4..],
+             [Step::Select("afe_sel_a_ch2".into(), false), Step::Select("afe_sel_c_ch2".into(), true)]
+         );
+     }
+@@ -593,7 +584,7 @@ mod tests {
+         let (h, b) = (Shadows::HANDOVER, busy.shadows());
+         // only bits 28:26 of 0x4080 come from the read-back (the stock system holds them set), not its done bit 30
+         assert_eq!((b.s4004, b.s400c, b.s1000, b.s4080), (0, h.s400c, h.s1000, h.s4080 | S4080_STOCK));
+-        assert!(!busy.plan(&[]).unwrap()[2]
++        assert!(!busy.plan(&[]).unwrap()[1]
+             .1
+             .iter()
+             .any(|w| matches!(w, Step::Wr(0x400c | 0x4004 | 0x4080 | 0x1000, _))));
+@@ -657,8 +648,8 @@ mod tests {
+         );
+         let p = Snapshot::parse(TEXT).unwrap().plan(&init).unwrap();
+         let names: Vec<&str> = p.iter().map(|(n, _)| *n).collect();
+-        assert_eq!(names, ["adc", "link", "fpga", "afe-init", "afe"]);
+-        assert_eq!(p[4].1[0], Step::Afe(2, 0x07, 0xc440));
++        assert_eq!(names, ["adc", "fpga", "afe-init", "afe"]);
++        assert_eq!(p[3].1[0], Step::Afe(2, 0x07, 0xc440));
+         assert!(parse_afe_init("no mark\n").is_err());
+         assert!(parse_afe_init(&text.replace("end\n", "")).is_err());
+         assert!(parse_afe_init(&text.replace("afe 4", "afe 5")).is_err());
+diff --git a/ui/src/board/mho/hw.rs b/ui/src/board/mho/hw.rs
+index 8a1295df..34726b4e 100644
+--- a/ui/src/board/mho/hw.rs
++++ b/ui/src/board/mho/hw.rs
+@@ -487,6 +487,7 @@ fn run(out: &HwShared) {
+     // after a setting, the levels of every channel recorded go to the log once (which word holds which channel)
+     let mut show = false;
+     let mut units = units::Units::default();
++    units.start(&s.fpga);
+     // roll (`roll`): the ring, and the TPU's sweep words before roll set its own
+     let (mut ring, mut tpu_before): (Option<roll::Ring>, Option<[u32; 3]>) = (None, None);
+     let mut la_was = None;
+diff --git a/ui/src/board/mho/units.rs b/ui/src/board/mho/units.rs
+index c69feb09..5af42326 100644
+--- a/ui/src/board/mho/units.rs
++++ b/ui/src/board/mho/units.rs
+@@ -4,7 +4,8 @@
+ //! The MHO900's units beside the record, once per pass of the acquisition loop: the frequency counter
+ //! (`oos_hal::mho::counter`) and generators 1 and 2 (`oos_hal::mho::afg`: the FPGA's words, their waveform memory and the relays
+ //! of the generator board's microcontroller on `/dev/ttyS4`). **Not yet verified on hardware** under OOS; the words are the ones an
+-//! MHO98 showed under the stock system (protocols/mho-acquisition.md section 12).
++//! MHO98 showed under the stock system (protocols/mho-acquisition.md section 12). Their start, once before the first
++//! acquisition: the serial DAC link from the unit's snapshot and the DAC sync request (`afg::link_start`).
+ 
+ use crate::board::{lock, CounterRead, CounterWant, HwShared};
+ use oos_hal::mho::afg::{self, Out, Shape};
+@@ -34,6 +35,10 @@ pub(super) struct Units {
+     table: [Option<(usize, f64, f64, u32)>; GENERATORS],
+     /// when a generator's request that failed is tried again
+     retry: [Option<Instant>; GENERATORS],
++    /// the generators' DAC link: its words while they wait for the window (written before the next generator's
++    /// words), or why it cannot be set up (said again whenever an output goes on)
++    link_pending: Option<Vec<(u32, u32)>>,
++    link_missing: Option<String>,
+ }
+ 
+ /// How long a generator's request that failed waits before it is tried again.
+@@ -43,6 +48,47 @@ const GEN_RETRY: Duration = Duration::from_secs(5);
+ const GENERATORS: usize = 2;
+ 
+ impl Units {
++    /// The generators' start, once when the board's thread starts, before its first acquisition, whether an output is
++    /// ever switched on (as the stock start sets them up): their serial DAC link with the words of the unit's snapshot
++    /// `unit`, then the DAC sync request. Logged; a snapshot without the link's words leaves it as it is.
++    /// When the window cannot be mapped yet, the words wait and go out before the first generator's words.
++    pub(super) fn start(&mut self, unit: &std::collections::BTreeMap<u32, u32>) {
++        match afg::link_start(unit) {
++            Ok(w) => {
++                self.link_pending = Some(w);
++                self.link();
++            }
++            Err(e) => {
++                eprintln!("oos-ui mho: generators: their DAC link is not set up: {}", e);
++                self.link_missing = Some(e);
++            }
++        }
++    }
++
++    /// Writes the link's words when they wait and the window can be mapped.
++    fn link(&mut self) {
++        if self.link_pending.is_none() || self.window().is_none() {
++            return;
++        }
++        let (Some(words), Some(big)) = (self.link_pending.take(), self.big.as_mut()) else { return };
++        big.apply(&words);
++        eprintln!(
++            "oos-ui mho: generators: their DAC link set up from the snapshot ({} words), then the DAC sync request",
++            afg::LINK.len()
++        );
++    }
++
++    /// The window of the generators' blocks, mapped at the first use; None (logged) when it cannot be.
++    fn window(&mut self) -> Option<&mut Bar1> {
++        if self.big.is_none() {
++            match Bar1::open_len(AFG_WINDOW) {
++                Ok(b) => self.big = Some(b),
++                Err(e) => eprintln!("oos-ui mho: generator: {}", e),
++            }
++        }
++        self.big.as_mut()
++    }
++
+     pub(super) fn tick(&mut self, bar: &mut Bar1, out: &HwShared) {
+         self.counter(bar, out);
+         let want = lock(out).afg;
+@@ -121,14 +167,12 @@ impl Units {
+         };
+         let wave_key = (wave, duty, symmetry, arb);
+         let o = Out { on, hz, vpp, offset, shape };
+-        if self.big.is_none() {
+-            match Bar1::open_len(AFG_WINDOW) {
+-                Ok(b) => self.big = Some(b),
+-                Err(e) => {
+-                    eprintln!("oos-ui mho: generator: {}", e);
+-                    return false;
+-                }
+-            }
++        if self.window().is_none() {
++            return false;
++        }
++        self.link();
++        if let (true, Some(e)) = (on, &self.link_missing) {
++            eprintln!("oos-ui mho: generator {} on without its DAC link set up ({}): the output may stay flat", n, e);
+         }
+         if on && !self.mcu_tried {
+             self.mcu_tried = true;

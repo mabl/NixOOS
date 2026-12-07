@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 21:03:57 +0100
+Subject: [PATCH] MHO900: the ADC start names the data lines with the narrowest
+ run and prints every line's run
+
+The ADC start prints, per ADC, the narrowest run at the applied taps
+and names the lines under OOS's margin, but not which line has the
+narrowest run. Comparing the narrowest lines from one start to the next,
+and with the stock system's own training, needs each line named.
+
+adc_start::narrowest_lines gives the lines (line n at index n) whose
+run at the applied tap (line_runs) is the narrowest. The report's
+narrowest-run line names them, `on line(s) n` (ties joined with
+`+`), and a new line per ADC gives all 28 runs, group 0 and group 1
+apart. The widths are printed always, as the taps are: they are runs of
+the training's own feedback, not calibration or identity data.
+Summary::narrowest_lines carries the narrowest lines of each start, and
+the spread after --repeat lists them start by start.
+
+The numbering is written down in datalines: line n of 0 to 27 of the
+selected ADC, lines 0 to 13 group 0 (delay word bit 28), 14 to 27 group
+1 (bit 29), the one-hot line mask bit 12 + (n mod 14), the check in bit
+n mod 14 of the low halfword of 0x1024 (group 0) or 0x1028 (group 1),
+which is bit n of the training's combined feedback word. Which output
+pair of the ADC a line carries is not established. Tests: a narrow line
+in group 1 is named by its index, ties are kept, the widths come in line
+order, the spread keeps each start's lines.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --until adc-start` prints
+the narrowest line(s) and every line's run per ADC, and `--repeat` the
+narrowest line(s) of each start. No hardware access changes. The
+DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-narrowest-line.md |  4 ++
+ docs/mho.md                       |  4 +-
+ docs/protocols/mho-acquisition.md |  8 ++-
+ hal/src/mho/adc_start.rs          | 85 +++++++++++++++++++++++++++++--
+ hal/src/mho/datalines.rs          |  6 +++
+ 5 files changed, 100 insertions(+), 7 deletions(-)
+ create mode 100644 changelog.d/mho-narrowest-line.md
+
+diff --git a/changelog.d/mho-narrowest-line.md b/changelog.d/mho-narrowest-line.md
+new file mode 100644
+index 00000000..0b7280b3
+--- /dev/null
++++ b/changelog.d/mho-narrowest-line.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900 bring-up: the ADC start names the data line(s) with the narrowest run at the applied taps and prints every
++  line's run; `--repeat` lists each start's narrowest line(s) ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index d5f3aeee..73d9d7af 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -206,7 +206,7 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `afe` (only with `--until afe`, after `pcie`, hardware code 3 only) | the four front ends set up as the stock start does (protocols/mho-acquisition.md, section 1.2), CH1 to CH4, each before the next, on the front ends' bus alone (no ADC transaction and no FPGA register in the step; the `pcie` step before it reads its diagnostic registers, among them two of the ADC bridge's, as always): per chip OOS's own image, registers 6 and 7, the offset DAC enabled at midscale, the efuse read through register 0, the image and the read again, then the corrected efuse words to 0x2f to 0x34 | register 0 of each chip before and after (bits 15:1, reported only); per chip `passed` with its counts, the efuse words only with `--values`. The step fails, with no set-up write to the chips after the failing one and the instruction to power the unit off, when a bus access fails (also a read of register 0 before or after), when bits 15:1 of register 0 change during a read, or when the two efuse reads differ (before any corrected word is written) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+-| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
++| `adc-start` (only with `--until adc-start`, after `afe` and `adc`, hardware code 3 only) | the ADCs started as the stock start starts them (protocols/mho-acquisition.md, section 1.3): OOS's own bootstrap (110 words to both ADCs in the stock start's order, raw; the OTP control group 0x5f to 0x65 exactly as stock writes it) and its tail, the processing bootstrap (ten writes to 0x1000, 0x105c, 0x1010, 0x1014 and 0x4004) and the DDR readiness test (0x1008 bit 29, at most 201 reads 50 ms apart, after the DDR-skip codes are read and the memory resets set low), the mode-0 corrections from the unit's `cal_adc.hex` (read and checked before anything is switched on: `/rigol/data`, then `/rigol/data/default`, as the stock loader), the SYNC-delay scan, the data-line scan and its taps, OOS's check of every line at its tap (the scan's test with each line at its own tap), the core alignment, QADC, data mode 4, the core alignment again; no acquisition is armed. Then census 3: every register 0x00 to 0x7f of both ADCs but 0x5f to 0x65 read twice | the counts of the bootstrap's classes, the processing bootstrap, the read at which DDR read ready and the time to it (the skip codes only with `--values`), the clock-delay read-back (as written or not; its words only with `--values`), the SYNC delays, the training's reference and the 56 taps, per ADC the narrowest run at the applied taps with the line(s) that have it and every line's run at its tap (lines 0 to 27 as in protocols/mho-acquisition.md, section 1.3), the line check (lines passing per ADC, the failing ones named), each alignment's selections (observations only with `--values`), QADC's time; census 3's lines as in `census` and how many written registers read as written, the others named. The step fails, with the instruction to power the unit off and no cleanup write, on any read of the `adc` step before it not valid (before any ADC write), on DDR not ready after 201 reads (where stock selects block RAM), on a bridge read not valid, a SYNC scan without an edge, a training without a reference or with a line no window holds (no tap applied), a line that fails at its tap (nothing aligned), a QADC core not done within 2 s, or a census read not valid (the census stops there) |
+ | `first-frame` (only with `--until first-frame`, after `adc-start`, hardware code 3 only) | the first acquisition without a recording (protocols/mho-acquisition.md, section 1.4): CH4 at 1 MOhm, DC, 50 mV/div (`--offset-mv`, default 0), 200 us/div, 10,000 points, Normal; an edge trigger on CH4 (`--level-mv`, default 0; NORMAL, or AUTO with `--auto-sweep`): CH4's front end and gear lines, the trigger and the acquisition registers from OOS's formulas and the unit's `cal_vertical`, `cal_lsb`, `cal_afe_zero`, `cal_afe_bandwidth` and `cal_adc` (read and checked before anything is switched on; the model from vendor.bin, or `--model`), census 4 right after the ADC channel-mode writes (every register of both ADCs but 0x5f to 0x65 read twice, read only, before anything is armed), one Single, then continuous Run for `--frames` frames (default 10); the raw frames to a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (root only: `single.bin`, `run.bin`); the stop sequence after the last read | the counts (the ADC gain code and the calibration-derived words only with `--values`), each capture's frames and time to readable; per frame its length, extremes, mean, two levels, frequency and duty cycle in volts at CH4's input; whether the Single's frequency is within 1 % of 1 kHz; how many Run frames agree with the Single; census 4's lines as in `census` and how many written registers read as written, the others named (also when a later part fails). The step fails, with the instruction to power off, when no frame becomes readable within 2 s of an arm, a read returns another size, the Single holds no two-level signal with edges or its frequency is not within 1 % of 1 kHz, a Run frame disagrees with it, a gate comes with indices outside the armed range, a census 4 read is not valid, the frames cannot be saved, or (before any write) a front-end write would select an efuse read or the 0x1000 word holds bits its owner does not set |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ | `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+@@ -223,7 +223,7 @@ or `gear N`; `pre` is written before the application, `post` in a bracket after
+ checks as OOS's own writes), printed as counts, CH4's shadows after the
+ application with `--values`, and each frame's code extremes, mean and spread; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
+ start N restarts, each the `cycle` step's supply cycle, `afe`, `adc` and `adc-start` again, then the starts compared
+-(SYNC codes, taps, selections, narrowest runs at the applied taps, QADC's time) and the line `S4 criteria: ...` naming
++(SYNC codes, taps, selections, narrowest runs at the applied taps and each start's narrowest line(s), QADC's time) and the line `S4 criteria: ...` naming
+ each criterion of the stage met or unmet, with exit code 1 when one is unmet, and the margin (the narrowest run at
+ the applied taps per ADC, OOS's report, no criterion: stock accepts a line by its match at the reference's centre, left
+ or right tap and requires a run of at least 9 taps of its reference only), with a WARNING naming the lines whose run is
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 1ea45ef4..d70e14b3 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -323,13 +323,19 @@ no wait after it, as stock's raw writer makes it; a read waits 100 us after each
+ power the unit off. The scan's writes never depend on its reads, so a training that fails has sent exactly the stock
+ scan's words.
+ 
++The start's report names, per ADC, the narrowest run at the applied taps and the line(s) that have it, and every
++line's run at its tap (lines by index n, 0 to 27: lines 0 to 13 group 0, loaded with 0x1018 bit 28, 14 to 27 group 1,
++bit 29, the one-hot line mask bit 12 + (n mod 14); checked in bit n mod 14 of the low halfword of 0x1024 or 0x1028;
++which output pair of the ADC a line carries is not established).
++
+ `oos-fpgad bringup --hw-code 3 --until adc-start` runs it after `afe` and `adc` (docs/mho.md), then reads every
+ register but the OTP group twice (census 3, as the `census` step reads) and compares it with the last word written to
+ each register (without the status bits and the bits that read otherwise on a running unit: register 9 bits 10:8,
+ 0x0a bits 15 and 7), counts and register names only; the census stops at the first read that is not valid. With
+ `--repeat N` the ADCs are then restarted N times as the stock low-power exit restarts them (the supply cycle of section
+ 4, the front ends' set-up, the reads of `adc`, the start and its census again); the starts are compared (the SYNC
+-codes, the taps, the alignments' selections, the narrowest runs, QADC's time, as counts and ranges) and one line
++codes, the taps, the alignments' selections, the narrowest runs and the narrowest line(s) of each start, QADC's time,
++as counts and ranges) and one line
+ names each criterion of the stage met or not: every start completed, both alignments agreeing, every line passing at
+ its tap, census 3 valid, ten restarts; beside them the margin, OOS's report and no criterion: the narrowest run at the
+ applied taps per ADC (each line's own run of taps holding the reference's level that contains its tap, which a
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index db5b46a5..ec8ec59d 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -1527,10 +1527,18 @@ pub fn report_lines(r: &Report, values: bool) -> Vec<String> {
+             if let Some(runs) = line_runs(l)[u] {
+                 let n = runs.iter().min().copied().unwrap_or(0);
+                 out.push(format!(
+-                    "data lines: ADC {} narrowest run of its own at the applied taps {} taps (OOS's margin report)",
+-                    u, n
++                    "data lines: ADC {} narrowest run of its own at the applied taps {} taps, on line(s) {} (OOS's \
++                     margin report)",
++                    u,
++                    n,
++                    lines_text(&narrowest_lines(&runs))
+                 ));
+                 out.extend(dl::margin_warning(u, &dl::thin_lines(&runs)));
++                let g: Vec<String> = runs
++                    .chunks(GROUP)
++                    .map(|c| c.iter().map(usize::to_string).collect::<Vec<String>>().join(" "))
++                    .collect();
++                out.push(format!("data lines: ADC {} run at the applied tap, lines 0 to 27: {}", u, g.join(" | ")));
+             }
+         }
+         if values {
+@@ -1599,6 +1607,8 @@ pub struct Summary {
+     pub taps: Option<[[u32; LINES]; UNITS]>,
+     /// The narrowest window per unit.
+     pub narrowest: [Option<usize>; UNITS],
++    /// Per unit the lines whose run at the applied tap is the narrowest (`narrowest_lines`); empty without taps.
++    pub narrowest_lines: [Vec<usize>; UNITS],
+     /// Per unit the lines whose run at the applied tap is under OOS's margin (`datalines::thin_lines`), with their
+     /// runs.
+     pub thin: [Vec<(usize, usize)>; UNITS],
+@@ -1613,6 +1623,8 @@ pub struct Summary {
+ pub fn summary(r: &Report, completed: bool, census_valid: bool) -> Summary {
+     let lines = r.lines.as_ref();
+     let narrowest = lines.map_or([None; UNITS], applied_runs);
++    let narrowest_lines =
++        lines.map_or([Vec::new(), Vec::new()], |l| line_runs(l).map(|r| r.map_or(Vec::new(), |r| narrowest_lines(&r))));
+     let thin =
+         lines.map_or([Vec::new(), Vec::new()], |l| line_runs(l).map(|r| r.map_or(Vec::new(), |r| dl::thin_lines(&r))));
+     let taps = lines.and_then(|l| {
+@@ -1626,6 +1638,7 @@ pub fn summary(r: &Report, completed: bool, census_valid: bool) -> Summary {
+         sync: r.sync,
+         taps,
+         narrowest,
++        narrowest_lines,
+         thin,
+         selections: r.align.iter().map(selections).collect(),
+         lines_pass: r.line_check.as_ref().map(|c| c.failed().is_empty()),
+@@ -1648,8 +1661,8 @@ pub fn run_at(words: &[u32; TAPS], line: usize, tap: u32, polarity: bool) -> usi
+     lo + 1 + hi
+ }
+ 
+-/// Per unit every line's own run at its applied tap (`run_at`), line n at index n (lines 0 to 13 group 0, 14 to 27
+-/// group 1); None for a unit the training gave no taps.
++/// Per unit every line's own run at its applied tap (`run_at`), line n at index n (the numbering of `datalines`: lines
++/// 0 to 13 group 0, 14 to 27 group 1); None for a unit the training gave no taps.
+ pub fn line_runs(l: &Lines) -> [Option<[usize; LINES]>; UNITS] {
+     let Some(r) = l.reference else { return [None; UNITS] };
+     std::array::from_fn(|u| {
+@@ -1667,6 +1680,18 @@ pub fn applied_runs(l: &Lines) -> [Option<usize>; UNITS] {
+     line_runs(l).map(|r| r.and_then(|r| r.into_iter().min()))
+ }
+ 
++/// The lines (by index, ascending) whose run is the narrowest of `runs`.
++pub fn narrowest_lines(runs: &[usize; LINES]) -> Vec<usize> {
++    let min = runs.iter().min().copied().unwrap_or(0);
++    (0..LINES).filter(|&i| runs[i] == min).collect()
++}
++
++/// Lines by index for the log: `17` or `3+17`.
++pub fn lines_text(lines: &[usize]) -> String {
++    let v: Vec<String> = lines.iter().map(usize::to_string).collect();
++    v.join("+")
++}
++
+ type Check = (&'static str, fn(&Summary) -> bool);
+ 
+ /// The criteria every start must meet (the stage's pass, per start).
+@@ -1787,6 +1812,13 @@ pub fn spread_lines(starts: &[Summary]) -> Vec<String> {
+             w.len()
+         ));
+     }
++    for u in 0..UNITS {
++        let per: Vec<String> = starts
++            .iter()
++            .map(|s| if s.narrowest_lines[u].is_empty() { "-".into() } else { lines_text(&s.narrowest_lines[u]) })
++            .collect();
++        out.push(format!("narrowest line(s) at the applied taps, ADC {}, start by start: {}", u, per.join(", ")));
++    }
+     for u in 0..UNITS {
+         let thin: Vec<&[(usize, usize)]> = starts.iter().map(|s| &s.thin[u][..]).collect();
+         out.extend(dl::spread_warning(u, &thin));
+@@ -2688,6 +2720,51 @@ mod tests {
+         assert!(start_ok(&s).is_ok());
+     }
+ 
++    // Break it catches: the narrowest line named by another index than its feedback bit (lines 14 to 27 in 0x1028's
++    // halfword, line n at bit n of the combined word), a tie reduced to one line, the per-line widths out of order, the
++    // spread losing the narrowest line of a start.
++    #[test]
++    fn the_narrowest_lines_are_named_by_their_index() {
++        let mut runs = [12usize; LINES];
++        runs[17] = 9;
++        assert_eq!(narrowest_lines(&runs), [17]);
++        runs[3] = 9;
++        assert_eq!((narrowest_lines(&runs), lines_text(&narrowest_lines(&runs))), (vec![3, 17], "3+17".to_string()));
++        // a training whose ADC 1 line 20 (0x1028 bit 6) holds only taps 9 to 17 around its tap 13
++        let mut board = Board::new();
++        let mut st = started(&mut board);
++        let l = st.lines.as_mut().unwrap();
++        for (t, read) in l.reads[1].iter_mut().enumerate() {
++            if !(9..18).contains(&t) {
++                read.1 &= !(1 << 6);
++            }
++        }
++        let r = line_runs(l);
++        assert_eq!(r[0], Some([12; LINES]));
++        let one = r[1].unwrap();
++        assert_eq!((one[20], one.iter().filter(|&&w| w == 12).count()), (9, 27));
++        let text = report_lines(&st, false).join("\n");
++        assert!(text.contains("ADC 1 narrowest run of its own at the applied taps 9 taps, on line(s) 20"), "{}", text);
++        assert!(
++            text.contains("ADC 0 narrowest run of its own at the applied taps 12 taps, on line(s) 0+1+2"),
++            "{}",
++            text
++        );
++        let widths = "ADC 1 run at the applied tap, lines 0 to 27: 12 12 12 12 12 12 12 12 12 12 12 12 12 12 | 12 12 \
++                      12 12 12 12 9 12";
++        assert!(text.contains(widths), "{}", text);
++        let s = summary(&st, true, true);
++        assert_eq!(s.narrowest_lines[1], [20]);
++        let mut other = s.clone();
++        other.narrowest_lines[1] = vec![3, 20];
++        let spread = spread_lines(&[s.clone(), other, s]).join("\n");
++        assert!(
++            spread.contains("narrowest line(s) at the applied taps, ADC 1, start by start: 20, 3+20, 20"),
++            "{}",
++            spread
++        );
++    }
++
+     // Break it catches: an ADC start after a prerequisite read that was not valid; a census that goes on after an
+     // answer without its valid bit or reads the OTP group.
+     #[test]
+diff --git a/hal/src/mho/datalines.rs b/hal/src/mho/datalines.rs
+index 42da3cf5..52a9eda1 100644
+--- a/hal/src/mho/datalines.rs
++++ b/hal/src/mho/datalines.rs
+@@ -8,6 +8,12 @@
+ //! are the ones the stock start was seen to use (a trace with `mho-poll`); what a set check bit means is **assumed**
+ //! (which value forms the windows changes from start to start). OOS runs it at every start unless
+ //! `/oos/mho-adc-lines-off` is there.
++//!
++//! **Line numbering** (every log and report of OOS uses it): line n, 0 to 27, of the ADC selected in 0x1014 bits 19:12.
++//! Lines 0 to 13 are group 0 and lines 14 to 27 group 1. A delay word (`DELAY`) loads line n with bit 28 (group 0) or
++//! bit 29 (group 1) and the one-hot line mask bit 12 + (n mod 14). Its check is bit n mod 14 of the low halfword of
++//! `CHECK[0]` (group 0) or `CHECK[1]` (group 1), which is bit n of the combined feedback word the training searches
++//! (`adc_start::feedback`). Which of the ADC's output pairs, and which sample bit, line n carries is not established.
+ 
+ use super::acq;
+ use super::bus::Bus;

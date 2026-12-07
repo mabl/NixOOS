@@ -1,0 +1,17 @@
+# ruff (`nix fmt`, checks.treefmt): lint and format of this repository's Python.
+line-length = 120
+# The oldest Python the scripts are meant to run on (they run with nixpkgs' python3 in the builds).
+target-version = "py312"
+
+[lint]
+select = [
+  "E",   # pycodestyle errors
+  "W",   # pycodestyle warnings
+  "F",   # pyflakes
+  "I",   # import order
+  "B",   # bugbear
+  "UP",  # pyupgrade
+  "C4",  # comprehensions
+  "PIE", # misc. lints
+  "RUF", # ruff's own
+]

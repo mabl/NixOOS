@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:08:58 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: report the panel's display
+ timing
+
+A display controller needs the mode before it attaches the bridge: it
+sets its pixel clock and timing generator from it, and the DSI host
+then derives its lane rate and line timing from the same mode.
+dw_mipi_dsi_rockchip finds the panel and reads its timing only inside
+attach(), so a controller has no way to learn the mode first.
+
+Move the panel lookup and the timing read into a helper and offer it
+as the bridge's get_display_timing() operation, as other bridges in
+front of a panel do (tegra dsi, cpu-bridge). attach() uses the same
+helper, so it behaves as before.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 45 +++++++++++++------
+ 1 file changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index d5cac505..eae2737e 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -770,6 +770,34 @@ static int dw_mipi_dsi_rockchip_get_child(struct udevice *dev,
+ 	return 0;
+ }
+ 
++static int dw_mipi_dsi_rockchip_get_display_timing(struct udevice *dev,
++						   struct display_timing *timings)
++{
++	struct dw_rockchip_dsi_priv *priv = dev_get_priv(dev);
++	int ret;
++
++	if (!priv->panel) {
++		ret = dw_mipi_dsi_rockchip_get_child(dev, UCLASS_PANEL,
++						     &priv->panel);
++		if (ret) {
++			dev_err(dev, "panel device error %d\n", ret);
++			return ret;
++		}
++	}
++
++	ret = panel_get_display_timing(priv->panel, timings);
++	if (ret) {
++		ret = ofnode_decode_display_timing(dev_ofnode(priv->panel),
++						   0, timings);
++		if (ret) {
++			dev_err(dev, "decode display timing error %d\n", ret);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
+ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ {
+ 	struct dw_rockchip_dsi_priv *priv = dev_get_priv(dev);
+@@ -782,11 +810,9 @@ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = dw_mipi_dsi_rockchip_get_child(dev, UCLASS_PANEL, &priv->panel);
+-	if (ret) {
+-		dev_err(dev, "panel device error %d\n", ret);
++	ret = dw_mipi_dsi_rockchip_get_display_timing(dev, &timings);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	mplat = dev_get_plat(priv->panel);
+ 	mplat->device = &priv->device;
+@@ -794,16 +820,6 @@ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ 	device->format = mplat->format;
+ 	device->mode_flags = mplat->mode_flags;
+ 
+-	ret = panel_get_display_timing(priv->panel, &timings);
+-	if (ret) {
+-		ret = ofnode_decode_display_timing(dev_ofnode(priv->panel),
+-						   0, &timings);
+-		if (ret) {
+-			dev_err(dev, "decode display timing error %d\n", ret);
+-			return ret;
+-		}
+-	}
+-
+ 	ret = dw_mipi_dsi_rockchip_get_child(dev, UCLASS_DSI_HOST,
+ 					     &priv->dsi_host);
+ 	if (ret) {
+@@ -976,6 +992,7 @@ static int dw_mipi_dsi_rockchip_probe(struct udevice *dev)
+ struct video_bridge_ops dw_mipi_dsi_rockchip_ops = {
+ 	.attach = dw_mipi_dsi_rockchip_attach,
+ 	.set_backlight = dw_mipi_dsi_rockchip_set_bl,
++	.get_display_timing = dw_mipi_dsi_rockchip_get_display_timing,
+ };
+ 
+ static const struct rockchip_dw_dsi_chip_data rk3399_chip_data[] = {

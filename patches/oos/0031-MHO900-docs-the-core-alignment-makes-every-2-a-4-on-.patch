@@ -1,0 +1,94 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 15:50:56 +0100
+Subject: [PATCH] MHO900 docs: the core alignment makes every 2 a 4 on both
+ ADCs and clears only the enables
+
+The text of the core alignment said two things the stock program's
+code does otherwise:
+
+- the rule for a field of 2 read as if only the field whose code is
+  the larger became 4 ("a field of 2 becomes 4 when that ADC's code is
+  the larger of the two"). The code tests the four fields of both ADCs
+  first, and when any field of 2 has the larger of the two ADCs' codes
+  at its place, every field of 2, of both ADCs, becomes 4. That is
+  what datalines::align_words does; its comment said it as the text
+  did;
+- "the stock start clears each ADC's 0x1020": it clears the enables
+  (bits 4 and 12) only. The word is 0 at the first alignment of a
+  start, so the trace's 0x1020 = 0 agrees, but the second alignment
+  writes the first one's fields back without the enables.
+
+protocols/mho-acquisition.md and the comment of align_words now say so;
+a test pins the rule: a 2 whose codes are equal on both ADCs becomes 4
+because the other field's 2 has the larger code.
+
+Behaviour: unchanged (docs, a comment and a test).
+---
+ docs/protocols/mho-acquisition.md | 18 ++++++++++--------
+ hal/src/mho/datalines.rs          |  9 ++++++---
+ 2 files changed, 16 insertions(+), 11 deletions(-)
+
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 0f161c27..f6deeea6 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -1210,14 +1210,16 @@ another value.
+ 
+ **ADC core alignment** (the DHO800/DHO900's in cold-boot.md section 3.5, here for two ADCs). With 0x1014 bits 31:24 =
+ 0x14, the ADCs at normal data and 0x1014 bits 9:8 = 0, 0x1030 holds the selected ADC's preamble codes, one in bits 7:0
+-and one in bits 23:16. The stock start clears each ADC's 0x1020, reads 0x1030 at the four steps of 0x1014 bits 9:8 for
+-each ADC, and writes 0x1020 bits 3:0 = (0x1030 bits 7:0 at step 0) mod 4 and bits 11:8 = (bits 23:16) mod 4, then sets
+-bits 4 and 12. A field of 2 becomes 4 when that ADC's code is the larger of the two (the codes in the other order).
+-**Assumed**; the trace agrees (0x1030 = 0x00650065 at step 0 gave 0x1111 on both restarts). From mho-dev-70 a file
+-`/oos/mho-adc-core-align` makes OOS measure the words this way once at the start, after the data lines
+-(`datalines::core_align`; the codes and words go to the log), and write them to both ADCs after every plan in place of
+-the recording's (`/oos/mho-adc-align` still comes first). Off without the file: **not yet verified on hardware** that it
+-ends the skew between the ADCs at 4 GSa/s. The zoom slots
++and one in bits 23:16. The stock start clears the enables of each ADC's 0x1020 (bits 4 and 12: the word is 0 at its
++first alignment, and its second alignment writes the first's fields back without them), reads 0x1030 at the four steps
++of 0x1014 bits 9:8 for each ADC, and writes 0x1020 bits 3:0 = (0x1030 bits 7:0 at step 0) mod 4 and bits 11:8 =
++(bits 23:16) mod 4, then sets bits 4 and 12. When a field of 2 has the larger of the two ADCs' codes at its place (the codes in the other order),
++every field of 2, of both ADCs, becomes 4, not that field alone: the stock program's code tests all four fields first
++and then changes every 2. **Assumed**; the trace agrees (0x1030 = 0x00650065 at step 0 gave
++0x1111 on both restarts). From mho-dev-70 a file `/oos/mho-adc-core-align` makes OOS measure the words this way once
++at the start, after the data lines (`datalines::core_align`; the codes and words go to the log), and write them to both
++ADCs after every plan in place of the recording's (`/oos/mho-adc-align` still comes first). Off without the file: **not
++yet verified on hardware** that it ends the skew between the ADCs at 4 GSa/s. The zoom slots
+ 0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written: a read of
+ these words does not show what was written to them (section 12.3).
+ 
+diff --git a/hal/src/mho/datalines.rs b/hal/src/mho/datalines.rs
+index a45863bc..3871c7cb 100644
+--- a/hal/src/mho/datalines.rs
++++ b/hal/src/mho/datalines.rs
+@@ -249,8 +249,8 @@ const ALIGN_MODE: u32 = 0x1400_0000;
+ const ALIGN_EN: u32 = 0x1010;
+ 
+ /// The alignment words of both ADCs from their preamble codes at step 0 (`codes[adc][step]`): each field the code
+-/// modulo 4; a field of 2 becomes 4 when the two ADCs' codes are in the other order. **Assumed**, as the stock start
+-/// (its trace agrees: 0x00650065 gave 0x1111).
++/// modulo 4; when a field of 2 has the larger of the two ADCs' codes at its place (the codes in the other order), every
++/// field of 2, of both ADCs, becomes 4. **Assumed**, as the stock start (its trace agrees: 0x00650065 gave 0x1111).
+ pub fn align_words(codes: [[u32; 4]; 2]) -> [u32; 2] {
+     let ab = |n: usize| [codes[n][0] & 0xff, (codes[n][0] >> 16) & 0xff];
+     let (a, b) = (ab(0), ab(1));
+@@ -309,7 +309,7 @@ mod tests {
+     use super::*;
+ 
+     // Break it catches: a field taken from another bit than the code's low two, the enable bits missing, the rule for
+-    // a field of 2 left out or applied in the wrong order.
++    // a field of 2 left out, applied to that field alone or in the wrong order.
+     #[test]
+     fn the_alignment_word_is_each_preamble_code_modulo_4() {
+         let at = |a: u32, b: u32| [a | b << 16, 0, 0, 0];
+@@ -319,6 +319,9 @@ mod tests {
+         // a field of 2 on the ADC whose code is the larger: every 2 becomes 4
+         assert_eq!(align_words([at(0x66, 0x65), at(0x64, 0x65)]), [0x1114, 0x1110]);
+         assert_eq!(align_words([at(0x62, 0x65), at(0x66, 0x65)]), [0x1114, 0x1114]);
++        // the 2 in bits 11:8 has equal codes on both ADCs, and becomes 4 because the 2 in bits 3:0 of ADC 0 has the
++        // larger code: the rule is for every field, not the one that has the larger code
++        assert_eq!(align_words([at(0x66, 0x62), at(0x62, 0x62)]), [0x1414, 0x1414]);
+         assert_eq!(align_words([at(0x66, 0x65); 2]), [0x1112, 0x1112], "equal codes: 2 stays");
+     }
+ 

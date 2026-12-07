@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 08:42:51 +0100
+Subject: [PATCH] rockchip: board: take the Ethernet address from the vendor
+ storage
+
+A Rockchip board without ethaddr in its environment gets an address
+derived from the CPU ID: stable, but locally administered and not the
+one the device was given. Devices that left the factory with Rockchip's
+software carry their address in the vendor storage area of their SD card
+or eMMC (record 3, VENDOR_LAN_MAC_ID), where Rockchip's tools write it
+and where Rockchip's U-Boot and kernel read it; with mainline U-Boot the
+device appears on the network under another address than with its own
+software, and Linux, given no address in the device tree, makes up a
+random one at every boot.
+
+With CONFIG_ROCKCHIP_VENDOR_STORAGE, rockchip_setup_macaddr() first reads
+that record from the MMC device U-Boot proper was loaded from, or from
+CONFIG_ROCKCHIP_VENDOR_STORAGE_MMC_DEV when it was not loaded from an MMC
+device (over USB, for instance). A valid unicast address becomes ethaddr
+and, when the record holds a second one as Rockchip's tools store it
+for boards with two MACs and the environment has no eth1addr, eth1addr.
+fdt_fixup_ethernet() passes them to the kernel as local-mac-address of
+the ethernet0 and ethernet1 aliases. Without a valid address, or without
+a vendor storage area, the address is derived from the CPU ID as before;
+an ethaddr in the environment still takes precedence over both.
+
+The address is set from an EVT_SETTINGS_R spy, which runs once MMC and
+the environment are initialised and before console_init_r(), and not
+only from misc_init_r(), which runs after console_init_r(). A console
+device on the network (netconsole in stdout) starts the Ethernet device
+when the console is set up; its probe fails without an address (no
+ethaddr, no ROM address, no random address configured), so the console's
+first output, the replay of the pre-console buffer included, would be
+dropped, and nothing replays it later. The CPU-ID fallback needs cpuid#,
+which misc_init_r() sets from the eFuse or OTP, so the spy reads the
+CPU ID first as well; misc_init_r() then finds cpuid#, serial# and
+ethaddr in place and changes nothing. The spy is registered only with
+CONFIG_ROCKCHIP_VENDOR_STORAGE, so other boards keep their order, among
+them those whose rockchip_early_misc_init_r() sets ethaddr.
+
+Rockchip's U-Boot (arch/arm/mach-rockchip/board.c, rockchip_set_ethaddr()
+on branch next-dev of https://github.com/rockchip-linux/u-boot) writes
+a random address back to the vendor storage when it finds none. That is
+not done here: the boot loader never writes the area, and a device whose
+area is empty keeps the address derived from its CPU ID.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/board.c | 92 ++++++++++++++++++++++++++++++++--
+ drivers/misc/Kconfig           | 19 +++++++
+ 2 files changed, 106 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/board.c b/arch/arm/mach-rockchip/board.c
+index 16a328f5..f61e8a2f 100644
+--- a/arch/arm/mach-rockchip/board.c
++++ b/arch/arm/mach-rockchip/board.c
+@@ -15,6 +15,7 @@
+ #include <dm.h>
+ #include <dm/uclass-internal.h>
+ #include <efi_loader.h>
++#include <event.h>
+ #include <fastboot.h>
+ #include <hash.h>
+ #include <init.h>
+@@ -22,8 +23,10 @@
+ #include <mmc.h>
+ #include <dm/uclass-internal.h>
+ #include <misc.h>
++#include <net.h>
+ #include <part.h>
+ #include <ram.h>
++#include <rockchip_vendor_storage.h>
+ #include <syscon.h>
+ #include <u-boot/uuid.h>
+ #include <u-boot/crc.h>
+@@ -349,7 +352,48 @@ static int rockchip_boot_mmc_dev(int devnum)
+ }
+ 
+ #ifdef CONFIG_MISC_INIT_R
+-int rockchip_setup_macaddr(void)
++/*
++ * The address Rockchip's tools put into the vendor storage area of the
++ * MMC device U-Boot was loaded from, or of the configured one. Read only:
++ * Rockchip's own U-Boot writes a random address back when the area has
++ * none; here the address is then derived from the CPU ID instead.
++ */
++static int rockchip_vendor_macaddr(void)
++{
++	u8 mac_addr[ARP_HLEN * 2];
++	struct blk_desc *desc;
++	int devnum, len, ret;
++
++	devnum = rockchip_boot_mmc_dev(IF_ENABLED_INT(CONFIG_ROCKCHIP_VENDOR_STORAGE,
++						      CONFIG_ROCKCHIP_VENDOR_STORAGE_MMC_DEV));
++	ret = blk_get_desc(UCLASS_MMC, devnum, &desc);
++	if (ret) {
++		debug("%s: no MMC device %d: %d\n", __func__, devnum, ret);
++		return ret;
++	}
++
++	len = rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, mac_addr,
++				   sizeof(mac_addr));
++	if (len < ARP_HLEN || !is_valid_ethaddr(mac_addr)) {
++		debug("%s: no address in the vendor storage of mmc%d: %d\n",
++		      __func__, devnum, len);
++		return -ENOENT;
++	}
++
++	ret = eth_env_set_enetaddr("ethaddr", mac_addr);
++	if (ret)
++		return ret;
++
++	/* Rockchip's tools store a second address for boards with two MACs */
++	if (len == sizeof(mac_addr) && is_valid_ethaddr(mac_addr + ARP_HLEN) &&
++	    !env_get("eth1addr") &&
++	    eth_env_set_enetaddr("eth1addr", mac_addr + ARP_HLEN))
++		debug("%s: cannot set eth1addr\n", __func__);
++
++	return 0;
++}
++
++static int rockchip_cpuid_macaddr(void)
+ {
+ #if CONFIG_IS_ENABLED(HASH) && CONFIG_IS_ENABLED(SHA256)
+ 	int ret;
+@@ -358,10 +402,6 @@ int rockchip_setup_macaddr(void)
+ 	int size = sizeof(hash);
+ 	u8 mac_addr[6];
+ 
+-	/* Only generate a MAC address, if none is set in the environment */
+-	if (env_get("ethaddr"))
+-		return 0;
+-
+ 	if (!cpuid) {
+ 		debug("%s: could not retrieve 'cpuid#'\n", __func__);
+ 		return -1;
+@@ -388,6 +428,19 @@ int rockchip_setup_macaddr(void)
+ 	return 0;
+ }
+ 
++int rockchip_setup_macaddr(void)
++{
++	/* Only set a MAC address, if none is set in the environment */
++	if (env_get("ethaddr"))
++		return 0;
++
++	if (IS_ENABLED(CONFIG_ROCKCHIP_VENDOR_STORAGE) &&
++	    !rockchip_vendor_macaddr())
++		return 0;
++
++	return rockchip_cpuid_macaddr();
++}
++
+ int rockchip_cpuid_from_efuse(const u32 cpuid_offset,
+ 			      const u32 cpuid_length,
+ 			      u8 *cpuid)
+@@ -462,6 +515,35 @@ int rockchip_cpuid_set(const u8 *cpuid, const u32 cpuid_length)
+ 	return 0;
+ }
+ 
++#if IS_ENABLED(CONFIG_ROCKCHIP_VENDOR_STORAGE)
++/*
++ * Set the Ethernet address once the environment is loaded and before
++ * console_init_r(), not in misc_init_r(), which runs after it: a console
++ * device on the network (netconsole) starts the Ethernet device when the
++ * console is set up, and the device's probe fails without an address, so
++ * the console's first output, the replay of the pre-console buffer
++ * included, would be lost. The CPU-ID fallback needs cpuid#, so it is set
++ * here too; misc_init_r() then finds both in place.
++ */
++static int rockchip_settings_r(void)
++{
++	u8 cpuid[0x10];
++
++	if (env_get("ethaddr"))
++		return 0;
++
++	if ((IS_ENABLED(CONFIG_ROCKCHIP_EFUSE) || IS_ENABLED(CONFIG_ROCKCHIP_OTP)) &&
++	    !rockchip_cpuid_from_efuse(CFG_CPUID_OFFSET, sizeof(cpuid), cpuid))
++		rockchip_cpuid_set(cpuid, sizeof(cpuid));
++
++	rockchip_setup_macaddr();
++
++	return 0;
++}
++
++EVENT_SPY_SIMPLE(EVT_SETTINGS_R, rockchip_settings_r);
++#endif
++
+ __weak int rockchip_early_misc_init_r(void)
+ {
+ 	return 0;
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index e521dc2f..edaadd78 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -114,12 +114,31 @@ config ROCKCHIP_OTP
+ config ROCKCHIP_VENDOR_STORAGE
+ 	bool "Rockchip vendor storage support (read-only)"
+ 	depends on BLK && (ARCH_ROCKCHIP || SANDBOX)
++	select EVENT
+ 	help
+ 	  Enable reading the vendor storage area that Rockchip's tools and
+ 	  boot loaders keep at 3.5 MiB on an SD card or eMMC: small records
+ 	  for the device such as its serial number and its Ethernet, Wi-Fi
+ 	  and Bluetooth addresses. Nothing is written to the device.
+ 
++	  With MISC_INIT_R, a Rockchip board whose environment has no
++	  ethaddr takes the Ethernet address from the area (and eth1addr
++	  when the record holds a second address and the environment has
++	  none) before it derives one from the CPU ID. Both are set once
++	  the environment is loaded and before the console is set up
++	  (EVT_SETTINGS_R), so that a console on the network has its
++	  address from the start.
++
++config ROCKCHIP_VENDOR_STORAGE_MMC_DEV
++	int "MMC device holding the vendor storage area"
++	depends on ROCKCHIP_VENDOR_STORAGE && ARCH_ROCKCHIP
++	default 0
++	help
++	  The MMC device whose vendor storage area gives the Ethernet
++	  address when U-Boot proper was not loaded from an MMC device, for
++	  instance from SPI flash or over USB. When it was loaded from one,
++	  that device's area is read.
++
+ config ROCKCHIP_IODOMAIN
+ 	bool "Rockchip IO-domain driver support"
+ 	depends on DM_REGULATOR && ARCH_ROCKCHIP

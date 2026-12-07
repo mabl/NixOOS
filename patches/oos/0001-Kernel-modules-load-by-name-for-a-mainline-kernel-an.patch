@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 29 Nov 2026 14:41:55 +0100
+Subject: [PATCH] Kernel modules: load by name for a mainline kernel and the
+ xdma_chr driver
+
+On a mainline kernel the PCIe host driver is pcie_rockchip_host
+(pcie-rockchip-host.ko) and the rtw89 and rtw88 drivers are in the tree,
+so the fixed insmod paths no longer exist. Load every module by name with
+busybox modprobe, which follows modules.dep: the PCIe host, xdma, the
+touch panel, the beeper, WLAN and Bluetooth. The DHO800/DHO900's
+kexec-quiesce unloads them by the same names: with the old ones it
+unloaded nothing and found nothing loaded either.
+
+xdma is Prandr's rework of Xilinx's dma_ip_drivers (xdma_chr). Xilinx's
+driver no longer builds on current kernels. Polled completion is compiled
+into it instead of being the load parameter poll_mode=1, and it has no
+interrupt_mode; its parameters are the C2H and H2C timeouts in
+milliseconds (c2h_timeout_ms, h2c_timeout_ms), which is what xdma.params
+now accepts. The DHO800/DHO900's default C2H timeout of 1 s
+(c2h_timeout=1 for Xilinx's driver) becomes c2h_timeout_ms=1000, in
+oos-fpgad and in oos-fpga-up; the MHO900 still loads it without one. The
+two module names are constants of the Linux-only code, built only for
+Linux; with the old default parameters gone, fpgad switches one lint
+less off (tools/ratchet.txt).
+
+Behaviour: changed (kernel module names and xdma parameters).
+---
+ fpgad/src/dho/mod.rs                    | 41 ++++++------
+ fpgad/src/dho/tool.rs                   |  2 +-
+ fpgad/src/pcie.rs                       | 84 +++++++++++++------------
+ rootfs/board/dho/bin/oos-board          |  8 +--
+ rootfs/board/dho/bin/oos-fpga-up        | 27 ++++----
+ rootfs/board/mho/bin/oos-board          |  2 +-
+ rootfs/initramfs/bin/oos-bt             |  8 +--
+ rootfs/initramfs/bin/oos-wlan           | 23 +++----
+ tools/ratchet.txt                       |  2 +-
+ tools/tests/test_board_kexec_quiesce.py |  6 +-
+ 10 files changed, 100 insertions(+), 103 deletions(-)
+
+diff --git a/fpgad/src/dho/mod.rs b/fpgad/src/dho/mod.rs
+index abdef8ac..b60bbab1 100644
+--- a/fpgad/src/dho/mod.rs
++++ b/fpgad/src/dho/mod.rs
+@@ -448,34 +448,35 @@ mod tests {
+     }
+ 
+     // Break it catches: a default that changes without a hardware check, a lost C2H timeout (a stalled read then holds
+-    // the acquisition 10 s), or a value that puts more than the known parameters on the insmod shell line.
++    // the acquisition 5 s), or a value that puts anything but the two known parameters on the modprobe shell line.
+     #[test]
+     fn xdma_parameters_from_the_system_settings() {
+-        assert_eq!(xdma_params(None).unwrap(), "poll_mode=1 c2h_timeout=1");
+-        assert_eq!(xdma_params(Some(" \n")).unwrap(), "poll_mode=1 c2h_timeout=1");
+-        assert_eq!(xdma_params(Some("poll_mode=0\n")).unwrap(), "poll_mode=0 c2h_timeout=1");
++        assert_eq!(xdma_params(None).unwrap(), "c2h_timeout_ms=1000");
++        assert_eq!(xdma_params(Some(" \n")).unwrap(), "c2h_timeout_ms=1000");
++        assert_eq!(xdma_params(Some("h2c_timeout_ms=3000\n")).unwrap(), "h2c_timeout_ms=3000 c2h_timeout_ms=1000");
++        assert_eq!(xdma_params(Some("c2h_timeout_ms=20000\n")).unwrap(), "c2h_timeout_ms=20000");
+         assert_eq!(
+-            xdma_params(Some("poll_mode=0   interrupt_mode=2")).unwrap(),
+-            "poll_mode=0 interrupt_mode=2 c2h_timeout=1"
++            xdma_params(Some("c2h_timeout_ms=1   h2c_timeout_ms=600000")).unwrap(),
++            "c2h_timeout_ms=1 h2c_timeout_ms=600000"
+         );
+-        assert_eq!(xdma_params(Some("c2h_timeout=10 h2c_timeout=3")).unwrap(), "c2h_timeout=10 h2c_timeout=3");
+         for bad in [
+-            "poll_mode=2",
+-            "poll_mode=0; reboot",
+-            "poll_mode=0 poll_mode=1",
+-            "interrupt_mode=4",
+-            "c2h_timeout=0",
+-            "c2h_timeout=11",
+-            "c2h_timeout=01",
+-            "c2h_timeout=1 c2h_timeout=2",
+-            "h2c_timeout=",
+-            "poll_mode=0 $(id)",
++            "poll_mode=1",
++            "c2h_timeout=1",
++            "c2h_timeout_ms=0",
++            "c2h_timeout_ms=01",
++            "c2h_timeout_ms=01000",
++            "c2h_timeout_ms=600001",
++            "c2h_timeout_ms=",
++            "c2h_timeout_ms=1; reboot",
++            "c2h_timeout_ms=1 c2h_timeout_ms=2",
++            "c2h_timeout_ms=-1",
++            "c2h_timeout_ms=$(id)",
+         ] {
+             assert!(xdma_params(Some(bad)).is_err(), "{}", bad);
+-            // and what is loaded then: the default with its C2H timeout, not the driver's 10 s
+-            assert_eq!(xdma_params_or_default(Some(bad)), "poll_mode=1 c2h_timeout=1", "{}", bad);
++            // and what is loaded then: the default with its C2H timeout, not the driver's 5 s
++            assert_eq!(xdma_params_or_default(Some(bad)), "c2h_timeout_ms=1000", "{}", bad);
+         }
+-        assert_eq!(xdma_params_or_default(Some("poll_mode=0")), "poll_mode=0 c2h_timeout=1");
++        assert_eq!(xdma_params_or_default(Some("h2c_timeout_ms=5")), "h2c_timeout_ms=5 c2h_timeout_ms=1000");
+     }
+ 
+     #[test]
+diff --git a/fpgad/src/dho/tool.rs b/fpgad/src/dho/tool.rs
+index c580810c..b5f6da28 100644
+--- a/fpgad/src/dho/tool.rs
++++ b/fpgad/src/dho/tool.rs
+@@ -141,7 +141,7 @@ pub(super) fn tool(cmd: &str, a: &[String]) -> Result<(), String> {
+     // unit 2026-11-03: a second cold boot while PCIe/XDMA from the first one are loaded hung the whole SoC (no ping);
+     // a failed cold boot needs a power cycle, never a retry in the same boot
+     if (cmd == "cold-boot" || cmd == "fpga-boot")
+-        && std::path::Path::new("/sys/module/xdma").exists()
++        && std::path::Path::new("/sys/module/xdma_chr").exists()
+         && !has("--force")
+     {
+         return Err("XDMA is already loaded (an earlier cold boot or hand-over in this boot): power cycle the scope instead of retrying".into());
+diff --git a/fpgad/src/pcie.rs b/fpgad/src/pcie.rs
+index e914a390..c9185619 100644
+--- a/fpgad/src/pcie.rs
++++ b/fpgad/src/pcie.rs
+@@ -1,45 +1,49 @@
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-//! PCIe host and xdma up and down, with the xdma.ko parameters: the FPGA of the DHO800/DHO900 and that of the MHO900
++//! PCIe host and xdma up and down, with the xdma parameters: the FPGA of the DHO800/DHO900 and that of the MHO900
+ //! are both XDMA endpoints behind the RK3399's PCIe host (docs/protocols/fpga-boot.md, docs/mho.md).
++//!
++//! The modules are those of a mainline kernel, loaded by name with `modprobe`: the RK3399 host driver
++//! `pcie_rockchip_host` and the XDMA character driver `xdma_chr` (Prandr's rework of Xilinx's dma_ip_drivers,
++//! built with the endpoint's IDs and with polled completion, which was a load parameter of Xilinx's driver).
+ 
+-/// Parameters of xdma.ko without `xdma.params`: DMA completion by polling the write-back word, what OOS was verified
+-/// with. The stock system loads it with interrupts.
+-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+-const XDMA_DEFAULT: &str = "poll_mode=1";
++/// The PCIe host driver (drivers/pci/controller/pcie-rockchip-host.c).
++#[cfg(target_os = "linux")]
++const HOST_MODULE: &str = "pcie_rockchip_host";
++/// The XDMA character driver that makes /dev/xdma0_*.
++#[cfg(target_os = "linux")]
++const XDMA_MODULE: &str = "xdma_chr";
+ 
+-/// The xdma.ko parameters of `xdma.params` in the system settings (`oos-conf`; None or empty = `XDMA_DEFAULT`), with
+-/// `c2h_timeout=1` when `c2h_timeout` is true and they set none: the DHO800/DHO900's default, where a read the FPGA does
+-/// not finish ends after 1 s with ETIMEDOUT instead of the driver's 10 s and the acquisition recovers (`hw::dmafault`
+-/// of oos-ui); the MHO900 passes false, its acquisition has not run with it. Only `poll_mode=0|1`,
+-/// `interrupt_mode=0..3` (0 auto, 1 MSI, 2 legacy INTx, 3 MSI-X), `c2h_timeout=1..10` and `h2c_timeout=1..10`
+-/// (seconds), each at most once: the line goes to `insmod` through a shell.
++/// The xdma parameters of `xdma.params` in the system settings (`oos-conf`; None or empty: none), with
++/// `c2h_timeout_ms=1000` when `c2h_timeout` is true and they set none: the DHO800/DHO900's default, where a read the
++/// FPGA does not finish ends after 1 s with ETIMEDOUT instead of the driver's 5 s and the acquisition recovers
++/// (`hw::dmafault` of oos-ui); the MHO900 passes false, its acquisition has not run with it. Only
++/// `c2h_timeout_ms=<n>` and `h2c_timeout_ms=<n>` (1 to 600000, decimal without a leading zero: the kernel reads a
++/// module's uint parameter with base 0, so `01000` would be octal), each at most once: the line goes to `modprobe`
++/// through a shell. Polling is compiled into the driver.
+ #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+ pub(crate) fn xdma_params(v: Option<&str>, c2h_timeout: bool) -> Result<String, String> {
+     let v = v.map(str::trim).unwrap_or("");
+-    let mut words: Vec<&str> = if v.is_empty() { vec![XDMA_DEFAULT] } else { v.split_whitespace().collect() };
++    let mut words: Vec<&str> = v.split_whitespace().collect();
+     let mut seen = Vec::new();
+     for w in &words {
+-        let (key, value) = w.split_once('=').unwrap_or((w, ""));
+-        let seconds = |v: &str| matches!(v, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10");
+-        let ok = match key {
+-            "poll_mode" => matches!(value, "0" | "1"),
+-            "interrupt_mode" => matches!(value, "0" | "1" | "2" | "3"),
+-            "c2h_timeout" | "h2c_timeout" => seconds(value),
+-            _ => false,
+-        };
++        let (key, val) = w.split_once('=').unwrap_or((w, ""));
++        let ok = matches!(key, "c2h_timeout_ms" | "h2c_timeout_ms")
++            && !val.is_empty()
++            && val.bytes().all(|b| b.is_ascii_digit())
++            && !val.starts_with('0')
++            && val.parse::<u32>().is_ok_and(|n| (1..=600_000).contains(&n));
+         if !ok || seen.contains(&key) {
+             return Err(format!(
+-                "xdma.params: {:?} is not allowed (poll_mode=0|1, interrupt_mode=0..3, c2h_timeout and h2c_timeout \
+-                 1..10, each once)",
++                "xdma.params: {:?} is not allowed (c2h_timeout_ms=<n>, h2c_timeout_ms=<n>, 1 to 600000, each once)",
+                 w
+             ));
+         }
+         seen.push(key);
+     }
+-    if c2h_timeout && !seen.contains(&"c2h_timeout") {
+-        words.push("c2h_timeout=1");
++    if c2h_timeout && !seen.contains(&"c2h_timeout_ms") {
++        words.push("c2h_timeout_ms=1000");
+     }
+     Ok(words.join(" "))
+ }
+@@ -49,14 +53,14 @@ pub(crate) fn xdma_params(v: Option<&str>, c2h_timeout: bool) -> Result<String,
+ #[cfg(any(target_os = "linux", test))]
+ pub(crate) fn xdma_params_or_default(v: Option<&str>, c2h_timeout: bool) -> String {
+     xdma_params(v, c2h_timeout).unwrap_or_else(|e| {
+-        let d = xdma_params(None, c2h_timeout).unwrap_or_else(|_| XDMA_DEFAULT.into());
+-        eprintln!("oos-fpgad: {}; loading xdma with {}", e, d);
++        let d = xdma_params(None, c2h_timeout).unwrap_or_default();
++        eprintln!("oos-fpgad: {}; loading xdma with {:?}", e, d);
+         d
+     })
+ }
+ 
+ /// PCIe host + xdma bring-up with retries (the loop of oos-fpga-up, without the FPGA boot), then BAR1. The device and
+-/// the xdma nodes are polled every 20 ms instead of the fixed 2 s / 1 s sleeps of oos-fpga-up (`insmod` returns once
++/// the xdma nodes are polled every 20 ms instead of the fixed 2 s / 1 s sleeps of oos-fpga-up (`modprobe` returns once
+ /// the driver probed, so a link that is up shows at once).
+ #[cfg(target_os = "linux")]
+ pub(crate) fn pcie_up(c2h_timeout: bool) -> std::io::Result<oos_hal::dho::bus::Bar1> {
+@@ -72,14 +76,13 @@ pub(crate) fn pcie_up(c2h_timeout: bool) -> std::io::Result<oos_hal::dho::bus::B
+         true
+     };
+     let dev = || std::path::Path::new("/sys/bus/pci/devices/0000:01:00.0").exists();
+-    let m = "/lib/modules/$(uname -r)";
+-    if !sh("lsmod | grep -q '^xdma '") {
++    if !sh(&format!("lsmod | grep -q '^{} '", XDMA_MODULE)) {
+         for _ in 0..6 {
+-            sh(&format!("insmod {}/kernel/drivers/pci/controller/pcierockchiphost.ko 2>/dev/null", m));
++            sh(&format!("modprobe {} 2>/dev/null", HOST_MODULE));
+             if poll(&dev, 2000) {
+                 break;
+             }
+-            sh("rmmod pcierockchiphost 2>/dev/null");
++            sh(&format!("rmmod {} 2>/dev/null", HOST_MODULE));
+             std::thread::sleep(std::time::Duration::from_secs(2));
+         }
+         if !dev() {
+@@ -91,9 +94,9 @@ pub(crate) fn pcie_up(c2h_timeout: bool) -> std::io::Result<oos_hal::dho::bus::B
+             .ok()
+             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+         let params = xdma_params_or_default(conf.as_deref(), c2h_timeout);
+-        eprintln!("oos-fpgad: insmod xdma.ko {}", params);
+-        if !sh(&format!("insmod {}/updates/xdma.ko {}", m, params)) {
+-            return Err(std::io::Error::other("insmod xdma failed"));
++        eprintln!("oos-fpgad: modprobe {} {}", XDMA_MODULE, params);
++        if !sh(&format!("modprobe {} {}", XDMA_MODULE, params)) {
++            return Err(std::io::Error::other(format!("modprobe {} failed", XDMA_MODULE)));
+         }
+         let nodes = || ["/dev/xdma0_bypass", "/dev/xdma0_c2h_0"].iter().all(|n| std::path::Path::new(n).exists());
+         if !poll(&nodes, 3000) {
+@@ -112,13 +115,16 @@ pub(crate) fn pcie_up(c2h_timeout: bool) -> std::io::Result<oos_hal::dho::bus::B
+ #[cfg(target_os = "linux")]
+ pub(crate) fn pcie_down() -> std::io::Result<()> {
+     let run = |c: &str| std::process::Command::new("sh").arg("-c").arg(c).output().ok();
+-    let said: Vec<String> = ["rmmod xdma 2>&1", "rmmod pcierockchiphost 2>&1"]
++    let said: Vec<String> = [format!("rmmod {} 2>&1", XDMA_MODULE), format!("rmmod {} 2>&1", HOST_MODULE)]
+         .iter()
+         .filter_map(|c| run(c))
+         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+         .filter(|t| !t.is_empty())
+         .collect();
+-    if run("lsmod | grep -qE '^(xdma|pcierockchiphost) '").map(|o| o.status.success()).unwrap_or(false) {
++    if run(&format!("lsmod | grep -qE '^({}|{}) '", XDMA_MODULE, HOST_MODULE))
++        .map(|o| o.status.success())
++        .unwrap_or(false)
++    {
+         return Err(std::io::Error::other(format!(
+             "xdma or the PCIe host driver is still loaded after rmmod ({})",
+             said.join("; ")
+@@ -134,8 +140,8 @@ mod tests {
+     // Break it catches: the DHO's C2H timeout reaching the MHO900, whose acquisition has not run with it.
+     #[test]
+     fn the_mho_loads_xdma_without_the_dhos_c2h_timeout() {
+-        assert_eq!(xdma_params(None, false).unwrap(), "poll_mode=1");
+-        assert_eq!(xdma_params(Some("poll_mode=0 c2h_timeout=3"), false).unwrap(), "poll_mode=0 c2h_timeout=3");
+-        assert_eq!(xdma_params_or_default(Some("poll_mode=7"), false), "poll_mode=1");
++        assert_eq!(xdma_params(None, false).unwrap(), "");
++        assert_eq!(xdma_params(Some("c2h_timeout_ms=3000"), false).unwrap(), "c2h_timeout_ms=3000");
++        assert_eq!(xdma_params_or_default(Some("poll_mode=1"), false), "");
+     }
+ }
+diff --git a/rootfs/board/dho/bin/oos-board b/rootfs/board/dho/bin/oos-board
+index d602e11f..1b6bbcdc 100755
+--- a/rootfs/board/dho/bin/oos-board
++++ b/rootfs/board/dho/bin/oos-board
+@@ -41,8 +41,8 @@ ethernet)
+ 	a=$(cat /sys/class/net/eth0/address 2>/dev/null) || exit
+ 	[ -z "${2:-}" ] || [ "$a" = "$(echo "$2" | tr A-F a-f)" ];;
+ drivers)
+-	insmod /lib/modules/$(uname -r)/kernel/drivers/input/touchscreen/edt-ft5x06.ko 2>/dev/null
+-	insmod /lib/modules/$(uname -r)/kernel/drivers/pwm/pwm-gpio.ko 2>/dev/null
++	modprobe edt-ft5x06 2>/dev/null
++	modprobe pwm-gpio 2>/dev/null
+ 	exit 0;;
+ ui-args) hw && echo "--hw --afe --start-up $2"; exit 0;;
+ bring-up)
+@@ -55,8 +55,8 @@ mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
+ kexec-quiesce)
+ 	# the rule of a repeated BOOT command (`bringup::pcie_down`): the FPGA must not reconfigure behind a bound
+ 	# endpoint. The removal stops the DMA engines (xdma has no shutdown hook) and frees their MSI vectors
+-	for m in xdma oosfpga pcierockchiphost; do rmmod "$m" 2>/dev/null; done
+-	left=$(lsmod | awk '$1 == "xdma" || $1 == "oosfpga" || $1 == "pcierockchiphost" { print $1 }' | tr '\n' ' ')
++	for m in xdma_chr oosfpga pcie_rockchip_host; do rmmod "$m" 2>/dev/null; done
++	left=$(lsmod | awk '$1 == "xdma_chr" || $1 == "oosfpga" || $1 == "pcie_rockchip_host" { print $1 }' | tr '\n' ' ')
+ 	[ -z "$left" ] || { echo "oos-board: still loaded: $left" >&2; exit 1; }
+ 	# a PERST that cannot be driven is reported, not fatal: the next probe still resets the port, later
+ 	perst_low
+diff --git a/rootfs/board/dho/bin/oos-fpga-up b/rootfs/board/dho/bin/oos-fpga-up
+index 4cc827ed..d6286c3f 100755
+--- a/rootfs/board/dho/bin/oos-fpga-up
++++ b/rootfs/board/dho/bin/oos-fpga-up
+@@ -4,38 +4,39 @@
+ # Bring up the acquisition FPGA under OOS (Phase 3.1, confirmed 2026-11-02):
+ # boot the FPGA image from slot 0x400000 via the SPI1 boot monitor, then load the PCIe host driver (retrying, the
+ # RK3399 host cannot retrain without a reload) and the XDMA driver, and check the FPGA version register.
+-M=/lib/modules/$(uname -r)
+ slot=${1:-0x400000}
+-lsmod | grep -q '^xdma ' && { echo "xdma already loaded"; oos-hw rd 0x4000; exit 0; }
++lsmod | grep -q '^xdma_chr ' && { echo "xdma already loaded"; oos-hw rd 0x4000; exit 0; }
+ oos-hw fpga-boot $slot || exit 1
+ sleep 5
+ for try in 1 2 3 4 5 6; do
+-	insmod $M/kernel/drivers/pci/controller/pcierockchiphost.ko 2>/dev/null
++	modprobe pcie_rockchip_host 2>/dev/null
+ 	sleep 2
+ 	[ -e /sys/bus/pci/devices/0000:01:00.0 ] && break
+ 	echo "oos-fpga-up: no PCIe link (try $try), reloading the host driver"
+-	rmmod pcierockchiphost 2>/dev/null; sleep 2
++	rmmod pcie_rockchip_host 2>/dev/null; sleep 2
+ done
+ [ -e /sys/bus/pci/devices/0000:01:00.0 ] || { echo "oos-fpga-up: FPGA did not appear on PCIe"; exit 1; }
+ echo "PCIe: $(cat /sys/bus/pci/devices/0000:01:00.0/vendor):$(cat /sys/bus/pci/devices/0000:01:00.0/device) $(cat /sys/bus/pci/devices/0000:01:00.0/current_link_speed) x$(cat /sys/bus/pci/devices/0000:01:00.0/current_link_width)"
+-# xdma.ko parameters: `xdma.params` in the system settings (oos-conf), the same check as oos-fpgad (bringup.rs
+-# xdma_params); poll_mode=1 when unset, and c2h_timeout=1 unless they set it (a stalled C2H read ends after 1 s)
++# xdma parameters: `xdma.params` in the system settings (oos-conf), the same check as oos-fpgad (pcie.rs
++# xdma_params); c2h_timeout_ms=1000 unless they set it (a stalled C2H read ends after 1 s). Polling is compiled into
++# the driver (xdma_chr).
+ p=$(/bin/oos-conf xdma.params 2>/dev/null)
+ seen=
+ set -f
+ for w in $p; do
+ 	case "$w" in
+-	poll_mode=[01] | interrupt_mode=[0-3] | c2h_timeout=[1-9] | c2h_timeout=10 | h2c_timeout=[1-9] | h2c_timeout=10) ;;
+-	*) echo "oos-fpga-up: xdma.params: $w not allowed, using poll_mode=1"; p=; seen=; break;;
++	c2h_timeout_ms=[1-9]* | h2c_timeout_ms=[1-9]*)
++		case "${w#*=}" in *[!0-9]*) echo "oos-fpga-up: xdma.params: $w not allowed, using the default"; p=; seen=; break;; esac
++		[ "${w#*=}" -le 600000 ] || { echo "oos-fpga-up: xdma.params: $w not allowed, using the default"; p=; seen=; break; };;
++	*) echo "oos-fpga-up: xdma.params: $w not allowed, using the default"; p=; seen=; break;;
+ 	esac
+-	case " $seen " in *" ${w%%=*} "*) echo "oos-fpga-up: xdma.params: ${w%%=*} twice, using poll_mode=1"; p=; seen=; break;; esac
++	case " $seen " in *" ${w%%=*} "*) echo "oos-fpga-up: xdma.params: ${w%%=*} twice, using the default"; p=; seen=; break;; esac
+ 	seen="$seen ${w%%=*}"
+ done
+ set +f
+-[ -n "$p" ] || p=poll_mode=1
+-case " $seen " in *" c2h_timeout "*) ;; *) p="$p c2h_timeout=1";; esac
+-echo "insmod xdma.ko $p"
+-insmod $M/updates/xdma.ko $p || exit 1
++case " $seen " in *" c2h_timeout_ms "*) ;; *) p="$p c2h_timeout_ms=1000";; esac
++echo "modprobe xdma_chr $p"
++modprobe xdma_chr $p || exit 1
+ sleep 1
+ v=$(oos-hw rd 0x4000 | awk '{print $3}')
+ echo "FPGA version $v"
+diff --git a/rootfs/board/mho/bin/oos-board b/rootfs/board/mho/bin/oos-board
+index c7cabb0d..b7fdd079 100755
+--- a/rootfs/board/mho/bin/oos-board
++++ b/rootfs/board/mho/bin/oos-board
+@@ -33,7 +33,7 @@ ethernet)
+ 	a=$(cat /sys/class/net/eth0/address 2>/dev/null) || exit
+ 	[ -z "${2:-}" ] || [ "$a" = "$(echo "$2" | tr A-F a-f)" ];;
+ drivers)
+-	insmod /lib/modules/$(uname -r)/kernel/drivers/input/touchscreen/edt-ft5x06.ko 2>/dev/null
++	modprobe edt-ft5x06 2>/dev/null
+ 	exit 0;;
+ ui-args) exit 0;;
+ bring-up) exit 1;;
+diff --git a/rootfs/initramfs/bin/oos-bt b/rootfs/initramfs/bin/oos-bt
+index b6b94b4a..322e92af 100755
+--- a/rootfs/initramfs/bin/oos-bt
++++ b/rootfs/initramfs/bin/oos-bt
+@@ -8,7 +8,6 @@
+ ST=/tmp/oos-boot.status
+ DIR=/oos/bluetooth
+ [ -d /oos/setups ] || DIR=/tmp/bluetooth
+-K=/lib/modules/$(uname -r)/kernel
+ BUS=/run/dbus/pid
+ BTD=/run/bluetoothd.pid
+ 
+@@ -30,10 +29,9 @@ bt_interface() {
+ 
+ load() {
+ 	[ -e /sys/module/btusb ] && return
+-	for m in net/bluetooth/bluetooth net/bluetooth/hidp/hidp drivers/bluetooth/btrtl drivers/bluetooth/btintel \
+-		drivers/bluetooth/btbcm drivers/bluetooth/btusb; do
+-		insmod $K/$m.ko 2>&1 | grep -v 'File exists'
+-	done
++	# modprobe resolves the dependencies (bluetooth, the vendor helpers) from modules.dep
++	modprobe btusb 2>&1
++	modprobe hidp 2>&1
+ 	echo "oos-bt: driver loaded"
+ }
+ 
+diff --git a/rootfs/initramfs/bin/oos-wlan b/rootfs/initramfs/bin/oos-wlan
+index 8d3c8437..e776892a 100755
+--- a/rootfs/initramfs/bin/oos-wlan
++++ b/rootfs/initramfs/bin/oos-wlan
+@@ -14,7 +14,6 @@ CONF=/run/oos-wlan/wpa_supplicant.conf
+ LOG=/tmp/wpa_supplicant.log
+ PID=/run/wpa_supplicant.pid
+ DHCP=/run/udhcpc.wlan0.pid
+-K=/lib/modules/$(uname -r)/kernel
+ 
+ # keeps wlan0 reachable when eth0 holds an address of the same network without a cable (the stock fallback address)
+ echo 1 > /proc/sys/net/ipv4/conf/all/ignore_routes_with_linkdown
+@@ -50,25 +49,17 @@ knows() {
+ # (RTL8188EU and others)
+ load() {
+ 	if knows rtw89_8851bu; then
+-		[ -e /sys/module/rtw89_8851bu ] && return
+-		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
+-		for m in rtw89_core rtw89_usb rtw89_8851b rtw89_8851bu; do set -- "$@" ../updates/$m; done
++		m=rtw89_8851bu
+ 	elif knows rtw88_8821au; then
+-		[ -e /sys/module/rtw88_8821au ] && return
+-		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
+-		for m in rtw88_core rtw88_usb rtw88_88xxa rtw88_8821a rtw88_8821au; do set -- "$@" ../updates/$m; done
++		m=rtw88_8821au
+ 	elif knows rtw88_8821cu; then
+-		[ -e /sys/module/rtw88_8821cu ] && return
+-		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211
+-		for m in rtw88_core rtw88_usb rtw88_8821c rtw88_8821cu; do set -- "$@" drivers/net/wireless/realtek/rtw88/$m; done
++		m=rtw88_8821cu
+ 	else
+-		[ -e /sys/module/rtl8xxxu ] && return
+-		set -- lib/crypto/libarc4 net/wireless/cfg80211 net/mac80211/mac80211 drivers/net/wireless/realtek/rtl8xxxu/rtl8xxxu
++		m=rtl8xxxu
+ 	fi
+-	for m in "$@"; do
+-		insmod $K/$m.ko 2>&1 | grep -v 'File exists'
+-	done
+-	m=$(basename "$m")
++	[ -e /sys/module/$m ] && return
++	# modprobe resolves the dependencies (cfg80211, mac80211, the chip's core) from modules.dep
++	modprobe $m 2>&1
+ 	if [ -e /sys/module/$m ]; then echo "oos-wlan: driver loaded ($m)"; else echo "oos-wlan: driver $m not loaded"; fi
+ }
+ 
+diff --git a/tools/ratchet.txt b/tools/ratchet.txt
+index f7cea4de..8b3942f4 100644
+--- a/tools/ratchet.txt
++++ b/tools/ratchet.txt
+@@ -1,5 +1,5 @@
+ 0 allow dsp
+-5 allow fpgad
++4 allow fpgad
+ 0 allow hal
+ 5 allow ui
+ 0 unsafe dsp
+diff --git a/tools/tests/test_board_kexec_quiesce.py b/tools/tests/test_board_kexec_quiesce.py
+index 42f6f866..64c51895 100644
+--- a/tools/tests/test_board_kexec_quiesce.py
++++ b/tools/tests/test_board_kexec_quiesce.py
+@@ -11,7 +11,7 @@ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ BOARD = ROOT / "rootfs/board/dho/bin/oos-board"
+-MODULES = ["xdma", "oosfpga", "pcierockchiphost"]
++MODULES = ["xdma_chr", "oosfpga", "pcie_rockchip_host"]
+ 
+ 
+ class KexecQuiesce(unittest.TestCase):
+@@ -64,9 +64,9 @@ class KexecQuiesce(unittest.TestCase):
+ 
+     # Break it catches: a module that stays loaded going unnoticed, so the kexec start runs behind a bound endpoint.
+     def test_a_module_that_stays_refuses(self):
+-        r, calls, _ = self.run_board(stuck=("xdma",))
++        r, calls, _ = self.run_board(stuck=("xdma_chr",))
+         self.assertEqual(r.returncode, 1)
+-        self.assertIn("still loaded: xdma", r.stderr)
++        self.assertIn("still loaded: xdma_chr", r.stderr)
+         self.assertEqual(calls, MODULES)
+ 
+     # Break it catches: a missing PERST line taken as success without a word, or as a reason to refuse.

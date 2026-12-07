@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 19:53:25 +0100
+Subject: [PATCH] card-install.py: a saved copy of recovery is never
+ overwritten
+
+Before every write card-install.py saves what recovery holds to
+backups/recovery-<date>.bin, with the time to the second, and opened the
+file for writing whatever was there. Two runs in the same second (an
+install and a restore from a script, or a retry) wrote the second copy
+over the first, and the first one may be the only copy of the unit's
+stock recovery.
+
+The file is now created exclusively; when the name is taken, the next
+free one (recovery-<date>-2.bin, -3, ...) is used, and the run stops
+before writing when there is none.
+
+tools/tests/test_card_tools.py: two installs at the same time keep both
+copies, the stock recovery under the first name.
+
+Behaviour: a second copy in the same second gets a name of its own; no
+other change.
+---
+ boot/card-install.py                           | 14 ++++++++++++--
+ changelog.d/card-install-keeps-every-backup.md |  5 +++++
+ tools/tests/test_card_tools.py                 | 15 +++++++++++++++
+ 3 files changed, 32 insertions(+), 2 deletions(-)
+ create mode 100644 changelog.d/card-install-keeps-every-backup.md
+
+diff --git a/boot/card-install.py b/boot/card-install.py
+index 0e5a2b4d..17e6c45b 100755
+--- a/boot/card-install.py
++++ b/boot/card-install.py
+@@ -130,8 +130,18 @@ def main():
+ 
+     bdir = a.backup_dir
+     os.makedirs(bdir, exist_ok=True)
+-    bfile = os.path.join(bdir, f"recovery-{datetime.datetime.now():%Y%m%d-%H%M%S}.bin")
+-    with open(bfile, "wb") as o:
++    # a new file, never one saved before (two runs in the same second): that one may be the only stock recovery
++    stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S}"
++    for i in range(1, 100):
++        bfile = os.path.join(bdir, f"recovery-{stamp}{'' if i == 1 else f'-{i}'}.bin")
++        try:
++            o = open(bfile, "xb")
++            break
++        except FileExistsError:
++            continue
++    else:
++        sys.exit(f"no free name for the backup of recovery in {bdir}; nothing written")
++    with o:
+         o.write(cur)
+     with open(bfile, "rb") as f:
+         if hashlib.sha256(f.read()).digest() != hashlib.sha256(cur).digest():
+diff --git a/changelog.d/card-install-keeps-every-backup.md b/changelog.d/card-install-keeps-every-backup.md
+new file mode 100644
+index 00000000..9b66bfcc
+--- /dev/null
++++ b/changelog.d/card-install-keeps-every-backup.md
+@@ -0,0 +1,5 @@
++Fixed:
++
++- `boot/card-install.py` no longer overwrites a saved copy of `recovery` when it runs twice in the same second (an
++  install and a restore by script, say): the second copy gets its own name (`recovery-<date>-2.bin`), so the stock
++  recovery saved first stays ([Installation](wiki/Installation.md)).
+diff --git a/tools/tests/test_card_tools.py b/tools/tests/test_card_tools.py
+index b8669d2e..823050e1 100644
+--- a/tools/tests/test_card_tools.py
++++ b/tools/tests/test_card_tools.py
+@@ -4,6 +4,7 @@
+ before the stock layout does, and switch.py oos refuses a `backup` that is not a copy of the stock `boot`. Offline, on
+ sparse card images in a temporary folder; no card, no scope."""
+ import contextlib
++import datetime
+ import io
+ import os
+ import struct
+@@ -134,6 +135,20 @@ class Tools(unittest.TestCase):
+             arm.run.assert_not_called()
+             self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "backups")))
+ 
++    def test_card_install_never_overwrites_a_saved_recovery(self):
++        # the stock recovery saved first, then the OOS image an install in the same second saves: two files
++        stock_recovery = b"KRNL stock recovery"
++        self.poke(RECOVERY_LBA, stock_recovery)
++        when = mock.Mock(wraps=datetime.datetime)
++        when.now.return_value = datetime.datetime(2026, 11, 28, 12, 0, 0)
++        for _ in range(2):
++            code, out, m = self.install(patches=[("datetime", mock.Mock(datetime=when))])
++            self.assertEqual(code, 0, out)
++        bdir = os.path.join(self.tmp.name, "backups")
++        self.assertEqual(sorted(os.listdir(bdir)), ["recovery-20261128-120000-2.bin", "recovery-20261128-120000.bin"])
++        with open(os.path.join(bdir, "recovery-20261128-120000.bin"), "rb") as f:
++            self.assertEqual(f.read(len(stock_recovery)), stock_recovery)
++
+     def test_card_install_with_fallback_and_arm(self):
+         code, out, _ = self.install("--fallback-stock", "--arm")
+         self.assertEqual(code, 0, out)

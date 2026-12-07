@@ -1,0 +1,1309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:33:03 +0100
+Subject: [PATCH] MHO900: oos-ui acquires from the own start
+
+oos-ui's MHO900 acquisition thread is the replay of the unit's
+recordings of the stock system: it reads the snapshot, plans every
+setting from recorded words, and arms and reads with the DHO800/DHO900's
+sequences and the replay's own fixes. After OOS's own start (`oos-fpgad
+mho-start --own`) none of that applies: the board is configured from
+OOS's formulas and the unit's calibration, and its state is in the
+start's hand-over.
+
+ui/src/board/mho/own.rs is the thread for that case. It takes the
+board's lock for its life and the hand-over (this boot, the last start's
+serial, once), opens the register window and goes on from the start's
+shadows with the stock capture cycle the bring-up runs
+(first_frame::Scope): a capture of View::run_frames frames, the banks
+alternating at the frame cap, the gate looked at every 10 ms, the frames
+read in one read of the card-to-host stream (first_frame::read_once,
+moved from fpgad) and handed to the screen as CH4 in volts at its input
+(first_frame::volts with the setting's ground and increment), with the
+trigger at the record's pre-trigger points and the range of codes 0 and
+65535. STOP stops the board once and arms nothing and answers the STOP's
+final request; the sweep follows the screen before the next capture,
+AUTO or NORMAL as the stock configuration writes it (0x226c, AUTO's
+interval and timeout), SINGLE as NORMAL with one frame from frame 0, the
+board stopped after it, armed again only after the screen stopped. While
+a capture waits the thread looks at what the screen asks before the
+gate, so a frame armed under another request is never taken, and frames
+carry the screen's stamp of their arm. A NORMAL capture waits for its
+trigger, saying so, until the screen asks for something else, then
+stops. The FPGA's zone is looked at once a second
+(board::check_fpga_zone). A read of another size, a gate outside the
+armed range, no frame within 2 s with the sweep AUTO, the zone failing
+its check, or a hand-over that cannot be taken (another boot or start,
+or taken before, as after an oos-ui crash) stop the acquisition and the
+thread and switch the ADCs' and front ends' supplies off, as after a
+failed start, with the reason in the status line and in the start's
+result file (and a supply that did not switch off named there too), so
+System info shows it; nothing is tried again.
+
+At this stage the board acquires the first target only. While the thread
+acquires, the screen's settings are held there: Board::hold_to, a new
+hook with a default that holds nothing, is called from the acquisition
+step for a hardware source; the MHO900's puts back every setting the
+first target fixes (CH4 alone at 50 mV/div, probe 1, offset 0, DC, full
+bandwidth; 200 us/div at position 0; 10k points; Normal; an edge on CH4,
+rising, DC, at 0 V, no noise rejection, the shortest holdoff; the logic
+analyser off) and the screen shows a toast naming what it did not apply.
+The sweep, RUN and STOP and everything the screen computes itself stay
+the screen's.
+
+Mho::spawn takes the own thread when oos-ui was started with --mho-own
+(after the own start; the thread may refuse, never falling back to the
+replay), else the replay. The toast "OOS does not acquire on the MHO900
+yet" shows only without --hw. The FPGA's temperature limit in System
+info is its zone's hot trip, 75 degC. publish() moved to frames.rs for
+both threads.
+
+Tests on a fake board: one pass captures nine frames, reads the three
+readable ones after the gate and hands them over in volts with the
+trigger point and the sample interval, the next pass in bank 1; STOP
+arms and writes nothing and answers the final request; SINGLE switches
+to NORMAL first and takes one frame, then arms nothing until the screen
+stops; a NORMAL capture waits past 2 s and stops when the screen presses
+STOP; a short read and AUTO without a frame stop the thread with the
+stop sequence, the supplies off, the status line and the result file;
+STOP and a SINGLE leave the board stopped once; a request changed while
+the gate becomes ready, a gate first seen after AUTO's limit and a
+failing FPGA zone take no frame; frames carry the stamp of their arm.
+The first target holds every setting it fixes, names each, and changes
+nothing when the model is already there; nothing is held without the own
+start.
+
+Behaviour: with --hw after `mho-start --own` the screen acquires CH4 at
+the first target; the replay after a snapshot start is unchanged. The
+DHO800/DHO900 are unchanged (the hook's default holds nothing).
+---
+ changelog.d/mho-own-acquisition.md |   5 +
+ fpgad/src/mho/bringup.rs           |  31 +-
+ hal/src/mho/first_frame.rs         |  27 ++
+ ui/src/board/mho/frames.rs         |  29 ++
+ ui/src/board/mho/hw.rs             |  17 +-
+ ui/src/board/mho/mod.rs            | 199 +++++++-
+ ui/src/board/mho/own.rs            | 713 +++++++++++++++++++++++++++++
+ ui/src/board/mod.rs                |   6 +
+ ui/src/main.rs                     |   2 +-
+ ui/src/ui/acquire.rs               |   7 +
+ 10 files changed, 981 insertions(+), 55 deletions(-)
+ create mode 100644 changelog.d/mho-own-acquisition.md
+ create mode 100644 ui/src/board/mho/frames.rs
+ create mode 100644 ui/src/board/mho/own.rs
+
+diff --git a/changelog.d/mho-own-acquisition.md b/changelog.d/mho-own-acquisition.md
+new file mode 100644
+index 00000000..c8792cd1
+--- /dev/null
++++ b/changelog.d/mho-own-acquisition.md
+@@ -0,0 +1,5 @@
++Added:
++
++- MHO900: after OOS's own start of the acquisition board the screen acquires CH4 at 50 mV/div, 200 us/div and 10k
++  points, with RUN, STOP and the sweep (AUTO, NORMAL, SINGLE) from the screen; the other settings stay at that setting
++  for now and the screen says so when one is changed ([MHO900](docs/mho.md)).
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 40976fec..3737f375 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -919,22 +919,6 @@ fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<St
+     Ok(dir)
+ }
+ 
+-/// A reader that passes on one `read()` and then reports the end of the stream: the frames of one capture come in one
+-/// C2H read, and a short one is not completed by a second read (the stock reader judges the count it returns).
+-struct OneRead<R> {
+-    inner: R,
+-    done: bool,
+-}
+-
+-impl<R: std::io::Read> std::io::Read for OneRead<R> {
+-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+-        if std::mem::replace(&mut self.done, true) {
+-            return Ok(0);
+-        }
+-        self.inner.read(buf)
+-    }
+-}
+-
+ /// The first acquisition's calibration inputs (`first_frame::cal`) from the unit's files, each from the first of `dirs`
+ /// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
+ /// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
+@@ -1052,17 +1036,8 @@ impl ff::Io for FirstIo {
+     }
+     fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
+         let f = std::fs::File::open(acq::C2H_DEVICE).map_err(|e| format!("{}: {}", acq::C2H_DEVICE, e))?;
+-        one_read(f, bytes).map_err(|e| format!("{}: {}", acq::C2H_DEVICE, e))
+-    }
+-}
+-
+-/// One read of `bytes` from `c2h` into a page-aligned buffer (`DmaBuf`); Err when it returns fewer (no second read).
+-fn one_read(c2h: impl std::io::Read, bytes: usize) -> Result<Vec<u8>, String> {
+-    if bytes > 4 << 20 {
+-        return Err(format!("{} bytes do not fit one read", bytes));
++        ff::read_once(f, bytes).map_err(|e| format!("{}: {}", acq::C2H_DEVICE, e))
+     }
+-    let mut r = OneRead { inner: c2h, done: false };
+-    oos_hal::mho::bus::read_dma(&mut r, bytes, |_, _| {}).map_err(|e| format!("{} ({} bytes asked, one read)", e, bytes))
+ }
+ 
+ /// The first acquisition (`first_frame::run`) from the ADC start's state `state` and CH4's efuse words `ch4`, its
+@@ -1902,8 +1877,8 @@ mod tests {
+             }
+         }
+         let frame = vec![5u8; 20_016];
+-        assert_eq!(one_read(Chunks(vec![[frame.clone(), frame.clone()].concat()]), 40_032).unwrap().len(), 40_032);
+-        let e = one_read(Chunks(vec![frame.clone(), frame.clone()]), 40_032).unwrap_err();
++        assert_eq!(ff::read_once(Chunks(vec![[frame.clone(), frame.clone()].concat()]), 40_032).unwrap().len(), 40_032);
++        let e = ff::read_once(Chunks(vec![frame.clone(), frame.clone()]), 40_032).unwrap_err();
+         assert!(e.contains("one read"), "{}", e);
+         let base = std::env::temp_dir().join("oos-frames-test").to_string_lossy().into_owned();
+         let saved = save_frames(&base, &[], &[]).unwrap();
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index 332248cc..ff35314f 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -654,6 +654,33 @@ pub fn decode(bytes: &[u8], n: usize, points: u32) -> Result<Vec<Frame>, String>
+         .collect())
+ }
+ 
++/// A reader that passes on one `read()` and then reports the end of the stream: the frames of one capture come in one
++/// read of the card-to-host stream, and a short one is not completed by a second read (the stock reader judges the
++/// count it returns).
++struct OneRead<R> {
++    inner: R,
++    done: bool,
++}
++
++impl<R: std::io::Read> std::io::Read for OneRead<R> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        if std::mem::replace(&mut self.done, true) {
++            return Ok(0);
++        }
++        self.inner.read(buf)
++    }
++}
++
++/// One read of `bytes` from the card-to-host stream `c2h` into a page-aligned buffer (`bus::DmaBuf`); Err when it
++/// returns fewer (no second read) or `bytes` do not fit one read.
++pub fn read_once(c2h: impl std::io::Read, bytes: usize) -> Result<Vec<u8>, String> {
++    if bytes > 4 << 20 {
++        return Err(format!("{} bytes do not fit one read", bytes));
++    }
++    let mut r = OneRead { inner: c2h, done: false };
++    super::bus::read_dma(&mut r, bytes, |_, _| {}).map_err(|e| format!("{} ({} bytes asked, one read)", e, bytes))
++}
++
+ /// Volts of the codes: `f32(code - ground) * increment` (no second gain, probe or offset).
+ pub fn volts(codes: &[u16], ground: i64, increment: f32) -> Vec<f32> {
+     codes.iter().map(|&c| (c as i64 - ground) as f32 * increment).collect()
+diff --git a/ui/src/board/mho/frames.rs b/ui/src/board/mho/frames.rs
+new file mode 100644
+index 00000000..b295cb1b
+--- /dev/null
++++ b/ui/src/board/mho/frames.rs
+@@ -0,0 +1,29 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! What both acquisition threads of the MHO900 (`own`, `hw`) do with a frame they made: hand it to the screen.
++
++use crate::board::{lock, Frame, HwShared};
++
++/// Frames the queue holds at most: the screen takes the newest.
++pub(super) const QUEUE_MAX: usize = 4;
++
++/// Hands a frame to the screen: the newest in the queue, the oldest dropped beyond `QUEUE_MAX`.
++pub(super) fn publish(out: &HwShared, f: Frame, seq: u64) {
++    let stamp = lock(out).stamp;
++    publish_as(out, f, seq, stamp)
++}
++
++/// `publish` with the screen's stamp `stamp` (`Shared::stamp`) of the settings the frame was taken with (its arm).
++pub(super) fn publish_as(out: &HwShared, mut f: Frame, seq: u64, stamp: u64) {
++    f.seq = seq;
++    let mut g = lock(out);
++    f.stamp = stamp;
++    g.decoded += 1;
++    g.queue.push_back(f.clone());
++    while g.queue.len() > QUEUE_MAX {
++        g.queue.pop_front();
++        g.dropped += 1;
++    }
++    g.frame = f;
++}
+diff --git a/ui/src/board/mho/hw.rs b/ui/src/board/mho/hw.rs
+index 93c507b4..34e8089f 100644
+--- a/ui/src/board/mho/hw.rs
++++ b/ui/src/board/mho/hw.rs
+@@ -18,6 +18,7 @@
+ //! the board measures at the snapshot's setting (three units, issues #4, #248, #491) and that the keys set the scale
+ //! and the time base up to 500 MSa/s (two MHO98, #4 and #491); the trigger and 1 GSa/s and above not yet.
+ 
++use super::frames::publish;
+ use super::{roll, units};
+ use crate::board::{lock, BasicStats, Frame, HwShared, Shared};
+ use oos_hal::mho::afe_bus::{AfeBus, GpioAfe, Line};
+@@ -72,8 +73,6 @@ const LA_DESKEW: u32 = 0x128c;
+ const TPU_SOURCE_B: u32 = 0x2034;
+ /// The SPU's slope bit in 0x1004.
+ const SLOPE_1004: u32 = 1 << 14;
+-/// Frames the queue holds at most: the screen takes the newest.
+-const QUEUE_MAX: usize = 4;
+ /// Points read of a record at most (a deeper record is read from its middle, around the trigger): a recording whose
+ /// depth the stock system set to 1 M (an MHO934's, issue #248) is read whole, as the DHO800/DHO900 reads its deep
+ /// records.
+@@ -903,20 +902,6 @@ fn tally(statuses: &mut BTreeMap<u32, u32>, status: u32, seq: u64) {
+     }
+ }
+ 
+-/// Hands a frame to the screen: the newest in the queue, the oldest dropped beyond `QUEUE_MAX`.
+-fn publish(out: &HwShared, mut f: Frame, seq: u64) {
+-    f.seq = seq;
+-    let mut g = lock(out);
+-    f.stamp = g.stamp;
+-    g.decoded += 1;
+-    g.queue.push_back(f.clone());
+-    while g.queue.len() > QUEUE_MAX {
+-        g.queue.pop_front();
+-        g.dropped += 1;
+-    }
+-    g.frame = f;
+-}
+-
+ /// Where the trigger's edge lies in the frames against the record's trigger point, in the screen's log every 50
+ /// frames. From 500 MSa/s on the edge was not at the trigger point although the board's trigger fired (an MHO98,
+ /// mho-dev-23, issue #491): until that offset is known, the screen's trigger point is put on the edge nearest to it
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index 56ed5bbe..d32e1038 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -1,18 +1,24 @@
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-//! The MHO900 behind `Board` (docs/mho.md, a preview, ADR 0082). Its acquisition thread (`hw`) runs only when
+-//! `oos-mho-live` started the board from the unit's own recordings of the stock system and oos-ui with `--hw`; it sets
+-//! the board from the screen's keys and drives the counter and both generators (`units`). Without the recordings the
+-//! screen shows the demo signal (`Platform::drives_hardware` is false for this build). Of the front panel it reads the
++//! The MHO900 behind `Board` (docs/mho.md, a preview, ADR 0082). Its acquisition threads run only when `oos-mho-live`
++//! started the board and oos-ui with `--hw`: after OOS's own start (`oos-fpgad mho-start --own`, which hands the
++//! board's state over in RAM) the thread `own` acquires at the start's first target and holds the screen's settings
++//! there (`hold_to`); after a start from the unit's own recordings of the stock system (`oos-mho-live --snapshot`) the
++//! thread `hw` sets the board from the screen's keys and drives the counter and both generators (`units`). Otherwise
++//! the screen shows the demo signal (`Platform::drives_hardware` is false for this build). Of the front panel it reads the
+ //! keys and sets the LEDs. Here are the UI's terms of the board: channels, scales, couplings, depths, generators, and
+ //! the SoC's temperatures.
+ 
++#[cfg(target_os = "linux")]
++mod frames;
+ #[cfg(target_os = "linux")]
+ mod hw;
+ #[cfg(target_os = "linux")]
+ mod live;
+ #[cfg(target_os = "linux")]
++mod own;
++#[cfg(target_os = "linux")]
+ mod roll;
+ #[cfg(target_os = "linux")]
+ mod units;
+@@ -37,8 +43,10 @@ pub struct Want {
+     pub depth: Option<(f64, u32)>,
+     /// the logic analyser on, with its pods' thresholds in V (`hw::read_la`)
+     pub la: Option<[f64; 2]>,
+-    /// the sweep: AUTO (else NORMAL, also for a single), and the trigger's holdoff in s (`oos_hal::mho::sweep`)
++    /// the sweep: AUTO (else NORMAL, also for a single), SINGLE, and the trigger's holdoff in s
++    /// (`oos_hal::mho::sweep`)
+     pub auto: bool,
++    pub single: bool,
+     pub holdoff: f64,
+     /// the horizontal position: the screen's centre relative to the trigger in s (`Model::delay`), as the DHO800/DHO900
+     /// take it (`hz::prep`): positive shows more after the trigger
+@@ -71,6 +79,9 @@ pub struct Trig {
+ /// and symmetry in %, the stored arbitrary wave's id.
+ pub type Gen = (bool, f64, f64, f64, usize, f64, f64, u32);
+ 
++/// The argument with which `oos-mho-live` starts oos-ui after the own start (`own`).
++pub const OWN_ARG: &str = "--mho-own";
++
+ /// Time base from which the screen rolls (as on the DHO800/DHO900 and stock: 200 ms/div).
+ const ROLL_TDIV: f64 = 0.2;
+ 
+@@ -126,6 +137,7 @@ impl Board for Mho {
+             peak: m.acq == AcqMode::Peak,
+             la: m.la_on().then(|| [m.la.thr(0) as f64, m.la.thr(1) as f64]),
+             auto: m.trig_mode == TrigMode::Auto,
++            single: m.trig_mode == TrigMode::Single,
+             holdoff: m.holdoff as f64,
+             delay: m.delay as f64,
+             depth: (m.mdepth != 0).then(|| {
+@@ -161,9 +173,33 @@ impl Board for Mho {
+ 
+     #[cfg(target_os = "linux")]
+     fn spawn(&self, _: super::Spawn) -> super::HwShared {
+-        // by hand only (oos-mho-live, after oos-fpgad mho-start set the board up): main keeps --hw for this board
+-        // where the platform drives no hardware (`LIVE_BY_HAND`)
+-        hw::spawn()
++        // only after oos-mho-live started the board (main keeps --hw for this board where the platform drives no
++        // hardware, `LIVE_BY_HAND`), which names the start: `--mho-own` after the own start (`own` takes its hand-over
++        // or refuses, never the replay instead), else the start from the unit's snapshot (`hw`)
++        if std::env::args().any(|a| a == OWN_ARG) {
++            own::spawn()
++        } else {
++            hw::spawn()
++        }
++    }
++
++    /// While the own start's thread acquires (`own::ACTIVE`): every setting the first target fixes back at its value,
++    /// and which were put back, for the screen to say (`first_target`).
++    fn hold_to(&self, m: &mut Model) -> Option<String> {
++        #[cfg(target_os = "linux")]
++        let active = own::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
++        #[cfg(not(target_os = "linux"))]
++        let active = false;
++        if !active {
++            return None;
++        }
++        let back = first_target(m);
++        (!back.is_empty()).then(|| {
++            format!(
++                "MHO900: OOS's own start acquires CH4 at 50 mV/div, 200 us/div, 10k points only for now; not applied: {}",
++                back.join(", ")
++            )
++        })
+     }
+ 
+     #[cfg(target_os = "linux")]
+@@ -281,8 +317,8 @@ impl Board for Mho {
+     }
+ 
+     fn temp_limits(&self) -> (f32, f32) {
+-        // the SoC's (the same RK3399 as on the DHO800/DHO900); no FPGA is read
+-        (85.0, 85.0)
++        // the SoC's (the same RK3399 as on the DHO800/DHO900); the FPGA's zone's hot trip (its device tree)
++        (85.0, 75.0)
+     }
+ 
+     fn thermal_zones(&self) -> Vec<Zone> {
+@@ -337,6 +373,86 @@ fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
+         .ok()
+ }
+ 
++/// The first target of OOS's own start in the screen's terms (`oos_hal::mho::first_frame`): CH4 alone at 1 MOhm, DC,
++/// 50 mV/div at the input with probe 1, offset 0, full bandwidth; 200 us/div at position 0, 10k points, Normal
++/// acquisition; an edge trigger on CH4, rising, DC, at 0 V, noise rejection off, the shortest holdoff; the logic
++/// analyser off. Sets every setting of `m` that differs back and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and
++/// STOP and what only the screen does (display, measurements, cursors) stay the screen's.
++fn first_target(m: &mut Model) -> Vec<&'static str> {
++    use crate::model::{nearest_step, tscales, Slope, TrigCoup, TrigType, VSCALES};
++    let mut back = Vec::new();
++    let mut pin = |differs: bool, what: &'static str| {
++        if differs {
++            back.push(what);
++        }
++        differs
++    };
++    for c in 0..3 {
++        if pin(m.ch[c].on, ["CH1", "CH2", "CH3"][c]) {
++            m.ch[c].on = false;
++        }
++    }
++    let scale = nearest_step(&VSCALES, 0.05);
++    let k = &mut m.ch[3];
++    if pin(!k.on, "CH4 off") {
++        k.on = true;
++    }
++    if pin(k.vscale != scale || k.vfine != 1.0, "the scale") {
++        (k.vscale, k.vfine) = (scale, 1.0);
++    }
++    if pin(k.probe != 1.0, "the probe ratio") {
++        k.probe = 1.0;
++    }
++    if pin(k.offset != 0.0, "the offset") {
++        k.offset = 0.0;
++    }
++    if pin(k.coupling != Coupling::Dc, "the coupling") {
++        k.coupling = Coupling::Dc;
++    }
++    if pin(k.bw > 1, "the bandwidth limit") {
++        k.bw = crate::model::BW_AUTO;
++    }
++    let t = nearest_step(&tscales(), 200e-6);
++    if pin(m.tscale != t, "the time base") {
++        m.tscale = t;
++    }
++    if pin(m.delay != 0.0, "the horizontal position") {
++        m.delay = 0.0;
++    }
++    let depth = crate::model::mdepths().iter().position(|d| d.1 == 10_000).unwrap_or(0);
++    if pin(m.mdepth != depth, "the memory depth") {
++        m.mdepth = depth;
++    }
++    if pin(m.acq != AcqMode::Normal, "the acquisition mode") {
++        m.acq = AcqMode::Normal;
++    }
++    if pin(m.trig_type != TrigType::Edge, "the trigger type") {
++        m.trig_type = TrigType::Edge;
++    }
++    if pin(m.trig_src != 3 || m.trig_ref.is_some() || m.trig_la.is_some(), "the trigger source") {
++        (m.trig_src, m.trig_ref, m.trig_la) = (3, None, None);
++    }
++    if pin(m.slope != Slope::Rise, "the slope") {
++        m.slope = Slope::Rise;
++    }
++    if pin(m.trig_level != 0.0, "the trigger level") {
++        m.trig_level = 0.0;
++    }
++    if pin(m.trig_coup != TrigCoup::Dc, "the trigger coupling") {
++        m.trig_coup = TrigCoup::Dc;
++    }
++    if pin(m.trig_nrej, "noise rejection") {
++        m.trig_nrej = false;
++    }
++    if pin(m.holdoff > 8e-9, "the holdoff") {
++        m.holdoff = 0.0;
++    }
++    if pin(m.la.on, "the logic analyser") {
++        m.la.on = false;
++    }
++    back
++}
++
+ /// Where the frames of the panel MCU are written, for owners who try the panel (docs/mho.md); it stops at `LOG_MAX`.
+ #[cfg(all(target_os = "linux", not(test)))]
+ const PANEL_LOG: &str = "/tmp/oos-panel.log";
+@@ -372,3 +488,66 @@ fn log_panel(pieces: &[panel::Piece]) {
+         let _ = f.write_all(text.as_bytes());
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::model::{Slope, TrigCoup, TrigType};
++
++    // Break it catches: a setting of the first target left at the screen's value, one put back but not named, the
++    // sweep or RUN/STOP taken from the screen, a model at the first target changed or named.
++    #[test]
++    fn the_first_target_holds_the_screens_settings_and_names_them() {
++        let mut m = Model::default();
++        let back = first_target(&mut m);
++        let default = ["CH1", "CH4 off", "the scale", "the memory depth", "the trigger source", "the trigger level"];
++        assert_eq!(back, default, "the default set-up");
++        let fixed = m.clone();
++        assert!(first_target(&mut m).is_empty());
++        assert_eq!(m, fixed);
++        m.ch[1].on = true;
++        m.ch[3].offset = 0.1;
++        m.ch[3].coupling = Coupling::Ac;
++        m.ch[3].probe = 10.0;
++        m.tscale += 1;
++        m.trig_type = TrigType::Pulse;
++        m.trig_src = 0;
++        m.slope = Slope::Fall;
++        m.trig_level = 0.2;
++        m.trig_coup = TrigCoup::HfReject;
++        m.acq = AcqMode::Peak;
++        m.trig_mode = TrigMode::Single;
++        m.la.on = true;
++        let back = first_target(&mut m);
++        for what in [
++            "CH2",
++            "the offset",
++            "the coupling",
++            "the probe ratio",
++            "the time base",
++            "the trigger type",
++            "the trigger source",
++            "the slope",
++            "the trigger level",
++            "the trigger coupling",
++            "the acquisition mode",
++            "the logic analyser",
++        ] {
++            assert!(back.contains(&what), "{}: {:?}", what, back);
++        }
++        assert_eq!(m.trig_mode, TrigMode::Single, "the sweep is the screen's");
++        m.trig_mode = fixed.trig_mode;
++        assert_eq!(m, fixed);
++        assert_eq!(crate::model::VSCALES[m.ch[3].vscale], 0.05);
++        assert_eq!(crate::model::tscales()[m.tscale], 200e-6);
++        assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
++    }
++
++    // Break it catches: the settings held while no own start acquires (the demo, the replay).
++    #[test]
++    fn nothing_is_held_without_the_own_start() {
++        let mut m = Model::default();
++        assert_eq!(Mho.hold_to(&mut m), None);
++        assert_eq!(m, Model::default());
++    }
++}
+diff --git a/ui/src/board/mho/own.rs b/ui/src/board/mho/own.rs
+new file mode 100644
+index 00000000..4ddd9587
+--- /dev/null
++++ b/ui/src/board/mho/own.rs
+@@ -0,0 +1,713 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The MHO900's acquisition behind the screen from OOS's own start (docs/mho.md, "Acquisition at boot"):
++//! `oos-fpgad mho-start --own` started the board, configured the first target (CH4 at 1 MOhm, DC, 50 mV/div,
++//! 200 us/div, 10k points, an edge trigger on CH4 at 0 V) and handed its state over (`oos_hal::mho::handover`); this
++//! thread takes it, with the board's lock for its life (`oos_hal::mho::lock`), and goes on with the stock capture
++//! cycle from those shadows (`first_frame::Scope`): a capture of `View::run_frames` frames, the banks alternating at the
++//! frame cap, the gate looked at every 10 ms, the frames read in one read of the card-to-host stream and handed to the
++//! screen in volts at CH4's input. No recording of the stock system is read.
++//!
++//! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), and the
++//! sweep, AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, as the stock system takes it, the board stopped after
++//! it), each applied before the next capture as the stock configuration writes it (0x226c and AUTO's interval and
++//! timeout). Every other setting stays the first target's: `Mho::hold_to` puts the screen's back and says so. The FPGA's
++//! thermal zone is looked at once a second (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot
++//! trip). Where the stock system goes on, this thread stops: a read of another size, a gate outside the armed range,
++//! no frame within 2 s with the sweep AUTO (which triggers by itself), the FPGA's zone failing its check, or a
++//! hand-over that cannot be taken (another boot or start, or taken before: an oos-ui started again after a crash)
++//! end with the acquisition stopped and the ADCs' and front ends' supplies switched off, as after a failed start, the
++//! reason in the status line and in System info. oos-ui runs this thread only when started with `--mho-own`
++//! (`oos-mho-live` after the own start). Not yet verified on hardware.
++
++use super::frames::publish_as;
++use crate::board::{lock, BasicStats, Frame, HwShared};
++use oos_hal::mho::first_frame::{self as ff, Sweep};
++use oos_hal::mho::handover;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++/// Whether this thread drives the board: the screen's settings are then held at the first target (`Mho::hold_to`).
++pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
++/// The pause of the loop while the screen holds it (STOP, or the frame of a SINGLE taken).
++const PERIOD_US: u64 = 20_000;
++
++/// The status line while the thread acquires.
++pub(super) const STATUS: &str = "MHO900 (OOS's own start): CH4, 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge \
++                                 trigger on CH4 at 0 V; the sweep, RUN and STOP follow the screen, other settings not yet";
++
++/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Asked {
++    hold: bool,
++    auto: bool,
++    single: bool,
++}
++
++fn asked(out: &HwShared) -> Asked {
++    let g = lock(out);
++    let (auto, single) = g.want.as_ref().map_or((true, false), |w| (w.auto, w.single));
++    Asked { hold: g.hold, auto, single }
++}
++
++/// What one pass of the loop did.
++#[derive(Debug, PartialEq, Eq)]
++enum Pass {
++    /// nothing armed: STOP, or a SINGLE's frame taken and the screen not yet stopped
++    Held,
++    /// a capture read, its frames handed to the screen
++    Published(u32),
++    /// the screen changed what it asks while a capture waited: stopped, armed anew in the next pass
++    Rearm,
++}
++
++/// The loop's state: the first target's shadows and view, the sweep set, the bank of the next capture, the frames
++/// handed over so far, whether a SINGLE's frame was taken, the volts' ground and increment.
++struct Own {
++    scope: ff::Scope,
++    view: ff::View,
++    sweep: Sweep,
++    bank: u32,
++    seq: u64,
++    single_done: bool,
++    waiting: bool,
++    /// a capture or its playback was started and not stopped since
++    busy: bool,
++    ground: i64,
++    inc: f32,
++}
++
++impl Own {
++    fn new(s: &handover::State) -> Result<Own, String> {
++        Ok(Own {
++            scope: s.scope,
++            view: ff::view()?,
++            sweep: s.settings.sweep,
++            bank: 0,
++            seq: 0,
++            single_done: false,
++            waiting: false,
++            busy: false,
++            ground: ff::ground(s.settings.offset_nv, ff::SCALE_NV),
++            inc: ff::increment(ff::SCALE_NV),
++        })
++    }
++
++    /// The stop sequence, once, when a capture or its playback was started since the last.
++    fn idle(&mut self, io: &mut impl ff::Io) {
++        if std::mem::take(&mut self.busy) {
++            self.scope.stop(io);
++        }
++    }
++
++    /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep the screen asks for,
++    /// a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then every
++    /// `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
++    /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
++    /// the screen's stamp of the arm; after a SINGLE's frame the stop. Err stops the thread.
++    fn pass(
++        &mut self,
++        io: &mut impl ff::Io,
++        out: &HwShared,
++        watch: &mut impl FnMut() -> Result<(), String>,
++    ) -> Result<Pass, String> {
++        watch()?;
++        let now = asked(out);
++        if now.hold {
++            self.idle(io);
++            let mut g = lock(out);
++            g.final_ack = g.final_req;
++            self.single_done = false;
++            return Ok(Pass::Held);
++        }
++        if now.single && self.single_done {
++            return Ok(Pass::Held);
++        }
++        self.single_done = false;
++        let sweep = if now.auto { Sweep::Auto } else { Sweep::Normal };
++        if sweep != self.sweep {
++            self.scope.sweep(io, sweep);
++            self.sweep = sweep;
++        }
++        let v = self.view;
++        let (base, frames) = match (now.single, self.bank) {
++            (true, _) => (0, 1),
++            (false, 0) => (0, v.run_frames),
++            (false, _) => (v.cap, v.run_frames),
++        };
++        let stamp = lock(out).stamp;
++        self.scope.capture(io, base, frames);
++        self.busy = true;
++        let t0 = io.now_us();
++        let n = loop {
++            watch()?;
++            if asked(out) != now {
++                self.idle(io);
++                return Ok(Pass::Rearm);
++            }
++            let us = io.now_us().saturating_sub(t0);
++            if sweep == Sweep::Auto && us > ff::TRIGGER_LIMIT_US {
++                return Err(format!(
++                    "no frame readable within {} s of the arm with the sweep AUTO, which triggers by itself",
++                    ff::TRIGGER_LIMIT_US / 1_000_000
++                ));
++            }
++            if let Some(n) = self.scope.gate(io, base, frames)? {
++                break n;
++            }
++            if sweep == Sweep::Normal && !self.waiting {
++                self.waiting = true;
++                lock(out).status = format!("{}; waiting for the trigger (NORMAL)", STATUS);
++            }
++            io.sleep_us(ff::POLL_WAIT_US);
++        };
++        if std::mem::take(&mut self.waiting) {
++            lock(out).status = STATUS.into();
++        }
++        let got = self.scope.read(io, base, n, v.points)?;
++        for f in &got {
++            self.seq += 1;
++            publish_as(out, frame(f, &v, self.ground, self.inc), self.seq, stamp);
++        }
++        if now.single {
++            self.single_done = true;
++            self.idle(io);
++        } else {
++            self.bank ^= 1;
++        }
++        Ok(Pass::Published(n))
++    }
++}
++
++/// A frame of CH4 for the screen: volts at CH4's input as the stock system decodes them (`first_frame::volts`), the
++/// sample interval, the trigger at the record's pre-trigger points, the range of codes 0 to 65535 in volts.
++fn frame(f: &ff::Frame, v: &ff::View, ground: i64, inc: f32) -> Frame {
++    let mut out =
++        Frame { dt: v.dt as f64 / 1e15, pre: v.pre as usize, acq: (v.rate as f64, f.codes.len()), ..Frame::default() };
++    out.ch[ff::CHANNEL] = ff::volts(&f.codes, ground, inc);
++    let lim = ff::volts(&[0, u16::MAX], ground, inc);
++    out.range[ff::CHANNEL] = Some((lim[0], lim[1]));
++    out.basic = std::array::from_fn(|c| BasicStats::of(&out.ch[c]));
++    out
++}
++
++/// The thread's end after a failure, with the board's lock held: the acquisition stopped when the thread had a
++/// configured board (`board`), the ADCs' and front ends' supplies switched off (`off`, as after a failed start: no
++/// program drives the board any more), the reason in the status line and in the start's result file (`result`,
++/// `acq::START_RESULT`) so that System info shows it.
++fn fail<I: ff::Io>(
++    board: Option<(&mut Own, &mut I)>,
++    out: &HwShared,
++    why: &str,
++    result: &std::path::Path,
++    off: impl FnOnce() -> String,
++) {
++    if let Some((own, io)) = board {
++        own.scope.stop(io);
++    }
++    ACTIVE.store(false, Ordering::Relaxed);
++    let line = format!("RESULT: the screen's acquisition stopped: {}; {}", why, off());
++    eprintln!("oos-ui mho: {}", line);
++    lock(out).status = format!("MHO900: the acquisition stopped: {}", why);
++    let tmp = result.with_extension("new");
++    let _ = std::fs::write(&tmp, line + "\n").and_then(|_| std::fs::rename(&tmp, result));
++}
++
++/// The ADCs' and front ends' supplies switched off (`bringup::power_down`); what it did, or what failed.
++fn supplies_off() -> String {
++    use oos_hal::mho::afe_bus::Line;
++    oos_hal::mho::bringup::power_down(
++        &mut |n, on| Line::output(n, on).map(drop).map_err(|e| format!("{}: {}", n, e)),
++        &mut |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
++    )
++    .unwrap_or_else(|e| e)
++}
++
++/// The FPGA's zone looked at once a second at most (`board::check_fpga_zone`): Err when the fan no longer follows the
++/// FPGA or it reaches its hot trip.
++fn zone_watch() -> impl FnMut() -> Result<(), String> {
++    use oos_hal::mho::board;
++    let mut last: Option<std::time::Instant> = None;
++    move || {
++        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1)) {
++            return Ok(());
++        }
++        last = Some(std::time::Instant::now());
++        board::check_fpga_zone(&board::fpga_zone(std::path::Path::new("/sys/class/thermal"))).map(drop)
++    }
++}
++
++/// Starts the thread; its state is the board's `Shared`.
++pub(super) fn spawn() -> crate::board::HwShared {
++    let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(crate::board::Shared::default()));
++    lock(&out).status = "MHO900: taking the board from OOS's own start".into();
++    let shared = out.clone();
++    std::thread::spawn(move || run(&shared));
++    out
++}
++
++/// The board's access for the loop: the register window, a monotonic clock, the card-to-host stream (one read per
++/// capture, as the start reads it). It writes no front end and sets no gear line at the first target.
++struct OwnIo {
++    bar: oos_hal::mho::bus::Bar1,
++    t0: std::time::Instant,
++}
++
++impl oos_hal::mho::bus::Bus for OwnIo {
++    fn wr(&mut self, off: u32, v: u32) {
++        self.bar.wr(off, v)
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.bar.rd(off)
++    }
++}
++
++impl oos_hal::mho::adc_start::Io for OwnIo {
++    fn sleep_us(&mut self, us: u64) {
++        std::thread::sleep(std::time::Duration::from_micros(us))
++    }
++    fn now_us(&mut self) -> u64 {
++        self.t0.elapsed().as_micros() as u64
++    }
++}
++
++impl ff::Io for OwnIo {
++    fn afe_write(&mut self, _: usize, _: u8, _: u16) -> Result<(), String> {
++        Err("the screen writes no front end at the first target".into())
++    }
++    fn gear(&mut self, _: usize, _: u8) -> Result<(), String> {
++        Err("the screen sets no gear line at the first target".into())
++    }
++    fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
++        use oos_hal::mho::acq::C2H_DEVICE;
++        let f = std::fs::File::open(C2H_DEVICE).map_err(|e| format!("{}: {}", C2H_DEVICE, e))?;
++        ff::read_once(f, bytes).map_err(|e| format!("{}: {}", C2H_DEVICE, e))
++    }
++}
++
++/// The thread: the lock, the hand-over (`handover::take`: this boot, the last start's serial, not taken before), the
++/// register window, then the loop until a failure. Every failure after the lock is taken ends with the supplies off
++/// (`fail`): an oos-ui started again after a crash finds the hand-over taken and so switches them off too.
++fn run(out: &HwShared) {
++    use oos_hal::mho::acq;
++    use std::path::Path;
++    let status = |s: String| {
++        eprintln!("oos-ui mho: {}", s);
++        lock(out).status = s;
++    };
++    let Some(_lock) = super::board_lock(&status) else { return };
++    let result = Path::new(acq::START_RESULT);
++    let none: Option<(&mut Own, &mut OwnIo)> = None;
++    let text = std::fs::read_to_string(result).unwrap_or_default();
++    let taken = handover::boot_id()
++        .and_then(|boot| handover::take(Path::new(handover::STATE), &boot, &text, std::process::id()));
++    let state = match taken {
++        Ok(s) => s,
++        Err(e) => return fail(none, out, &format!("the own start's state is not taken: {}", e), result, supplies_off),
++    };
++    let bar = match oos_hal::mho::bus::Bar1::open_len(acq::WINDOW_USED) {
++        Ok(b) => b,
++        Err(e) => return fail(none, out, &format!("{}: {}", acq::BAR_DEVICE, e), result, supplies_off),
++    };
++    let mut io = OwnIo { bar, t0: std::time::Instant::now() };
++    let mut own = match Own::new(&state) {
++        Ok(o) => o,
++        Err(e) => return fail(none, out, &e, result, supplies_off),
++    };
++    ACTIVE.store(true, Ordering::Relaxed);
++    status(STATUS.into());
++    let mut watch = zone_watch();
++    loop {
++        match own.pass(&mut io, out, &mut watch) {
++            Ok(Pass::Held) => io_sleep(PERIOD_US),
++            Ok(_) => {}
++            Err(e) => return fail(Some((&mut own, &mut io)), out, &e, result, supplies_off),
++        }
++    }
++}
++
++fn io_sleep(us: u64) {
++    std::thread::sleep(std::time::Duration::from_micros(us))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::board::Shared;
++    use oos_hal::mho::adc_start;
++    use oos_hal::mho::bus::Bus;
++
++    /// A board for the loop: logs every access; makes `ready` frames readable after `gate_after` looks at the gate;
++    /// answers the stream with frames whose codes rise from 32768 (or `short` bytes fewer); `then` changes what the
++    /// screen asks at the given look.
++    #[derive(Default)]
++    struct Board {
++        log: Vec<(char, u32, u32)>,
++        base: u32,
++        looks: usize,
++        gate_after: usize,
++        ready: u32,
++        never: bool,
++        short: usize,
++        now: u64,
++        reads: Vec<usize>,
++    }
++
++    impl Bus for Board {
++        fn wr(&mut self, off: u32, v: u32) {
++            self.log.push(('w', off, v));
++            if off == 0x4014 {
++                self.base = v;
++                self.looks = 0;
++            }
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            self.log.push(('r', off, 0));
++            match off {
++                0x4034 => 1 << 13,
++                0x4080 => {
++                    self.looks += 1;
++                    if !self.never && self.looks > self.gate_after {
++                        1 << 30
++                    } else {
++                        0
++                    }
++                }
++                0x4010 => self.base + self.ready.max(1) - 1,
++                0x4014 => self.base,
++                _ => 0,
++            }
++        }
++    }
++
++    impl adc_start::Io for Board {
++        fn sleep_us(&mut self, us: u64) {
++            self.log.push(('s', us as u32, 0));
++            self.now += us;
++        }
++        fn now_us(&mut self) -> u64 {
++            self.now += 1;
++            self.now
++        }
++    }
++
++    impl ff::Io for Board {
++        fn afe_write(&mut self, _: usize, _: u8, _: u16) -> Result<(), String> {
++            panic!("no front-end write")
++        }
++        fn gear(&mut self, _: usize, _: u8) -> Result<(), String> {
++            panic!("no gear")
++        }
++        fn c2h(&mut self, bytes: usize) -> Result<Vec<u8>, String> {
++            self.reads.push(bytes);
++            self.log.push(('c', bytes as u32, 0));
++            let mut frame = vec![0u8; 16];
++            frame.extend((0..10_000u32).flat_map(|i| (32768 + i as u16 % 7500).to_le_bytes()));
++            let mut out: Vec<u8> = frame.iter().copied().cycle().take(bytes).collect();
++            out.truncate(bytes - self.short.min(bytes));
++            Ok(out)
++        }
++    }
++
++    fn want(auto: bool, single: bool) -> super::super::Want {
++        super::super::Want {
++            chans: Vec::new(),
++            tdiv: 200e-6,
++            trig: super::super::Trig { ch: 4, level: 0.0, slope: oos_hal::mho::tpu::Slope::Rising },
++            peak: false,
++            depth: None,
++            la: None,
++            auto,
++            single,
++            holdoff: 0.0,
++            delay: 0.0,
++        }
++    }
++
++    fn shared(w: super::super::Want) -> HwShared {
++        let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
++        lock(&out).want = Some(w);
++        out
++    }
++
++    fn own() -> Own {
++        let scope = ff::Scope { s226c: 1, ..ff::Scope::default() };
++        Own {
++            scope,
++            view: ff::view().unwrap(),
++            sweep: Sweep::Auto,
++            bank: 0,
++            seq: 0,
++            single_done: false,
++            waiting: false,
++            busy: false,
++            ground: ff::ground(0, ff::SCALE_NV),
++            inc: ff::increment(ff::SCALE_NV),
++        }
++    }
++
++    fn ok() -> Result<(), String> {
++        Ok(())
++    }
++
++    fn writes(b: &Board, off: u32) -> Vec<u32> {
++        b.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
++    }
++
++    // Break it catches: a capture of another size or bank, the banks not alternating, the read before the gate, a
++    // frame of another channel, volts off by the scale, the trigger point or the sample interval off, a sweep write
++    // with the sweep unchanged.
++    #[test]
++    fn one_pass_captures_reads_and_hands_the_frames_over() {
++        let out = shared(want(true, false));
++        let mut b = Board { gate_after: 2, ready: 3, ..Default::default() };
++        let mut o = own();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
++        assert_eq!(writes(&b, 0x226c), Vec::<u32>::new(), "the sweep as handed over");
++        assert_eq!(b.reads, [3 * 20_016]);
++        let c = b.log.iter().position(|x| x.0 == 'c').unwrap();
++        let gate = b.log.iter().rposition(|x| x.0 == 'r' && x.1 == 0x4080).unwrap();
++        assert!(gate < c);
++        assert_eq!(writes(&b, 0x4018)[..2], [8, 2], "9 frames armed, 3 played back");
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
++        let bases = writes(&b, 0x4014);
++        assert_eq!(bases, [0, 0, 30_720, 30_720], "the second capture in bank 1");
++        let g = lock(&out);
++        assert_eq!((g.decoded, g.frame.seq), (6, 6));
++        let f = &g.frame;
++        assert!(f.ch[..3].iter().all(Vec::is_empty));
++        assert_eq!((f.ch[3].len(), f.pre, f.dt), (10_000, 5000, 2e-7));
++        assert_eq!(f.ch[3][0], 0.0);
++        assert!((f.ch[3][7499] - 0.05 * 7499.0 / 7500.0).abs() < 1e-6, "{}", f.ch[3][7499]);
++        let (lo, hi) = f.range[3].unwrap();
++        assert!((lo + 0.218_453).abs() < 1e-4 && (hi - 0.218_447).abs() < 1e-4, "{} {}", lo, hi);
++        assert!(f.basic[3].valid);
++    }
++
++    // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking
++    // more than one frame or arming again before the screen stops, SINGLE in AUTO.
++    #[test]
++    fn stop_arms_nothing_and_single_takes_one_frame_in_normal() {
++        let out = shared(want(true, false));
++        {
++            let mut g = lock(&out);
++            g.hold = true;
++            g.final_req = 4;
++        }
++        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
++        let mut o = own();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        assert!(b.log.is_empty() && lock(&out).final_ack == 4);
++        let out = shared(want(false, true));
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        let w: Vec<(u32, u32)> = b.log[..3].iter().map(|x| (x.1, x.2)).collect();
++        assert_eq!(w, [(0x226c, 0), (0x2274, 0x1312d0), (0x2270, 0x2faf080)], "NORMAL first, as the stock sweep");
++        assert_eq!((writes(&b, 0x4014), writes(&b, 0x4018)), (vec![0, 0], vec![0, 0]), "one frame from frame 0");
++        let n = b.log.len();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
++        lock(&out).hold = true;
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        lock(&out).hold = false;
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
++        assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
++    }
++
++    // Break it catches: a NORMAL capture given up by a time limit, a STOP pressed while it waits not ending the capture
++    // with the stop sequence, the waiting not said.
++    #[test]
++    fn a_normal_capture_waits_until_the_screen_stops_it() {
++        let out = shared(want(false, false));
++        let mut b = Board { never: true, ..Default::default() };
++        let mut o = own();
++        let o2 = std::sync::Arc::clone(&out);
++        // the screen presses STOP after 400 looks (4 s of 10 ms waits)
++        let mut looks = 0;
++        let mut io = Watch { b: &mut b, at: 400, out: o2, looks: &mut looks };
++        assert_eq!(o.pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
++        assert!(lock(&out).status.contains("waiting for the trigger"));
++        let stops = b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
++        assert!(stops >= 6, "the capture's stop and the stop after it: {}", stops);
++        assert!(b.reads.is_empty());
++    }
++
++    /// The board, and the screen pressing STOP at a given look at the gate.
++    struct Watch<'a> {
++        b: &'a mut Board,
++        at: usize,
++        out: HwShared,
++        looks: &'a mut usize,
++    }
++
++    impl Bus for Watch<'_> {
++        fn wr(&mut self, off: u32, v: u32) {
++            self.b.wr(off, v)
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            if off == 0x4080 {
++                *self.looks += 1;
++                if *self.looks == self.at {
++                    lock(&self.out).hold = true;
++                }
++            }
++            self.b.rd(off)
++        }
++    }
++
++    impl adc_start::Io for Watch<'_> {
++        fn sleep_us(&mut self, us: u64) {
++            self.b.sleep_us(us)
++        }
++        fn now_us(&mut self) -> u64 {
++            self.b.now_us()
++        }
++    }
++
++    impl ff::Io for Watch<'_> {
++        fn afe_write(&mut self, c: usize, r: u8, v: u16) -> Result<(), String> {
++            self.b.afe_write(c, r, v)
++        }
++        fn gear(&mut self, c: usize, g: u8) -> Result<(), String> {
++            self.b.gear(c, g)
++        }
++        fn c2h(&mut self, n: usize) -> Result<Vec<u8>, String> {
++            self.b.c2h(n)
++        }
++    }
++
++    // Break it catches: a short read or AUTO without a frame taken as frames, the thread going on after them, the
++    // board left armed, the reason missing from the status line or System info's file.
++    #[test]
++    fn a_read_error_or_no_frame_in_auto_stops_the_thread_with_its_reason() {
++        let out = shared(want(true, false));
++        let mut b = Board { gate_after: 1, ready: 1, short: 2, ..Default::default() };
++        let mut o = own();
++        let e = o.pass(&mut b, &out, &mut ok).unwrap_err();
++        assert!(e.contains("returned 20014 bytes"), "{}", e);
++        let path = std::env::temp_dir().join(format!("oos-mho-own-result-{}", std::process::id()));
++        ACTIVE.store(true, Ordering::Relaxed);
++        let n = b.log.len();
++        let mut switched = false;
++        fail(Some((&mut o, &mut b)), &out, &e, &path, || {
++            switched = true;
++            "the supplies are off".into()
++        });
++        assert!(switched, "the supplies switched off");
++        assert!(b.log[n..].iter().any(|x| x.0 == 'w' && x.1 == 0x4004), "the stop sequence");
++        assert!(!ACTIVE.load(Ordering::Relaxed));
++        let text = std::fs::read_to_string(&path).unwrap();
++        assert!(text.starts_with("RESULT: the screen's acquisition stopped: the read returned 20014 bytes"));
++        assert!(text.trim_end().ends_with("; the supplies are off"), "{}", text);
++        assert!(oos_hal::mho::acq::start_failure(&text).is_some());
++        assert!(lock(&out).status.contains("the acquisition stopped"));
++        std::fs::remove_file(&path).unwrap();
++        let mut b = Board { never: true, ..Default::default() };
++        let e = own().pass(&mut b, &out, &mut ok).unwrap_err();
++        assert!(e.contains("within 2 s of the arm with the sweep AUTO"), "{}", e);
++        assert!(b.reads.is_empty());
++    }
++
++    // Break it catches: STOP or a completed SINGLE leaving the board playing back (no stop sequence), a stop written
++    // again on every held pass.
++    #[test]
++    fn stop_and_a_single_leave_the_board_stopped_once() {
++        let out = shared(want(true, false));
++        let mut b = Board { gate_after: 0, ready: 3, ..Default::default() };
++        let mut o = own();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(3));
++        let stops = |b: &Board| b.log.iter().filter(|x| x.0 == 'w' && x.1 == 0x4080).count();
++        let before = stops(&b);
++        lock(&out).hold = true;
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        assert_eq!(stops(&b), before + 3, "one stop sequence on entering STOP");
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        assert_eq!(stops(&b), before + 3, "no second one");
++        let out = shared(want(false, true));
++        b.ready = 1;
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        let last = b.log.iter().rposition(|x| x.0 == 'c').unwrap();
++        assert!(b.log[last..].iter().any(|x| x.0 == 'w' && x.1 == 0x4080), "stopped after the SINGLE's read");
++        assert!(!o.busy);
++    }
++
++    // Break it catches: a gate taken after the screen asked for something else (a RUN frame shown as the SINGLE), a
++    // gate first seen after AUTO's limit taken, frames stamped with a stamp of after their arm, the FPGA's zone not
++    // looked at while a capture waits.
++    #[test]
++    fn a_changed_request_late_gate_or_hot_fpga_takes_no_frame() {
++        let out = shared(want(true, false));
++        let o2 = std::sync::Arc::clone(&out);
++        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
++        let mut looks = 0;
++        let mut io = Watch { b: &mut b, at: 1, out: o2, looks: &mut looks };
++        // the screen presses STOP during the first look; at the next the gate is ready, but the request comes first
++        assert_eq!(own().pass(&mut io, &out, &mut ok).unwrap(), Pass::Rearm);
++        assert!(b.reads.is_empty());
++        // the gate first ready after 2 s with AUTO
++        let out = shared(want(true, false));
++        let mut b = Board { gate_after: 201, ready: 1, ..Default::default() };
++        assert!(own().pass(&mut b, &out, &mut ok).unwrap_err().contains("within 2 s"));
++        assert!(b.reads.is_empty());
++        // the stamp of the arm, not of the read
++        let out = shared(want(true, false));
++        lock(&out).stamp = 7;
++        let o2 = std::sync::Arc::clone(&out);
++        let mut b = Board { gate_after: 1, ready: 1, ..Default::default() };
++        let mut stamped = Stamp { b: &mut b, out: o2 };
++        assert_eq!(own().pass(&mut stamped, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert_eq!(lock(&out).frame.stamp, 7);
++        // the zone checked before the arm and while the capture waits
++        let out = shared(want(false, false));
++        let mut b = Board { never: true, ..Default::default() };
++        let mut n = 0;
++        let mut hot = || {
++            n += 1;
++            if n > 3 {
++                Err("the FPGA reads 76.0 degC, at or above the zone's hot trip of 75.0 degC".to_string())
++            } else {
++                Ok(())
++            }
++        };
++        assert!(own().pass(&mut b, &out, &mut hot).unwrap_err().contains("hot trip"));
++        assert!(b.reads.is_empty());
++    }
++
++    /// The board, and the screen changing its settings (the stamp) during the capture's first look at the gate.
++    struct Stamp<'a> {
++        b: &'a mut Board,
++        out: HwShared,
++    }
++
++    impl Bus for Stamp<'_> {
++        fn wr(&mut self, off: u32, v: u32) {
++            self.b.wr(off, v)
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            if off == 0x4080 {
++                lock(&self.out).stamp = 8;
++            }
++            self.b.rd(off)
++        }
++    }
++
++    impl adc_start::Io for Stamp<'_> {
++        fn sleep_us(&mut self, us: u64) {
++            self.b.sleep_us(us)
++        }
++        fn now_us(&mut self) -> u64 {
++            self.b.now_us()
++        }
++    }
++
++    impl ff::Io for Stamp<'_> {
++        fn afe_write(&mut self, c: usize, r: u8, v: u16) -> Result<(), String> {
++            self.b.afe_write(c, r, v)
++        }
++        fn gear(&mut self, c: usize, g: u8) -> Result<(), String> {
++            self.b.gear(c, g)
++        }
++        fn c2h(&mut self, n: usize) -> Result<Vec<u8>, String> {
++            self.b.c2h(n)
++        }
++    }
++}
+diff --git a/ui/src/board/mod.rs b/ui/src/board/mod.rs
+index 85e1bfcf..26a3065e 100644
+--- a/ui/src/board/mod.rs
++++ b/ui/src/board/mod.rs
+@@ -180,6 +180,12 @@ pub trait Board: Sync + 'static {
+     // ---- board readings
+     /// the FPGA version this build expects (System info)
+     fn fpga_version(&self) -> u32;
++    /// While the board's acquisition applies only some settings: the model's others put back at what the board
++    /// acquires, and a line naming them for the screen (a refusal the user sees); None when nothing was put back. The
++    /// default holds nothing.
++    fn hold_to(&self, _: &mut Model) -> Option<String> {
++        None
++    }
+     /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System
+     /// info); None when it did not fail, ran in no start, or the board has no such start
+     fn start_failure(&self) -> Option<String> {
+diff --git a/ui/src/main.rs b/ui/src/main.rs
+index 61c9c746..e40435e9 100644
+--- a/ui/src/main.rs
++++ b/ui/src/main.rs
+@@ -166,7 +166,7 @@ fn main() {
+             "This is a {}: OOS drives DHO800/DHO900 hardware only. Demo signal shown (docs/porting.md)",
+             m
+         ));
+-    } else if !drives {
++    } else if !drives && !args.iter().any(|a| a == "--hw") {
+         ui.toast(&format!(
+             "OOS does not acquire on the {} yet: demo signal shown (docs/mho.md)",
+             oos_hal::target::ACTIVE.family_name
+diff --git a/ui/src/ui/acquire.rs b/ui/src/ui/acquire.rs
+index af7d41e6..cba8ac50 100644
+--- a/ui/src/ui/acquire.rs
++++ b/ui/src/ui/acquire.rs
+@@ -415,6 +415,13 @@ impl Ui {
+             self.hw_avg_restart();
+         }
+         self.single_armed = single;
++        // a board that applies only some settings puts the others back and says which (`Board::hold_to`)
++        if self.src.is_hw() {
++            if let Some(why) = board().hold_to(&mut self.m) {
++                self.mark_changed();
++                self.toast(&why);
++            }
++        }
+         self.bus_candidate_guard_tick();
+         // 2-channel models: CH3/CH4 stay off whatever switched them on (setups, autoset, demos, SCPI)
+         if self.m.fit_platform() {

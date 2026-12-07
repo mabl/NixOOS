@@ -1,0 +1,63 @@
+{
+  "modules": {
+    "pcierockchiphost": "pcie_rockchip_host",
+    "xdma": "xdma_chr"
+  },
+  "rules": [
+    {
+      "where": "release",
+      "path": "bin/oos-gpu\\.stamp",
+      "why": "OOS's build marks its cached GPU helper; a Nix build has no cache stamp"
+    },
+    {
+      "where": "release",
+      "path": "lib/ld-linux-aarch64\\.so\\.1|usr(/lib(/aarch64-linux-gnu(/.*)?)?)?",
+      "why": "the GPU helper's glibc and Mesa: OOS takes them from Debian into /usr/lib, here they are the Nix store closure (/nix/store, second archive)"
+    },
+    {
+      "where": "release",
+      "path": "etc/licenses/(e2fsck|libstdc\\+\\+|pcre2)",
+      "why": "named by package here: e2fsck is in etc/licenses/e2fsprogs, libstdc++ in etc/licenses/gcc; no PCRE2 code is linked into bluetoothd, btmon or dbus-daemon (their link maps name none of it)"
+    },
+    {
+      "where": "mode",
+      "path": "etc/licenses/(bluez|busybox|dbus|dropbear|expat|glibc|kexec-tools|libdrm|mesa|nftables|openssh-sftp-server|wpa_supplicant|zlib)",
+      "why": "a directory per package with its own licence files, instead of one file"
+    },
+    {
+      "where": "ours",
+      "path": "etc/licenses/[^/]+(/.*)?",
+      "why": "the licence files of each package (etc/licenses/<package>/)"
+    },
+    {
+      "where": "mode",
+      "path": "bin/oos-gpu",
+      "why": "a link to the GPU helper in its Nix store closure"
+    },
+    {
+      "where": "ours",
+      "path": "lib/mesa",
+      "why": "Mesa's library directory, a link into the Nix store closure"
+    },
+    {
+      "where": "ours",
+      "path": "bin/oos-part",
+      "why": "OOS patch 0005: partitions by name on the full card"
+    },
+    {
+      "where": "ours",
+      "path": "lib/firmware/regulatory\\.db(\\.p7s)?",
+      "why": "the wireless regulatory database (wireless-regdb), which cfg80211 loads on mainline"
+    },
+    {
+      "where": "ours",
+      "path": "var|var/empty|var/run",
+      "why": "made by nixpkgs' makeInitrdNG in the GPU helper's archive (var/run links to /run); unused by OOS"
+    },
+    {
+      "where": "release",
+      "path": "etc/oos-autoacq",
+      "why": "the MHO900 board leaves the acquisition at boot off (oos.features.autoAcquisition): OOS's own start powers the acquisition board unattended and waits for its bench pass (docs/bringup.md, L1); OOS's release image mho-dev-70, from before it, has the file"
+    }
+  ]
+}

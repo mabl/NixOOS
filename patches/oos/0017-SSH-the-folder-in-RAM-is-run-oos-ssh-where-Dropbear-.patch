@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 07:45:58 +0100
+Subject: [PATCH] SSH: the folder in RAM is /run/oos-ssh, where Dropbear takes
+ keys
+
+Without the data partition oos-ssh kept the SSH folder in /tmp/oos-ssh.
+Dropbear checks every folder above an authorized_keys file outside the
+home folder up to /, and refuses the keys when one of them may be
+written by group or others (svr-authpubkey.c, checkpubkeyperms). /tmp is
+a tmpfs of mode 1777, so no key was ever taken there: only the password
+logged in, and a key imported from a stick or by ssh-copy-id was listed
+but did nothing.
+
+The folder in RAM is now /run/oos-ssh: /run is a folder of the
+initramfs, root's and 0755. oos-ui's SSH page reads the same folder.
+
+Behaviour: a scope without its data partition takes trusted keys for
+SSH; with the partition nothing changes.
+---
+ changelog.d/ssh-keys-without-data-partition.md | 5 +++++
+ docs/network.md                                | 3 ++-
+ rootfs/initramfs/bin/oos-ssh                   | 5 +++--
+ ui/system/src/ssh.rs                           | 7 ++++---
+ 4 files changed, 14 insertions(+), 6 deletions(-)
+ create mode 100644 changelog.d/ssh-keys-without-data-partition.md
+
+diff --git a/changelog.d/ssh-keys-without-data-partition.md b/changelog.d/ssh-keys-without-data-partition.md
+new file mode 100644
+index 00000000..71215dae
+--- /dev/null
++++ b/changelog.d/ssh-keys-without-data-partition.md
+@@ -0,0 +1,5 @@
++Fixed:
++
++- SSH: a scope without its data partition takes trusted keys too; its SSH folder in RAM is `/run/oos-ssh`, as Dropbear
++  refused every key below `/tmp/oos-ssh` (`/tmp` may be written by everyone) and only the password logged in
++  ([Network](docs/network.md)).
+diff --git a/docs/network.md b/docs/network.md
+index 588f04df..d23d7888 100644
+--- a/docs/network.md
++++ b/docs/network.md
+@@ -394,7 +394,8 @@ a LAN that is already limited to one prefix, a random password is an acceptable
+ `ssh-copy-id` add the first key.
+ 
+ **First start.** The scope makes, once, in `/oos/ssh` on the data partition (kept over updates and power-offs; without
+-the partition in `/tmp/oos-ssh`, made again at every start):
++the partition in `/run/oos-ssh`, made again at every start; not under `/tmp`, which everyone may write to, as
++Dropbear takes no key below such a folder):
+ 
+ | file | what |
+ |---|---|
+diff --git a/rootfs/initramfs/bin/oos-ssh b/rootfs/initramfs/bin/oos-ssh
+index 419a1e4a..bc0acf94 100755
+--- a/rootfs/initramfs/bin/oos-ssh
++++ b/rootfs/initramfs/bin/oos-ssh
+@@ -3,7 +3,8 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ # oos-ssh: the SSH server of the image (Dropbear, docs/network.md 7). Root logs in with a key from the trusted keys or
+ # with the password the scope made for itself at the first start. Both live in the SSH folder: /oos/ssh on the data
+-# partition (kept over updates and power-offs), /tmp/oos-ssh without one (lost at power-off).
++# partition (kept over updates and power-offs), /run/oos-ssh without one (lost at power-off; not under /tmp, which
++# everyone may write to: Dropbear takes no key below such a folder).
+ #
+ #   oos-ssh start     rcS, in the background: make what is missing (password, host keys), then listen on port 22
+ #   oos-ssh restart   oos-ui after a change of `remote.ssh` or `ssh.password`: a new listener, sessions stay
+@@ -17,7 +18,7 @@ bin=$(dirname "$0")
+ conf() { "$bin/oos-conf" "$@"; }
+ if [ -n "${OOS_SSH_DIR:-}" ]; then dir=$OOS_SSH_DIR
+ elif [ -d /oos/setups ]; then dir=/oos/ssh
+-else dir=/tmp/oos-ssh; fi
++else dir=/run/oos-ssh; fi
+ state_file=${OOS_SSH_STATE:-/tmp/oos-ssh.state}
+ pidfile=/run/dropbear.pid
+ log() { echo "oos-ssh: $*" >&2; }
+diff --git a/ui/system/src/ssh.rs b/ui/system/src/ssh.rs
+index 83a2cb4b..cc501051 100644
+--- a/ui/system/src/ssh.rs
++++ b/ui/system/src/ssh.rs
+@@ -4,7 +4,7 @@
+ //! The SSH server of System > Network > Remote services (docs/network.md 7). `/bin/oos-ssh` runs Dropbear and makes
+ //! the login password and the host keys at the first start; oos-ui reads what it made, keeps the trusted keys file
+ //! (`authorized_keys`, imported from a USB stick) and asks the script to start or stop the server. All files live in
+-//! the SSH folder: `/oos/ssh` on the data partition, `/tmp/oos-ssh` without one.
++//! the SSH folder: `/oos/ssh` on the data partition, `/run/oos-ssh` without one.
+ 
+ use std::path::{Path, PathBuf};
+ 
+@@ -34,12 +34,13 @@ const TYPES: [(&str, &str); 7] = [
+     ("sk-ecdsa-sha2-nistp256@openssh.com", "ecdsa-sk"),
+ ];
+ 
+-/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`).
++/// The SSH folder: on the data partition when it is there (`sysconf::data_partition`), else in RAM under /run, not
++/// /tmp: Dropbear takes no key below a folder that others may write to, and /tmp is such a folder (1777).
+ pub fn dir() -> PathBuf {
+     if crate::sysconf::data_partition() {
+         "/oos/ssh".into()
+     } else {
+-        "/tmp/oos-ssh".into()
++        "/run/oos-ssh".into()
+     }
+ }
+ 

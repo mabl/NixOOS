@@ -1,0 +1,1398 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Thu, 3 Dec 2026 20:23:30 +0100
+Subject: [PATCH] Update: a package names how its image is started, stock
+ loader or U-Boot
+
+A card of our own with U-Boot and the stock card take images of
+different kinds: U-Boot takes the device tree only raw in `second`, the
+stock loader reads it from an RSCE container. Both packages named the
+same target, so a package for one installed on the other, and the next
+start failed.
+
+- The target names the boot backend (card::Backend::update_target): the
+  stock loader keeps the family's target (dho900-recovery,
+  mho900-recovery), the one every package had so far, so old packages
+  still install on the stock card; U-Boot has <family>-uboot.
+- pkg::verify takes the backend the package must be for; install, the
+  kexec start, the web page and kexec-check pass the running image's
+  (OOS_BOOT_BACKEND in its board file). The first install from the stock
+  system takes only stock packages, on a card opened for the stock
+  loader. The opposite kind is refused before anything is written.
+- Backend::check_startable checks the image as well: a raw device tree in
+  `second` for U-Boot, none for the stock loader. A package whose target
+  matches but whose image is of the other kind is refused too, as is a
+  full-card package packed before this change (the stock target with a
+  raw device tree): update::check_package for the web page and
+  kexec-check, which checks before it loads the kernel.
+- The images already on the card pass the same check (check_image_for):
+  an image in recovery the card cannot start is not kept as the rollback
+  image (a rollback to it could not start either; the slot keeps what it
+  holds); a rollback image of the other kind is not written back, by hand
+  or by the start that rolls back; arm and persist mode do not select one;
+  the first install from the stock system counts one in recovery or the
+  slot as damaged and writes the stick's verified image instead.
+- The staged kexec start (the signed candidate in the rollback slot)
+  follows the same rule: its receiver takes only a header with the
+  running image's target, and the image in recovery it keeps for
+  rollback must be one the card starts.
+- oos-update pack --backend stock-recovery|uboot (stock-recovery without
+  it) chooses the target and refuses an image of the other kind; verify
+  says which kind a package is, --backend requires one; status says what
+  the running image takes.
+
+fpgad/tests/oos_update_backend.rs runs oos-update pack, verify,
+kexec-check, install and gel-install on card files with both board
+files; a test stages and receives a candidate on a card of our own.
+
+Behaviour: packages for the stock loader are unchanged; a card of our own
+takes only packages packed with --backend uboot; an image on the card of
+the other kind is no longer kept, restored or selected.
+---
+ docs/mho.md                       |   7 +-
+ docs/update.md                    |  14 ++
+ fpgad/src/bin/oos-update.rs       |  53 ++++++-
+ fpgad/tests/oos_update_backend.rs | 237 ++++++++++++++++++++++++++++
+ hal/src/update/card.rs            |  57 +++++++
+ hal/src/update/first.rs           |  76 ++++++---
+ hal/src/update/hostile_tests.rs   |  10 +-
+ hal/src/update/kexec/staged.rs    |   9 +-
+ hal/src/update/mod.rs             |  32 +++-
+ hal/src/update/pkg.rs             | 110 +++++++++++--
+ hal/src/update/tests.rs           | 250 ++++++++++++++++++++++++++++++
+ hal/src/update/tests/staged.rs    |  22 ++-
+ ui/src/ui/update.rs               |  23 ++-
+ 13 files changed, 835 insertions(+), 65 deletions(-)
+ create mode 100644 fpgad/tests/oos_update_backend.rs
+
+diff --git a/docs/mho.md b/docs/mho.md
+index fb4d0dc7..91d1a257 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -87,9 +87,10 @@ From the probe (reported by one unit, not checked on hardware by us):
+   restart. `Platform::drives_hardware` is false in this build, so `oos-fpgad` refuses every
+   hardware command but the two run by hand (`bringup`, `mho-start`) and oos-ui drops `--hw`, whatever the vendor
+   file says; it keeps `--fpga-live` only for the first acquisition (`oos-mho-live`).
+-- **Updates**: packages of this build are for `mho900-recovery`; a DHO package is refused on an MHO and the other way
+-  round. The first install takes no MHO900 model by itself (no variant has run OOS): it needs `--any-model`
+-  (`oos-any-model.txt` on the stick).
++- **Updates**: packages of this build are for `mho900-recovery` (the stock card's `recovery`) or, for a card of our
++  own with U-Boot, `mho900-uboot`; a DHO package is refused on an MHO and the other way round, and a package for one
++  way of starting on the other (docs/update.md). The first install takes no MHO900 model by itself (no variant has
++  run OOS): it needs `--any-model` (`oos-any-model.txt` on the stick).
+ 
+ - **WLAN**: the RTL8821CU stick of the MHO900 gets `rtw88` (`rtw88_8821cu` of Linux 6.12, firmware `rtw8821c_fw.bin`
+   and its Bluetooth firmware from linux-firmware); `oos-wlan` picks it by the stick's USB id (docs/wlan.md). Not yet
+diff --git a/docs/update.md b/docs/update.md
+index ba8f54d0..4edff5d0 100644
+--- a/docs/update.md
++++ b/docs/update.md
+@@ -182,6 +182,20 @@ sig <Ed25519 over every byte above this line>
+ `head -9 file.oosupd` shows it. The signature covers the header, the header names the image's SHA-256. The `build`
+ starts with the UTC build time; an older build than the installed one is refused unless `--downgrade`.
+ 
++The `target` names the board family and how its image is started: `dho900-recovery` or `mho900-recovery` for
++`recovery` of the stock card, started by the stock loader (the target of every package so far), `mho900-uboot` for a
++card of our own with U-Boot (`OOS_BOOT_BACKEND=uboot` in the image's board file). `oos-update pack --backend
++stock-recovery|uboot` chooses it (stock-recovery without it) and refuses an image of the other kind: U-Boot takes the
++device tree only raw in `second`, the stock loader only from an RSCE container. A running image takes only packages
++for its own way of starting, and checks the image's `second` as well; the web page, `install` (before the kexec start
++and before a direct write) and the first install from the stock system (stock packages only) refuse the other kind
++before anything is written. `oos-update verify` says which kind a package is. The images already on the card are held
++to the same rule: an image in `recovery` the card cannot start is not kept as the rollback image, a rollback image of
++the other kind is not written back (by hand or by the start that rolls back), neither is selected by `arm` or persist
++mode, and the first install from the stock system counts one in `recovery` or the slot as damaged. `kexec-check`
++checks the image's kind before it loads the kernel, as does every install: a full-card package packed before targets
++named the way of starting carries `mho900-recovery` with a raw device tree.
++
+ ## Keys
+ 
+ - Community key: `keys/community-signing.key` is in the repository **on purpose**, and every build trusts it, so that
+diff --git a/fpgad/src/bin/oos-update.rs b/fpgad/src/bin/oos-update.rs
+index 4083eda7..5cad599a 100644
+--- a/fpgad/src/bin/oos-update.rs
++++ b/fpgad/src/bin/oos-update.rs
+@@ -39,10 +39,14 @@
+ //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
+ //!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
+ //! Anywhere:
+-//!   oos-update verify FILE.oosupd [--keys FILE]   signature and image check, no card access
++//!   oos-update verify FILE.oosupd [--keys FILE] [--backend stock-recovery|uboot]
++//!                                          signature and image check, no card access; says how the image is started
++//!                                          (--backend: refuses a package for the other way)
+ //!   oos-update keygen [--out FILE]         new signing key (default ~/.config/oos/update-signing.key, mode 0600),
+ //!                                          prints the public key line for oos/keys/update.pub
+-//!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] --out FILE.oosupd
++//!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] [--backend stock-recovery|uboot] --out FILE
++//!                                          --backend: how the image is started, which its target names (default
++//!                                          stock-recovery); a card of our own with U-Boot takes only uboot packages
+ //!
+ //! Common options: --card /dev/mmcblk0, --state /oos/update/state, --keys FILE (extra trusted keys: verify, and
+ //! install on a card file for tests; refused for the unit's card).
+@@ -196,6 +200,16 @@ fn need_data(a: &Args) {
+     }
+ }
+ 
++/// `--backend stock-recovery|uboot`, the stock loader without it.
++fn backend_arg(a: &Args) -> card::Backend {
++    match a.val("--backend") {
++        None => card::Backend::StockRecovery,
++        Some(n) => {
++            card::Backend::from_name(n).unwrap_or_else(|| die(&format!("--backend {}: stock-recovery or uboot", n)))
++        }
++    }
++}
++
+ fn read_file(p: &str) -> Vec<u8> {
+     std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {}", p, e)))
+ }
+@@ -208,14 +222,24 @@ fn main() {
+         "verify" => {
+             let f = a.rest.get(1).unwrap_or_else(|| die("verify FILE"));
+             let p = read_file(f);
+-            match pkg::verify(&p, &keys(&a, true)) {
++            let keys = keys(&a, true);
++            // without --backend: the way of starting the package names, of this family
++            let backend = match a.val("--backend") {
++                Some(_) => backend_arg(&a),
++                None => pkg::verify_header(&p, &keys)
++                    .ok()
++                    .and_then(|h| pkg::backend_of(&h.manifest.target))
++                    .unwrap_or(card::Backend::StockRecovery),
++            };
++            match pkg::verify(&p, &keys, backend) {
+                 Ok((h, img)) => {
+                     let m = &h.manifest;
+                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
+-                    match card::check_image(img) {
++                    match card::check_image(img).and_then(|i| backend.check_startable(img).map(|_| i)) {
+                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
+                         Err(e) => die(&format!("image: {}", e)),
+                     }
++                    out!("target {}: for an image started by {}", m.target, backend.describe());
+                 }
+                 Err(e) => die(&e),
+             }
+@@ -572,7 +596,9 @@ fn kexec_check(a: &Args) {
+     let f = a.rest.get(1).unwrap_or_else(|| die("kexec-check FILE.oosupd"));
+     let p = read_file(f);
+     let keys = update::trusted_keys();
+-    let (h, img) = pkg::verify(&p, &keys).unwrap_or_else(|e| die(&e));
++    // the image kind too, before anything is loaded: a package from before packages named their way of starting can
++    // carry the stock target with an image for U-Boot
++    let (h, img) = update::check_package(&p, &keys, card::Backend::of_board_file()).unwrap_or_else(|e| die(&e));
+     let (k, rd, dt) = kexec::parts(img).unwrap_or_else(|e| die(&e));
+     let key = keys.iter().find(|k| pkg::key_id(k) == h.manifest.key).unwrap_or_else(|| die("no key"));
+     let _lock = update::lock(&state_path(a)).unwrap_or_else(|e| die(&e));
+@@ -900,6 +926,8 @@ fn status(a: &Args) {
+     if let Ok(b) = std::fs::read_to_string("/etc/oos-build") {
+         out!("running      {}", b.trim());
+     }
++    let b = card::Backend::of_board_file();
++    out!("takes        packages for '{}' (started by {})", pkg::target(b), b.describe());
+     out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+ }
+ 
+@@ -1168,6 +1196,8 @@ fn pack(a: &Args) {
+     if info.len != img.len() {
+         die(&format!("image is {} bytes, its sections end at {}", img.len(), info.len));
+     }
++    let backend = backend_arg(a);
++    backend.check_startable(&img).unwrap_or_else(|e| die(&format!("image: {} (--backend {})", e, backend.name())));
+     let seed = load_seed(&a.val("--key").map(PathBuf::from).unwrap_or_else(default_key));
+     let pk = oos_hal::update::ed25519::public_key(&seed);
+     if !update::trusted_keys().contains(&pk) {
+@@ -1182,10 +1212,17 @@ fn pack(a: &Args) {
+     if kexec::staged::image_keys(&img).contains(&pk) {
+         extra.extend([kexec::staged::LINE, (kexec::staged::KEY, key_text.as_str())]);
+     }
+-    let p = pkg::build_with(&seed, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
+-    pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
++    let p = pkg::build_for(&seed, backend, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
++    pkg::verify(&p, &[pk], backend).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
+     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
+-    out!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
++    out!(
++        "{}: build {}, {} bytes, key {}, target {}",
++        out,
++        build,
++        p.len(),
++        hex(&pkg::key_id(&pk)),
++        pkg::target(backend)
++    );
+ }
+ 
+ #[cfg(test)]
+diff --git a/fpgad/tests/oos_update_backend.rs b/fpgad/tests/oos_update_backend.rs
+new file mode 100644
+index 00000000..61af1dad
+--- /dev/null
++++ b/fpgad/tests/oos_update_backend.rs
+@@ -0,0 +1,237 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! `oos-update` and the way an image is started (`card::Backend`): `pack --backend` names it in the package's target
++//! and refuses an image of the other kind, `verify` says what a package is for, and `install` and `gel-install` on a
++//! card file refuse a package for the other way before anything is written. The running image's board file is given
++//! by `OOS_BOARD_FILE`. `kexec-check` refuses a package whose image is of the other kind before it loads anything.
++
++use oos_hal::update::card::{Backend, BOOT_LBA, OOSDATA_LBA, PARM_LBA, RECOVERY_LBA, SECTOR};
++use oos_hal::update::hash::{sha1, sha256};
++use oos_hal::update::pkg;
++use std::io::{Read, Seek, SeekFrom, Write};
++use std::path::{Path, PathBuf};
++use std::process::{Command, Output};
++
++const KEY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../keys/community-signing.key");
++
++/// A boot image as boot/oos-bootimg.py builds it, with this `second` section.
++fn bootimg(tag: u8, second: &[u8]) -> Vec<u8> {
++    let page = 2048usize;
++    let mut kernel = vec![tag; 4096 + 512];
++    kernel[0x38..0x3c].copy_from_slice(b"ARM\x64");
++    let ramdisk = vec![tag ^ 0x55; 1000];
++    let mut h = vec![0u8; page];
++    h[..8].copy_from_slice(b"ANDROID!");
++    let put = |h: &mut Vec<u8>, at: usize, v: u32| h[at..at + 4].copy_from_slice(&v.to_le_bytes());
++    put(&mut h, 8, kernel.len() as u32);
++    put(&mut h, 12, 0x0028_0000);
++    put(&mut h, 16, ramdisk.len() as u32);
++    put(&mut h, 20, 0x04bf_0000);
++    put(&mut h, 24, second.len() as u32);
++    put(&mut h, 36, page as u32);
++    h[48..55].copy_from_slice(b"oos-cli");
++    let id = sha1(&[
++        &kernel,
++        &(kernel.len() as u32).to_le_bytes(),
++        &ramdisk,
++        &(ramdisk.len() as u32).to_le_bytes(),
++        second,
++        &(second.len() as u32).to_le_bytes(),
++        &h[32..576],
++    ]);
++    h[576..596].copy_from_slice(&id);
++    let mut out = h;
++    for s in [&kernel[..], &ramdisk[..], second] {
++        out.extend_from_slice(s);
++        out.resize(out.len().div_ceil(page) * page, 0);
++    }
++    out
++}
++
++/// `second` of an image for U-Boot (a raw device tree, its magic first) and of one for the stock loader.
++fn raw_tree() -> Vec<u8> {
++    let mut b = vec![0u8; 300];
++    b[..4].copy_from_slice(&[0xd0, 0x0d, 0xfe, 0xed]);
++    b
++}
++
++fn rsce() -> Vec<u8> {
++    let mut b = vec![0u8; 300];
++    b[..4].copy_from_slice(b"RSCE");
++    b
++}
++
++struct Dir(PathBuf);
++
++impl Dir {
++    fn new(name: &str) -> Dir {
++        let d = std::env::temp_dir().join(format!("oos-update-cli-{}-{}", name, std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        Dir(d)
++    }
++    fn file(&self, name: &str, b: &[u8]) -> PathBuf {
++        let p = self.0.join(name);
++        std::fs::write(&p, b).unwrap();
++        p
++    }
++    /// A sparse card file with the stock PARM text and `KRNL` in `boot`.
++    fn stock_card(&self) -> PathBuf {
++        let p = self.0.join("card");
++        let mut f = std::fs::File::create(&p).unwrap();
++        f.set_len((OOSDATA_LBA + 0x8000) * SECTOR).unwrap();
++        let parm = b"PARM\0\0\0\0CMDLINE:mtdparts=rk29xxnand:0x00002000@0x00006000(misc),0x00010000@0x0001C000(boot),0x00020000@0x0002C000(recovery),0x00038000@0x0004C000(backup)\n";
++        for (lba, b) in [(PARM_LBA, &parm[..]), (BOOT_LBA, b"KRNL\0\x10\0\0")] {
++            f.seek(SeekFrom::Start(lba * SECTOR)).unwrap();
++            f.write_all(b).unwrap();
++        }
++        p
++    }
++}
++
++impl Drop for Dir {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++fn oos_update(board_file: &Path, args: &[&str]) -> Output {
++    Command::new(env!("CARGO_BIN_EXE_oos-update")).args(args).env("OOS_BOARD_FILE", board_file).output().unwrap()
++}
++
++fn text(o: &Output) -> String {
++    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
++}
++
++/// SHA-256 of a whole card file, read in pieces.
++fn card_sum(p: &Path) -> [u8; 32] {
++    let mut f = std::fs::File::open(p).unwrap();
++    let mut s = oos_hal::update::hash::Sha256::new();
++    let mut b = vec![0u8; 1 << 20];
++    loop {
++        let n = f.read(&mut b).unwrap();
++        if n == 0 {
++            return s.finish();
++        }
++        s.update(&b[..n]);
++    }
++}
++
++fn pack(d: &Dir, board: &Path, img: &Path, out: &str, backend: Option<&str>) -> Output {
++    let out = d.0.join(out);
++    let mut a = vec!["pack", "--image", img.to_str().unwrap(), "--build", "20261128-120000 kernel 6.18", "--key", KEY];
++    a.extend(["--out", out.to_str().unwrap()]);
++    if let Some(b) = backend {
++        a.extend(["--backend", b]);
++    }
++    oos_update(board, &a)
++}
++
++#[test]
++fn pack_names_the_backend_and_refuses_an_image_of_the_other_kind() {
++    let d = Dir::new("pack");
++    let none = d.file("no-board", b"");
++    let uboot_img = d.file("uboot.img", &bootimg(1, &raw_tree()));
++    let stock_img = d.file("stock.img", &bootimg(2, &rsce()));
++
++    let o = pack(&d, &none, &uboot_img, "u.oosupd", Some("uboot"));
++    assert!(o.status.success(), "{}", text(&o));
++    let p = std::fs::read(d.0.join("u.oosupd")).unwrap();
++    assert!(p.starts_with(format!("OOS-UPDATE 1\ntarget {}\n", pkg::target(Backend::Uboot)).as_bytes()));
++    // without --backend: the stock loader, the target every package had before
++    let o = pack(&d, &none, &stock_img, "s.oosupd", None);
++    assert!(o.status.success(), "{}", text(&o));
++    let s = std::fs::read(d.0.join("s.oosupd")).unwrap();
++    assert!(s.starts_with(format!("OOS-UPDATE 1\ntarget {}\n", oos_hal::target::ACTIVE.update_target).as_bytes()));
++
++    // an image of the other kind
++    let o = pack(&d, &none, &stock_img, "x.oosupd", Some("uboot"));
++    assert!(!o.status.success() && text(&o).contains("U-Boot would not start it"), "{}", text(&o));
++    let o = pack(&d, &none, &uboot_img, "y.oosupd", None);
++    assert!(!o.status.success() && text(&o).contains("stock loader would not start it"), "{}", text(&o));
++    let o = pack(&d, &none, &uboot_img, "z.oosupd", Some("u-boot"));
++    assert!(!o.status.success() && text(&o).contains("stock-recovery or uboot"), "{}", text(&o));
++    assert!(!d.0.join("x.oosupd").exists() && !d.0.join("y.oosupd").exists());
++
++    // verify says what a package is for, and with --backend refuses the other
++    let u = d.0.join("u.oosupd");
++    let u = u.to_str().unwrap();
++    let o = oos_update(&none, &["verify", u]);
++    assert!(o.status.success() && text(&o).contains("started by U-Boot"), "{}", text(&o));
++    let o = oos_update(&none, &["verify", u, "--backend", "uboot"]);
++    assert!(o.status.success(), "{}", text(&o));
++    let o = oos_update(&none, &["verify", u, "--backend", "stock-recovery"]);
++    assert!(!o.status.success() && text(&o).contains(&pkg::target(Backend::Uboot)), "{}", text(&o));
++}
++
++#[test]
++fn install_and_first_install_refuse_the_other_backend() {
++    let d = Dir::new("install");
++    let none = d.file("no-board", b"");
++    let stock_board = d.file("stock-board", b"OOS_BOOT_BACKEND=stock-recovery\n");
++    let uboot_board = d.file("uboot-board", b"OOS_BOOT_BACKEND=uboot\n");
++    assert!(pack(&d, &none, &d.file("u.img", &bootimg(1, &raw_tree())), "u.oosupd", Some("uboot")).status.success());
++    assert!(pack(&d, &none, &d.file("s.img", &bootimg(2, &rsce())), "s.oosupd", None).status.success());
++    let (u, s) = (d.0.join("u.oosupd"), d.0.join("s.oosupd"));
++    let card = d.stock_card();
++    let state = d.0.join("oos/update/state");
++    let before = card_sum(&card);
++    let install = |board: &Path, p: &Path| {
++        let (p, c, st) = (p.to_str().unwrap(), card.to_str().unwrap(), state.to_str().unwrap());
++        oos_update(board, &["install", p, "--card", c, "--state", st, "--execute"])
++    };
++
++    // a package for U-Boot on the stock card, and a stock package on a card of our own
++    let o = install(&stock_board, &u);
++    assert!(!o.status.success() && text(&o).contains("started by U-Boot"), "{}", text(&o));
++    let o = install(&uboot_board, &s);
++    assert!(!o.status.success() && text(&o).contains("started by the stock loader"), "{}", text(&o));
++    // the first install from the stock system takes no package for U-Boot
++    let save = d.0.join("save");
++    let (c, sv) = (card.to_str().unwrap(), save.to_str().unwrap());
++    let o =
++        oos_update(&none, &["gel-install", u.to_str().unwrap(), "--card", c, "--save", sv, "--any-model", "--execute"]);
++    assert!(!o.status.success() && text(&o).contains("not from the stock system"), "{}", text(&o));
++    assert!(!save.exists(), "no rescue set either");
++    assert_eq!(card_sum(&card), before, "nothing written");
++    assert!(!state.exists(), "no update state");
++
++    // the matching one installs
++    let o = install(&stock_board, &s);
++    assert!(o.status.success() && text(&o).contains("recovery written and read back"), "{}", text(&o));
++    let mut f = std::fs::File::open(&card).unwrap();
++    f.seek(SeekFrom::Start(RECOVERY_LBA * SECTOR)).unwrap();
++    let img = bootimg(2, &rsce());
++    let mut b = vec![0u8; img.len()];
++    f.read_exact(&mut b).unwrap();
++    assert_eq!(sha256(&b), sha256(&img));
++}
++
++/// `kexec-check` loads a package's kernel: it checks the image's kind first. A package from before packages named their
++/// way of starting carries the stock target with a full card's image (a raw device tree); it is refused before
++/// anything is loaded, and on a card of our own by its target.
++#[cfg(target_os = "linux")]
++#[test]
++fn kexec_check_refuses_a_legacy_full_card_package() {
++    let d = Dir::new("kexec-check");
++    let none = d.file("no-board", b"");
++    let uboot_board = d.file("uboot-board", b"OOS_BOOT_BACKEND=uboot\n");
++    let seed: [u8; 32] = std::fs::read_to_string(KEY)
++        .unwrap()
++        .lines()
++        .find(|l| !l.starts_with('#') && !l.trim().is_empty())
++        .and_then(|l| oos_hal::update::hash::unhex(l.trim()))
++        .and_then(|b| b.try_into().ok())
++        .unwrap();
++    let legacy = pkg::build(&seed, "20261127-120000 kernel 6.18", "6.18", &bootimg(1, &raw_tree())).unwrap();
++    assert!(legacy.starts_with(format!("OOS-UPDATE 1\ntarget {}\n", pkg::target(Backend::StockRecovery)).as_bytes()));
++    let p = d.file("legacy.oosupd", &legacy);
++    let p = p.to_str().unwrap();
++    let o = oos_update(&none, &["kexec-check", p]);
++    assert!(!o.status.success() && text(&o).contains("stock loader would not start it"), "{}", text(&o));
++    assert!(!text(&o).contains("loaded"), "{}", text(&o));
++    let o = oos_update(&uboot_board, &["kexec-check", p]);
++    let takes = format!("takes '{}'", pkg::target(Backend::Uboot));
++    assert!(!o.status.success() && text(&o).contains(&takes), "{}", text(&o));
++}
+diff --git a/hal/src/update/card.rs b/hal/src/update/card.rs
+index 722c43b7..20757fdb 100644
+--- a/hal/src/update/card.rs
++++ b/hal/src/update/card.rs
+@@ -112,6 +112,55 @@ impl Backend {
+             Backend::StockRecovery
+         }
+     }
++
++    pub const ALL: [Backend; 2] = [Backend::StockRecovery, Backend::Uboot];
++
++    /// As the board file names it (`OOS_BOOT_BACKEND`), also `oos-update pack --backend`.
++    pub fn name(self) -> &'static str {
++        match self {
++            Backend::StockRecovery => "stock-recovery",
++            Backend::Uboot => "uboot",
++        }
++    }
++
++    pub fn from_name(name: &str) -> Option<Backend> {
++        Backend::ALL.into_iter().find(|b| b.name() == name)
++    }
++
++    /// For messages.
++    pub fn describe(self) -> &'static str {
++        match self {
++            Backend::StockRecovery => "the stock loader (recovery of the stock card)",
++            Backend::Uboot => "U-Boot (a card of our own)",
++        }
++    }
++
++    /// What an update package for an image of the family `t` started this way names as its target. The stock loader
++    /// keeps the family's target (`Target::update_target`, `<family>-recovery`), the one every package had before;
++    /// U-Boot has `<family>-uboot`. An image of one does not start from the other (`check_startable`), so a package
++    /// for one is refused on the other before anything is written.
++    pub fn update_target(self, t: &crate::target::Target) -> String {
++        match self {
++            Backend::StockRecovery => t.update_target.to_string(),
++            Backend::Uboot => {
++                format!("{}-uboot", t.update_target.strip_suffix("-recovery").unwrap_or(t.update_target))
++            }
++        }
++    }
++
++    /// The image is one this way of starting takes, by its device tree section (`second`, `fdt::tree_of`): U-Boot takes
++    /// a raw device tree only, the stock loader reads an RSCE container and would not find a raw tree. A check of the
++    /// image beside the package's target, which says the same: a package that names the wrong target is refused too.
++    /// A `second` that is neither is left to the stock loader, as before.
++    pub fn check_startable(self, img: &[u8]) -> Result<(), String> {
++        let (_, _, second) = super::kexec::parts(img)?;
++        let raw = second.get(..4) == Some(&[0xd0, 0x0d, 0xfe, 0xed]);
++        match self {
++            Backend::StockRecovery if raw => Err("the image carries its device tree raw, as an image for U-Boot (a card of our own) does: the stock loader would not start it".into()),
++            Backend::Uboot if !raw => Err("the image's device tree is not raw in its `second` section (an image for the stock loader?): U-Boot would not start it".into()),
++            _ => Ok(()),
++        }
++    }
+ }
+ 
+ /// The GPT partitions of a card of our own, and the regions they must cover.
+@@ -242,6 +291,14 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
+     Ok(info)
+ }
+ 
++/// `check_image`, and the image is one `backend` starts (`Backend::check_startable`): what an image on the card must
++/// pass before it is kept as the rollback image, written back or selected.
++pub fn check_image_for(b: &[u8], backend: Backend) -> Result<ImageInfo, String> {
++    let info = check_image(b)?;
++    backend.check_startable(b)?;
++    Ok(info)
++}
++
+ /// The card (or, in tests, a file laid out like it).
+ pub struct Card {
+     f: File,
+diff --git a/hal/src/update/first.rs b/hal/src/update/first.rs
+index b55579b3..65c1ab88 100644
+--- a/hal/src/update/first.rs
++++ b/hal/src/update/first.rs
+@@ -18,9 +18,11 @@
+ //! `recovery` holds when that is an image the loader takes and not older than the stick's build (the builds are read
+ //! from the images' initramfs, `inflate::image_build`): a newer build installed over the network since stays, an older
+ //! one is updated. `reinstall` (`oos-reinstall.txt` on the stick) writes the stick's build in any case. A damaged OOS image in `recovery` (an update
+-//! cut by a power loss) is replaced by the rollback image when that one is whole, else by the stick's build.
++//! cut by a power loss) is replaced by the rollback image when that one is whole, else by the stick's build. An image
++//! the stock loader does not start (one for a card of our own, `card::Backend::check_startable`) counts as damaged, in
++//! `recovery` and in the slot alike.
+ 
+-use super::card::{check_image, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
++use super::card::{check_image, check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
+ use super::hash::{hex, Sha256};
+ use super::pkg;
+ use std::borrow::Cow;
+@@ -198,6 +200,36 @@ fn save_set(card: &mut Card, dir: &Path, serial: Option<&str>, log: &mut dyn FnM
+     Ok(())
+ }
+ 
++const BAD_RECOVERY_SLOT: &str =
++    "recovery holds a damaged OOS image or one the stock loader does not start: the rollback image goes back there";
++const BAD_RECOVERY_STICK: &str =
++    "recovery holds a damaged OOS image or one the stock loader does not start: the stick's build goes here";
++
++/// The package and its image for the stock card, before anything is written: the stock system starts from the stock
++/// card, so a card opened for U-Boot and a package for a card of our own are refused, and the image must be one the
++/// stock loader starts.
++fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Result<(pkg::Header, &'a [u8]), String> {
++    if card.backend != Backend::StockRecovery {
++        return Err(format!(
++            "the first install is for the stock card, started by {}: nothing written",
++            Backend::StockRecovery.describe()
++        ));
++    }
++    let (h, img) = pkg::verify(package, keys, Backend::StockRecovery).map_err(|e| {
++        let target = pkg::verify_header(package, keys).map(|h| h.manifest.target).unwrap_or_default();
++        match pkg::backend_of(&target) {
++            Some(Backend::Uboot) => format!(
++                "{}. A card of our own is written whole from a computer, not from the stock system: nothing written",
++                e
++            ),
++            _ => e,
++        }
++    })?;
++    check_image(img)?;
++    Backend::StockRecovery.check_startable(img)?;
++    Ok((h, img))
++}
++
+ /// See the module text. `save` is the rescue directory on the stick; `opt.execute` false stops before the card is written.
+ pub fn first_install(
+     card: &mut Card,
+@@ -209,8 +241,7 @@ pub fn first_install(
+     log: &mut dyn FnMut(&str),
+ ) -> Result<(), String> {
+     log(&format!("model {}", check_model(vendor, opt.any_model)?));
+-    let (h, img) = pkg::verify(package, keys)?;
+-    check_image(img)?;
++    let (h, img) = verify_for_stock(card, package, keys)?;
+     log(&format!("package ok: build {}", h.manifest.build));
+     card.check_layout()?;
+     log("partition table: stock layout");
+@@ -265,7 +296,10 @@ pub fn first_install(
+         if let (Some(c), false) = (&older, opt.reinstall) {
+             log(&format!("recovery holds build {}, the stick has the newer {}", c, stamp(&stick_build)));
+         }
+-        match valid.as_ref().map(|(b, _)| check_image(b)) {
++        // an image is kept or written back only when the stock loader starts it: one for a card of our own (a raw
++        // device tree, written there by an install before packages named their way of starting) counts as damaged
++        let stock = Backend::StockRecovery;
++        match valid.as_ref().map(|(b, _)| check_image_for(b, stock)) {
+             Some(Ok(_)) if older.is_some() && !opt.reinstall => {
+                 Some((Cow::Borrowed(img), "recovery: the stick's newer build goes here"))
+             }
+@@ -279,22 +313,26 @@ pub fn first_install(
+                 None
+             }
+             Some(Ok(_)) => Some((Cow::Borrowed(img), "recovery: the stick's build goes here (oos-reinstall.txt)")),
+-            _ => match card.header(Region::Slot).map_err(io)? {
+-                Some(h) => {
+-                    let (b, _) = card.read_image(Region::Slot, h.len).map_err(io)?;
+-                    match check_image(&b) {
+-                        Ok(_) if !opt.reinstall => Some((
+-                            Cow::Owned(b),
+-                            "recovery holds a damaged OOS image: the rollback image goes back there",
+-                        )),
+-                        _ => Some((
+-                            Cow::Borrowed(img),
+-                            "recovery holds a damaged OOS image: the stick's build goes here",
+-                        )),
++            bad => {
++                if let Some(Err(e)) = &bad {
++                    log(&format!("recovery: {}", e));
++                }
++                match card.header(Region::Slot).map_err(io)? {
++                    Some(h) => {
++                        let (b, _) = card.read_image(Region::Slot, h.len).map_err(io)?;
++                        match check_image_for(&b, stock) {
++                            Ok(_) if !opt.reinstall => Some((Cow::Owned(b), BAD_RECOVERY_SLOT)),
++                            checked => {
++                                if let Err(e) = checked {
++                                    log(&format!("rollback slot: {}: not written back", e));
++                                }
++                                Some((Cow::Borrowed(img), BAD_RECOVERY_STICK))
++                            }
++                        }
+                     }
++                    None => Some((Cow::Borrowed(img), BAD_RECOVERY_STICK)),
+                 }
+-                None => Some((Cow::Borrowed(img), "recovery holds a damaged OOS image: the stick's build goes here")),
+-            },
++            }
+         }
+     } else {
+         Some((Cow::Borrowed(img), "recovery: the image goes here"))
+diff --git a/hal/src/update/hostile_tests.rs b/hal/src/update/hostile_tests.rs
+index 6547325a..1d630f7f 100644
+--- a/hal/src/update/hostile_tests.rs
++++ b/hal/src/update/hostile_tests.rs
+@@ -20,8 +20,12 @@ fn hostile_update_packages() {
+     let with_line =
+         pkg::build_with(&SEED, "20261105-170000 two", "6.12.115+", &bootimg(2), &[("trial", "kexec")]).unwrap();
+     let files = [package(1, "20261105-165012"), with_line];
+-    let signed: Vec<(pkg::Manifest, Vec<u8>)> =
+-        files.iter().map(|f| pkg::verify(f, &[pk()]).map(|(h, img)| (h.manifest, img.to_vec())).unwrap()).collect();
++    let signed: Vec<(pkg::Manifest, Vec<u8>)> = files
++        .iter()
++        .map(|f| {
++            pkg::verify(f, &[pk()], card::Backend::StockRecovery).map(|(h, img)| (h.manifest, img.to_vec())).unwrap()
++        })
++        .collect();
+     let seeds: Vec<&[u8]> = files.iter().map(|f| f.as_slice()).collect();
+     run("update::pkg::verify", &seeds, 8, |b| {
+         if let Ok(h) = pkg::verify_header(b, &[pk()]) {
+@@ -29,7 +33,7 @@ fn hostile_update_packages() {
+                 return Err(format!("took a header that was never signed: {:?}", h.manifest));
+             }
+         }
+-        match pkg::verify(b, &[pk()]) {
++        match pkg::verify(b, &[pk()], card::Backend::StockRecovery) {
+             Ok((h, img)) if !signed.iter().any(|s| s.0 == h.manifest && s.1 == img) => {
+                 Err(format!("took a package of build {:?} that was never signed", h.manifest.build))
+             }
+diff --git a/hal/src/update/kexec/staged.rs b/hal/src/update/kexec/staged.rs
+index f4cfb0e6..5713f7e9 100644
+--- a/hal/src/update/kexec/staged.rs
++++ b/hal/src/update/kexec/staged.rs
+@@ -3,7 +3,8 @@
+ 
+ //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
+ 
+-use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked};
++use crate::update::card::{check_image_for, Region};
++use crate::update::{check_image, hash, install_locked, io, lock, pkg, rollback_locked};
+ use crate::update::{Card, Entry, InstallOpt, Report, State};
+ use std::path::Path;
+ 
+@@ -56,7 +57,7 @@ pub(in crate::update) fn check_recovery(card: &mut Card, st: &State, candidate:
+         .map_err(io("reading recovery"))?
+         .ok_or("staging needs a valid image in recovery to keep for rollback")?;
+     let (image, sha) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
+-    check_image(&image)?;
++    check_image_for(&image, card.backend)?;
+     if sha == *candidate {
+         return Err("staging needs a different image in recovery to keep for rollback".into());
+     }
+@@ -95,7 +96,7 @@ fn package(card: &mut Card, header: &[u8], running: &str, keys: &[[u8; 32]]) ->
+     let h = pkg::verify_header(header, keys)?;
+     let m = &h.manifest;
+     if h.data_offset != header.len()
+-        || m.target != pkg::TARGET
++        || m.target != pkg::target(card.backend)
+         || m.build != running.trim()
+         || running.trim().is_empty()
+     {
+@@ -132,7 +133,7 @@ pub fn install(
+ ) -> Result<Report, String> {
+     let _lock = if opt.execute { Some(lock(path)?) } else { None };
+     let package = package(card, header, running, keys)?;
+-    let (h, _) = pkg::verify(&package, keys)?;
++    let (h, _) = pkg::verify(&package, keys, card.backend)?;
+     let st = State::load(path).map_err(io("reading the update state"))?;
+     check_recovery(card, &st, &h.manifest.sha256)?;
+     install_locked(card, path, &package, keys, opt)
+diff --git a/hal/src/update/mod.rs b/hal/src/update/mod.rs
+index 9fee0a3e..b3f65e67 100644
+--- a/hal/src/update/mod.rs
++++ b/hal/src/update/mod.rs
+@@ -33,7 +33,7 @@ pub mod output;
+ pub mod pkg;
+ 
+ pub use card::Card;
+-use card::{check_image, Region};
++use card::{check_image, check_image_for, Region};
+ use hash::{hex, unhex};
+ use std::path::Path;
+ 
+@@ -244,6 +244,19 @@ pub fn running_build() -> Option<String> {
+     std::fs::read_to_string("/etc/oos-build").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+ }
+ 
++/// A package for an image started by `backend`, and that image: `pkg::verify`, `check_image` and
++/// `Backend::check_startable`, nothing on the card looked at. Also refuses a package from before packages named their
++/// way of starting: one for a card of our own carries the stock target with a raw device tree.
++pub fn check_package<'a>(
++    package: &'a [u8],
++    keys: &[[u8; 32]],
++    backend: card::Backend,
++) -> Result<(pkg::Header, &'a [u8]), String> {
++    let (h, img) = pkg::verify(package, keys, backend)?;
++    check_image_for(img, backend)?;
++    Ok((h, img))
++}
++
+ /// Verify `package`, keep the image in `recovery` as the rollback image (when it is a confirmed or hand-installed
+ /// one), write the new image, read it back, mark it on trial and arm OOS for the next power-on.
+ pub fn install(
+@@ -265,7 +278,8 @@ fn install_locked(
+     opt: &InstallOpt,
+ ) -> Result<Report, String> {
+     let mut r = Report::default();
+-    let (h, img) = pkg::verify(package, keys)?;
++    // a package for the other way of starting is refused here, before anything is written: its image would not start
++    let (h, img) = pkg::verify(package, keys, card.backend)?;
+     let m = &h.manifest;
+     r.say(format!(
+         "package: build {}, kernel {}, {} bytes, signature ok (key {})",
+@@ -278,6 +292,7 @@ fn install_locked(
+     if info.len != img.len() {
+         return Err(format!("image is {} bytes, its sections end at {}", img.len(), info.len));
+     }
++    card.backend.check_startable(img)?;
+     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
+     card.check_layout()?;
+     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
+@@ -308,9 +323,9 @@ fn install_locked(
+             }
+             // the same image again: never copied into the slot (that would replace the last good one)
+         } else {
+-            match check_image(&b) {
++            match check_image_for(&b, card.backend) {
+                 Ok(_) => cur_img = Some((b, sha)),
+-                Err(e) => r.say(format!("recovery holds a damaged image ({}): not kept", e)),
++                Err(e) => r.say(format!("recovery holds an image this card cannot start ({}): not kept", e)),
+             }
+         }
+     } else {
+@@ -449,7 +464,7 @@ pub fn kexec_stage(
+     }
+     // (the dry run's own last line says nothing was written: true, but the kexec start follows)
+     r.lines.pop();
+-    let (h, img) = pkg::verify(package, keys)?;
++    let (h, img) = pkg::verify(package, keys, card.backend)?;
+     let m = &h.manifest;
+     if !kexec::announced(m) {
+         return Err(format!("build {} does not finish a kexec start (its package has no 'trial kexec' line): install it with --no-kexec", short(&m.build)));
+@@ -646,7 +661,8 @@ fn rollback_locked(
+             short(&prev.build)
+         ));
+     }
+-    check_image(&b)?;
++    check_image_for(&b, card.backend)
++        .map_err(|e| format!("the rollback slot holds build {}, but {}: nothing written", short(&prev.build), e))?;
+     // the card decides, not the state: a cut write may have left something else there
+     let (_, in_recovery) = card.read_image(Region::Recovery, prev.len as usize).map_err(io("reading recovery"))?;
+     if in_recovery == prev.sha256 {
+@@ -692,7 +708,7 @@ pub fn arm_checked(card: &mut Card, state_path: &Path) -> Result<bool, String> {
+     }
+     let h = card.header(Region::Recovery).map_err(io("reading recovery"))?.ok_or("no image in recovery: not armed")?;
+     let (b, _) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
+-    check_image(&b)?;
++    check_image_for(&b, card.backend).map_err(|e| format!("recovery: {}: not armed", e))?;
+     card.arm_oos()
+ }
+ 
+@@ -703,7 +719,7 @@ pub fn arm_by_hand(card: &mut Card, state_path: &Path) -> Result<bool, String> {
+     let _l = lock(state_path)?;
+     let h = card.header(Region::Recovery).map_err(io("reading recovery"))?.ok_or("no image in recovery: not armed")?;
+     let (b, _) = card.read_image(Region::Recovery, h.len).map_err(io("reading recovery"))?;
+-    check_image(&b).map_err(|e| format!("recovery: {}: not armed", e))?;
++    check_image_for(&b, card.backend).map_err(|e| format!("recovery: {}: not armed", e))?;
+     card.arm_oos()
+ }
+ 
+diff --git a/hal/src/update/pkg.rs b/hal/src/update/pkg.rs
+index 28ee8cb0..78510af4 100644
+--- a/hal/src/update/pkg.rs
++++ b/hal/src/update/pkg.rs
+@@ -19,12 +19,16 @@
+ //! Readable with `head -9`. The signature covers the header up to and including the newline before `sig`, and the
+ //! header names the image's SHA-256, so it covers the image too. The line order is fixed (the parsed header must
+ //! print back to exactly the signed bytes); later versions can add `name value` lines between `sha256` and `key`.
++//!
++//! The target names the board family and how its image is started (`card::Backend::update_target`): `dho900-recovery`
++//! and `mho900-recovery` for `recovery` of the stock card, which the stock loader starts; `mho900-uboot` for a card of
++//! our own with U-Boot. A package is installed only by an image of its family started the same way.
+ 
++use super::card::Backend;
+ use super::ed25519;
+ use super::hash::{hex, sha256, unhex, Sha256};
+ 
+ pub const MAGIC: &str = "OOS-UPDATE 1";
+-pub const TARGET: &str = crate::target::ACTIVE.update_target;
+ /// Longest header accepted.
+ pub const MAX_HEADER: usize = 4096;
+ 
+@@ -41,6 +45,16 @@ pub struct Manifest {
+     pub extra: Vec<(String, String)>,
+ }
+ 
++/// What a package for this family names as its target when its image is started by `backend`.
++pub fn target(backend: Backend) -> String {
++    backend.update_target(&crate::target::ACTIVE)
++}
++
++/// The way of starting a package's target names, for this family; None for a target of another family.
++pub fn backend_of(t: &str) -> Option<Backend> {
++    Backend::ALL.into_iter().find(|b| target(*b) == t)
++}
++
+ impl Manifest {
+     /// The signed part of the header.
+     pub fn signed_text(&self) -> String {
+@@ -74,7 +88,7 @@ pub fn key_id(pk: &[u8; 32]) -> [u8; 8] {
+     id
+ }
+ 
+-/// Header + image, signed with `seed`.
++/// Header + image for the stock loader, signed with `seed`.
+ pub fn build(seed: &[u8; 32], build: &str, kernel: &str, image: &[u8]) -> Result<Vec<u8>, String> {
+     build_with(seed, build, kernel, image, &[])
+ }
+@@ -86,6 +100,18 @@ pub fn build_with(
+     kernel: &str,
+     image: &[u8],
+     extra: &[(&str, &str)],
++) -> Result<Vec<u8>, String> {
++    build_for(seed, Backend::StockRecovery, build, kernel, image, extra)
++}
++
++/// `build_with` for an image started by `backend` (its target, `target`).
++pub fn build_for(
++    seed: &[u8; 32],
++    backend: Backend,
++    build: &str,
++    kernel: &str,
++    image: &[u8],
++    extra: &[(&str, &str)],
+ ) -> Result<Vec<u8>, String> {
+     for (n, v) in [("build", build), ("kernel", kernel)] {
+         if v.is_empty() || v.contains('\n') {
+@@ -100,7 +126,7 @@ pub fn build_with(
+     }
+     let pk = ed25519::public_key(seed);
+     let m = Manifest {
+-        target: TARGET.into(),
++        target: target(backend),
+         build: build.into(),
+         kernel: kernel.into(),
+         size: image.len() as u64,
+@@ -201,13 +227,12 @@ fn key_list(keys: &[[u8; 32]]) -> String {
+     keys.iter().map(|k| hex(&key_id(k))).collect::<Vec<_>>().join(", ")
+ }
+ 
+-/// Full check of a package in memory: signature, target, size and SHA-256 of the image. Returns the header and the image.
+-pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8]), String> {
++/// Full check of a package in memory: signature, target (this family, its image started by `backend`), size and
++/// SHA-256 of the image. Returns the header and the image.
++pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]], backend: Backend) -> Result<(Header, &'a [u8]), String> {
+     let h = verify_header(pkg, keys)?;
+     let m = &h.manifest;
+-    if m.target != TARGET {
+-        return Err(format!("package is for '{}', this unit takes '{}'", m.target, TARGET));
+-    }
++    check_target(m, backend)?;
+     let img = &pkg[h.data_offset..];
+     if img.len() as u64 != m.size {
+         return Err(format!("image is {} bytes, the header says {} (truncated download?)", img.len(), m.size));
+@@ -222,6 +247,24 @@ pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8])
+     Ok((h, img))
+ }
+ 
++/// The package names this family and `backend` as its target.
++pub fn check_target(m: &Manifest, backend: Backend) -> Result<(), String> {
++    let want = target(backend);
++    if m.target == want {
++        return Ok(());
++    }
++    Err(match backend_of(&m.target) {
++        Some(b) => format!(
++            "package is for '{}', an image started by {}; this image is started by {} and takes '{}'",
++            m.target,
++            b.describe(),
++            backend.describe(),
++            want
++        ),
++        None => format!("package is for '{}', this unit takes '{}'", m.target, want),
++    })
++}
++
+ /// Public keys from text: one 64-digit hex key per line, `#` starts a comment.
+ pub fn parse_keys(text: &str) -> Vec<[u8; 32]> {
+     text.lines()
+@@ -236,6 +279,7 @@ mod tests {
+     use super::*;
+ 
+     const SEED: [u8; 32] = [42; 32];
++    const STOCK: Backend = Backend::StockRecovery;
+ 
+     #[test]
+     #[cfg(oos_board = "dho")]
+@@ -243,7 +287,7 @@ mod tests {
+         let img: Vec<u8> = (0..5000u32).map(|i| (i * 13) as u8).collect();
+         let pk = ed25519::public_key(&SEED);
+         let pkg = build(&SEED, "20261105-170000 kernel 6.12.115+", "6.12.115+", &img).unwrap();
+-        let (h, data) = verify(&pkg, &[pk]).unwrap();
++        let (h, data) = verify(&pkg, &[pk], STOCK).unwrap();
+         assert_eq!(data, &img[..]);
+         assert_eq!(h.manifest.build_key(), "20261105-170000");
+         assert_eq!(h.manifest.size, 5000);
+@@ -253,42 +297,74 @@ mod tests {
+ 
+         // unknown key
+         let other = ed25519::public_key(&[1; 32]);
+-        assert!(verify(&pkg, &[other]).unwrap_err().contains("unknown key"));
++        assert!(verify(&pkg, &[other], STOCK).unwrap_err().contains("unknown key"));
+         // changed header byte (build id)
+         let mut p2 = pkg.clone();
+         let at = p2.windows(8).position(|w| w == b"20261105").unwrap();
+         p2[at + 7] = b'9';
+-        assert!(verify(&p2, &[pk]).unwrap_err().contains("SIGNATURE INVALID"));
++        assert!(verify(&p2, &[pk], STOCK).unwrap_err().contains("SIGNATURE INVALID"));
+         // changed image byte
+         let mut p3 = pkg.clone();
+         let n = p3.len();
+         p3[n - 10] ^= 1;
+-        assert!(verify(&p3, &[pk]).unwrap_err().contains("SHA-256 MISMATCH"));
++        assert!(verify(&p3, &[pk], STOCK).unwrap_err().contains("SHA-256 MISMATCH"));
+         // truncated
+-        assert!(verify(&pkg[..pkg.len() - 1], &[pk]).unwrap_err().contains("truncated"));
++        assert!(verify(&pkg[..pkg.len() - 1], &[pk], STOCK).unwrap_err().contains("truncated"));
+         // a line added after the signature is not accepted as part of the header
+         let text_end = h.data_offset - 1;
+         let mut p4 = pkg[..text_end].to_vec();
+         p4.extend_from_slice(b"target other\n\n");
+         p4.extend_from_slice(&img);
+-        assert!(verify(&p4, &[pk]).is_err());
++        assert!(verify(&p4, &[pk], STOCK).is_err());
+         // not a package at all
+-        assert!(verify(b"ANDROID!....", &[pk]).is_err());
++        assert!(verify(b"ANDROID!....", &[pk], STOCK).is_err());
+     }
+ 
+     #[test]
+     fn extra_lines_are_signed_and_kept() {
+         let pk = ed25519::public_key(&SEED);
+         let pkg = build_with(&SEED, "20261108-080000", "6.12.115+", b"image", &[("trial", "kexec")]).unwrap();
+-        let (h, _) = verify(&pkg, &[pk]).unwrap();
++        let (h, _) = verify(&pkg, &[pk], STOCK).unwrap();
+         assert_eq!(h.manifest.extra, vec![("trial".to_string(), "kexec".to_string())]);
+         let mut p2 = pkg.clone();
+         let at = p2.windows(5).position(|w| w == b"kexec").unwrap();
+         p2[at] = b'K';
+-        assert!(verify(&p2, &[pk]).unwrap_err().contains("SIGNATURE INVALID"));
++        assert!(verify(&p2, &[pk], STOCK).unwrap_err().contains("SIGNATURE INVALID"));
+         assert!(build_with(&SEED, "b", "k", b"i", &[("size", "1")]).is_err());
+     }
+ 
++    /// The stock loader keeps the family's target, the one every package had before; U-Boot has a target of its own.
++    /// Every family and way of starting has its own target.
++    #[test]
++    fn the_target_names_family_and_backend() {
++        use crate::target::FAMILIES;
++        assert_eq!(target(STOCK), crate::target::ACTIVE.update_target);
++        let mut all: Vec<String> = FAMILIES.iter().flat_map(|t| Backend::ALL.map(|b| b.update_target(t))).collect();
++        assert_eq!(all[..4], ["dho900-recovery", "dho900-uboot", "mho900-recovery", "mho900-uboot"]);
++        all.sort_unstable();
++        all.dedup();
++        assert_eq!(all.len(), FAMILIES.len() * Backend::ALL.len());
++        for b in Backend::ALL {
++            assert_eq!(backend_of(&target(b)), Some(b));
++            assert_eq!(Backend::from_name(b.name()), Some(b));
++        }
++        assert_eq!(backend_of("other-recovery"), None);
++    }
++
++    /// A package for one way of starting is refused by the other, and says what it is for.
++    #[test]
++    fn a_package_is_refused_by_the_other_backend() {
++        let pk = ed25519::public_key(&SEED);
++        let uboot = build_for(&SEED, Backend::Uboot, "20261108-080000", "k", b"image", &[]).unwrap();
++        let stock = build(&SEED, "20261108-080000", "k", b"image").unwrap();
++        assert!(verify(&uboot, &[pk], Backend::Uboot).is_ok());
++        assert!(verify(&stock, &[pk], STOCK).is_ok());
++        let e = verify(&uboot, &[pk], STOCK).unwrap_err();
++        assert!(e.contains("started by U-Boot") && e.contains(&target(Backend::Uboot)), "{}", e);
++        let e = verify(&stock, &[pk], Backend::Uboot).unwrap_err();
++        assert!(e.contains("started by the stock loader") && e.contains(&target(STOCK)), "{}", e);
++    }
++
+     #[test]
+     fn key_file() {
+         let pk = ed25519::public_key(&SEED);
+diff --git a/hal/src/update/tests.rs b/hal/src/update/tests.rs
+index 1b3eed6a..b0cc5eab 100644
+--- a/hal/src/update/tests.rs
++++ b/hal/src/update/tests.rs
+@@ -656,6 +656,42 @@ fn the_stick_again_repairs_a_damaged_recovery_from_the_slot() {
+     fk.card().disarm_oos().unwrap();
+     run(&fk, &package(2, "20260102-000000 kernel x"), &opt(true)).unwrap();
+     assert_eq!(fk.card().read(RECOVERY_LBA, bootimg(2).len()).unwrap(), bootimg(2));
++    // a whole image in the slot that the stock loader does not start (a raw device tree, for a card of our own) is not
++    // written back: the stick's build goes there
++    let fk = stock_card("first-repair-raw-slot");
++    run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
++    fk.poke(SLOT_LBA, &uboot_img(3));
++    fk.poke(RECOVERY_LBA, &half);
++    fk.card().disarm_oos().unwrap();
++    let l = run(&fk, &package(2, "20260102-000000 kernel x"), &opt(true)).unwrap();
++    assert!(l.iter().any(|x| x.contains("rollback slot") && x.contains("stock loader would not start it")), "{:?}", l);
++    assert!(l.iter().any(|x| x.contains("the stick's build goes here")), "{:?}", l);
++    assert_eq!(fk.card().read(RECOVERY_LBA, bootimg(2).len()).unwrap(), bootimg(2));
++    assert_eq!(fk.card().read(SLOT_LBA, uboot_img(3).len()).unwrap(), uboot_img(3), "the slot is left alone");
++    assert_eq!(&fk.card().boot_magic().unwrap(), b"OOSK");
++}
++
++/// An image in `recovery` the stock loader does not start (a raw device tree: a full-card image an install put there
++/// before packages named their way of starting) is neither kept nor selected by the stick: the rollback image goes back
++/// when the stock loader starts it, else the stick's build.
++#[test]
++fn the_stick_does_not_keep_an_image_the_stock_loader_does_not_start() {
++    for (name, slot) in [("first-raw-primary", None), ("first-raw-primary-slot", Some(bootimg(3)))] {
++        let fk = stock_card(name);
++        run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
++        // whole and with the loader's id, with no build to compare: before, it was kept and selected
++        fk.poke(RECOVERY_LBA, &uboot_img(4));
++        if let Some(s) = &slot {
++            fk.poke(SLOT_LBA, s);
++        }
++        fk.card().disarm_oos().unwrap();
++        let l = run(&fk, &package(1, "20260101-000000 kernel x"), &opt(true)).unwrap();
++        assert!(!l.iter().any(|x| x.contains("kept, only selected")), "{:?}", l);
++        assert!(l.iter().any(|x| x.contains("recovery: ") && x.contains("stock loader would not start it")), "{:?}", l);
++        let want = slot.unwrap_or_else(|| bootimg(1));
++        assert_eq!(fk.card().read(RECOVERY_LBA, want.len()).unwrap(), want, "{}", name);
++        assert_eq!(&fk.card().boot_magic().unwrap(), b"OOSK");
++    }
+ }
+ 
+ #[test]
+@@ -1336,4 +1372,218 @@ fn the_stock_card_is_not_a_card_of_our_own() {
+     assert!(fk.card().check_layout().is_err());
+ }
+ 
++// ---- the way of starting a package is for (`Backend`, `pkg::target`)
++
++/// An image for U-Boot: its device tree raw in `second`.
++fn uboot_img(tag: u8) -> Vec<u8> {
++    let mut t = dtb(&[("model", b"oos\0")], vec![]);
++    t.resize(t.len().div_ceil(4) * 4, 0);
++    bootimg_second(tag, t)
++}
++
++fn uboot_package(build: &str, img: &[u8]) -> Vec<u8> {
++    pkg::build_for(&SEED, Backend::Uboot, build, "6.12.115+", img, &[kexec::LINE]).unwrap()
++}
++
++/// A card of our own holding image `tag` in `oos-image`.
++fn uboot_card(name: &str) -> Fake {
++    let fk = gpt_card(name, &[(GPT_IMAGE, RECOVERY_LBA, IMAGE_SECTORS), (GPT_ROLLBACK, SLOT_LBA, IMAGE_SECTORS)]);
++    fk.poke(RECOVERY_LBA, &uboot_img(1));
++    fk
++}
++
++fn uboot(fk: &Fake) -> Card {
++    let mut c = fk.card();
++    c.backend = Backend::Uboot;
++    c
++}
++
++/// A stock package keeps the family's target, as every package before it: old packages still install on the stock card.
++#[test]
++fn a_stock_package_keeps_the_target_of_old_packages() {
++    let p = package(2, "20261105-170000");
++    let line = format!("OOS-UPDATE 1\ntarget {}\n", crate::target::ACTIVE.update_target);
++    assert!(p.starts_with(line.as_bytes()));
++    let f = Fake::new("backend-old", Some(1));
++    assert!(install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap().written);
++    assert_eq!(f.region(Region::Recovery), bootimg(2));
++}
++
++/// A package for U-Boot on the stock card is refused before anything is written: by install, by the kexec start
++/// and by the first install from the stock system.
++#[test]
++fn a_uboot_package_is_refused_on_the_stock_card() {
++    let f = Fake::new("backend-stock", None);
++    f.poke(RECOVERY_LBA, &bootimg_dt(1, 7));
++    let before = card_bytes(&f);
++    let p = uboot_package(KX_BUILD, &uboot_img(2));
++    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
++    assert!(e.contains(&pkg::target(Backend::Uboot)) && e.contains("U-Boot"), "{}", e);
++    let e = stage(&f, &p, Some(&tree(7)), None).unwrap_err();
++    assert!(e.contains("U-Boot"), "{}", e);
++    assert!(card_bytes(&f) == before, "nothing written");
++    assert_eq!(f.st(), State::default(), "no state either");
++
++    let fk = stock_card("backend-gel");
++    let before = card_bytes(&fk);
++    let e = run(&fk, &p, &opt(true)).unwrap_err();
++    assert!(e.contains("U-Boot") && e.contains("not from the stock system"), "{}", e);
++    assert!(card_bytes(&fk) == before, "nothing written");
++    assert!(!fk.dir.join("save").exists(), "not even the rescue set");
++    // nor from a stock system whose card claims U-Boot, with a stock package
++    let mut c = Card::open(&fk.dir.join("card"), true).unwrap();
++    c.backend = Backend::Uboot;
++    let e = first::first_install(
++        &mut c,
++        &package(2, KX_BUILD),
++        &[pk()],
++        &fk.dir.join("save"),
++        None,
++        &opt(true),
++        &mut |_| {},
++    )
++    .unwrap_err();
++    assert!(e.contains("stock card"), "{}", e);
++    assert!(card_bytes(&fk) == before);
++}
++
++/// A stock package on a card of our own is refused before anything is written, also one of an older build that had
++/// only the stock target.
++#[test]
++fn a_stock_package_is_refused_on_a_card_of_our_own() {
++    let f = uboot_card("backend-uboot");
++    let before = card_bytes(&f);
++    for p in [package(2, "20261105-170000"), kexec_package(2, 7)] {
++        let e = install(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN).unwrap_err();
++        assert!(e.contains(&pkg::target(Backend::StockRecovery)) && e.contains("stock loader"), "{}", e);
++        let e = kexec_stage(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN, Some(&tree(7)), None, None).unwrap_err();
++        assert!(e.contains("stock loader"), "{}", e);
++    }
++    assert!(card_bytes(&f) == before, "oos-image and oos-rollback as they were");
++    assert_eq!(f.st(), State::default());
++}
++
++/// The image is checked beside the target: a package that names the right target but carries an image of the other
++/// kind is refused too.
++#[test]
++fn the_image_must_suit_the_backend_its_target_names() {
++    let f = uboot_card("backend-img-uboot");
++    let before = card_bytes(&f);
++    let p = uboot_package(KX_BUILD, &bootimg(2));
++    let e = install(&mut uboot(&f), &f.state(), &p, &[pk()], &RUN).unwrap_err();
++    assert!(e.contains("U-Boot would not start it"), "{}", e);
++    assert!(card_bytes(&f) == before);
++
++    let f = Fake::new("backend-img-stock", Some(1));
++    let before = card_bytes(&f);
++    let p = pkg::build(&SEED, "20261105-170000", "k", &uboot_img(2)).unwrap();
++    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
++    assert!(e.contains("stock loader would not start it"), "{}", e);
++    let fk = stock_card("backend-img-gel");
++    let e = run(&fk, &p, &opt(true)).unwrap_err();
++    assert!(e.contains("stock loader would not start it"), "{}", e);
++    assert!(card_bytes(&f) == before);
++    assert!(Backend::StockRecovery.check_startable(&bootimg_second(3, rsce(&dtb(&[], vec![])))).is_ok());
++    // a package from before packages named their way of starting: the stock target, an image for U-Boot
++    let e = check_package(&p, &[pk()], Backend::StockRecovery).unwrap_err();
++    assert!(e.contains("stock loader would not start it"), "{}", e);
++    assert!(check_package(&package(2, "20261105-170000"), &[pk()], Backend::StockRecovery).is_ok());
++}
++
++/// An image in `recovery` this card cannot start is not kept as the rollback image: the slot keeps what it holds.
++#[test]
++fn install_does_not_keep_an_image_this_card_cannot_start() {
++    let f = Fake::new("backend-keep", None);
++    f.poke(RECOVERY_LBA, &uboot_img(1));
++    let r = install(&mut f.card(), &f.state(), &package(2, "20261105-170000"), &[pk()], &RUN).unwrap();
++    assert!(r.written);
++    assert!(r.lines.iter().any(|l| l.contains("cannot start") && l.contains("not kept")), "{:?}", r.lines);
++    assert!(f.card().region_empty(Region::Slot).unwrap(), "nothing written to the slot");
++    assert_eq!(f.st().previous, None);
++    assert_eq!(f.region(Region::Recovery), bootimg(2));
++
++    let f = uboot_card("backend-keep-uboot");
++    f.poke(RECOVERY_LBA, &bootimg(1));
++    let r = install(&mut uboot(&f), &f.state(), &uboot_package(KX_BUILD, &uboot_img(2)), &[pk()], &RUN).unwrap();
++    assert!(r.written && r.lines.iter().any(|l| l.contains("not kept")), "{:?}", r.lines);
++    assert!(f.card().region_empty(Region::Slot).unwrap());
++    assert_eq!(f.region(Region::Recovery), uboot_img(2));
++}
++
++fn entry(build: &str, img: &[u8]) -> Entry {
++    Entry { build: build.into(), sha256: hash::sha256(img), len: img.len() as u64 }
++}
++
++/// A rollback slot that holds, with the right SHA-256, an image of the other kind is not written back, by hand or by
++/// the start that rolls back; nor is an image of the other kind in `recovery` selected. Primary, state and the boot
++/// selection stay as they were.
++#[test]
++fn rollback_and_arming_refuse_an_image_of_the_other_kind() {
++    let f = Fake::new("backend-rollback", None);
++    f.poke(RECOVERY_LBA, &bootimg(2));
++    f.poke(SLOT_LBA, &uboot_img(1));
++    let st = State {
++        current: Some(entry("20261105-170000", &bootimg(2))),
++        previous: Some(entry("20261101-000000", &uboot_img(1))),
++        trial: Some(1),
++        ..State::default()
++    };
++    st.save(&f.state()).unwrap();
++    let before = card_bytes(&f);
++    let e = rollback(&mut f.card(), &f.state(), "by hand", true, None).unwrap_err();
++    assert!(
++        e.contains("rollback slot holds build 20261101-000000") && e.contains("stock loader would not start it"),
++        "{}",
++        e
++    );
++    // the second start of the image on trial
++    assert_eq!(boot_started(&f.state(), Some("20261105-170000")).unwrap(), Boot::Rollback);
++    let st = f.st();
++    assert!(rollback(&mut f.card(), &f.state(), "second start", true, None).is_err());
++    assert!(card_bytes(&f) == before, "recovery and the boot selection as they were");
++    assert_eq!(f.st(), st, "the state as it was");
++    assert_eq!(&f.magic(), b"KRNL");
++
++    // an image of the other kind in recovery is not selected
++    let f = Fake::new("backend-arm", None);
++    f.poke(RECOVERY_LBA, &uboot_img(1));
++    let before = card_bytes(&f);
++    for e in [arm_by_hand(&mut f.card(), &f.state()).unwrap_err(), arm_checked(&mut f.card(), &f.state()).unwrap_err()]
++    {
++        assert!(e.contains("stock loader would not start it") && e.contains("not armed"), "{}", e);
++    }
++    assert!(card_bytes(&f) == before);
++    assert_eq!(&f.magic(), b"KRNL");
++
++    // on a card of our own: a stock image in oos-rollback does not go over oos-image, nor is one in oos-image selected
++    let f = uboot_card("backend-rollback-uboot");
++    f.poke(SLOT_LBA, &bootimg(3));
++    let st = State {
++        current: Some(entry(KX_BUILD, &uboot_img(1))),
++        previous: Some(entry("20261101-000000", &bootimg(3))),
++        ..State::default()
++    };
++    st.save(&f.state()).unwrap();
++    let before = card_bytes(&f);
++    let e = rollback(&mut uboot(&f), &f.state(), "by hand", true, None).unwrap_err();
++    assert!(e.contains("U-Boot would not start it"), "{}", e);
++    f.poke(RECOVERY_LBA, &bootimg(3));
++    assert!(arm_checked(&mut uboot(&f), &f.state()).unwrap_err().contains("U-Boot would not start it"));
++    f.poke(RECOVERY_LBA, &uboot_img(1));
++    assert!(card_bytes(&f) == before);
++    assert_eq!(f.st(), st);
++}
++
++/// A package for U-Boot installs on a card of our own: `oos-image` written, the previous image kept in `oos-rollback`.
++#[test]
++fn a_uboot_package_installs_on_a_card_of_our_own() {
++    let f = uboot_card("backend-uboot-ok");
++    let img = uboot_img(2);
++    let r = install(&mut uboot(&f), &f.state(), &uboot_package(KX_BUILD, &img), &[pk()], &RUN).unwrap();
++    assert!(r.written);
++    assert_eq!(f.region(Region::Recovery), img);
++    assert_eq!(f.region(Region::Slot), uboot_img(1));
++    assert_eq!(&f.magic(), b"KRNL", "no boot magic on a card of our own");
++}
++
+ mod staged;
+diff --git a/hal/src/update/tests/staged.rs b/hal/src/update/tests/staged.rs
+index 224593c9..6db29515 100644
+--- a/hal/src/update/tests/staged.rs
++++ b/hal/src/update/tests/staged.rs
+@@ -144,7 +144,8 @@ fn receiver_checks_its_own_key_target_build_header_and_card_hash() {
+     assert!(run(&bad, KX_BUILD, &[pk()]).contains("not an OOS"));
+     // Valid signatures cannot authorize a foreign target or an oversized region.
+     let h = pkg::verify_header(&package, &[pk()]).unwrap();
+-    for (target, size) in [("foreign", h.manifest.size), (pkg::TARGET, IMAGE_MAX as u64 + 1)] {
++    let stock = pkg::target(Backend::StockRecovery);
++    for (target, size) in [("foreign", h.manifest.size), (stock.as_str(), IMAGE_MAX as u64 + 1)] {
+         let mut m = h.manifest.clone();
+         m.target = target.into();
+         m.size = size;
+@@ -368,3 +369,22 @@ fn a_pending_install_with_the_previous_image_in_recovery_writes_nothing() {
+     assert!(r.lines.iter().any(|l| l.contains("already holds")), "{:?}", r.lines);
+     assert!(f.st().kexec.is_none() && f.st().trial.is_none());
+ }
++
++/// On a card of our own the candidate is staged in `oos-rollback` and installed from there as on the stock card; the
++/// receiver takes only a header that names the card's own way of starting.
++#[test]
++fn a_card_of_our_own_stages_and_receives_a_uboot_candidate() {
++    let f = uboot_card("slot-uboot");
++    let img = uboot_img(2);
++    let extra = [kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))];
++    let package = pkg::build_for(&SEED, Backend::Uboot, KX_BUILD, "k", &img, &extra).unwrap();
++    let booted = kexec::parts(&uboot_img(1)).unwrap().2.to_vec();
++    let (_, start) =
++        kexec_stage(&mut uboot(&f), &f.state(), &package, &[pk()], &RUN, Some(&booted), None, None).unwrap();
++    assert!(start.expect("a kexec start").from_slot);
++    assert_eq!(f.region(Region::Slot), img);
++    assert!(receive(&f, &package).unwrap_err().contains("target"), "a stock receiver refuses it");
++    assert!(slot::install(&mut uboot(&f), &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap().written);
++    assert_eq!(f.region(Region::Recovery), img);
++    assert_eq!(f.region(Region::Slot), uboot_img(1));
++}
+diff --git a/ui/src/ui/update.rs b/ui/src/ui/update.rs
+index d6e3ddfc..331c1ae0 100644
+--- a/ui/src/ui/update.rs
++++ b/ui/src/ui/update.rs
+@@ -9,7 +9,7 @@
+ //! A notice from the start-up watcher (/tmp/oos-update.notice: rolled back after a failed start) is shown once.
+ 
+ use super::*;
+-use oos_hal::update::{self, pkg, State};
++use oos_hal::update::{self, State};
+ use std::path::Path;
+ 
+ const BIN: &str = "/bin/oos-update";
+@@ -182,7 +182,8 @@ impl Ui {
+         if self.update_busy() {
+             return Err("an update job is running".into());
+         }
+-        let (h, _) = pkg::verify(body, &update::trusted_keys())?;
++        // a package for the other way of starting (stock loader or U-Boot) is refused here already
++        let (h, _) = update::check_package(body, &update::trusted_keys(), update::card::Backend::of_board_file())?;
+         std::fs::write(UPLOAD, body).map_err(|e| format!("{}: {}", UPLOAD, e))?;
+         let b = update::short(&h.manifest.build).to_string();
+         if !self.update_spawn(&["install", UPLOAD, "--execute"], "Install") {
+@@ -396,4 +397,22 @@ mod tests {
+         assert!(e.contains("signature") || e.contains("header"), "{}", e);
+         assert!(u.upd.job.is_none());
+     }
++
++    /// A package signed with a trusted key but for an image started by U-Boot is refused by an image started by the
++    /// stock loader (the build machine has no board file: the stock loader), before it is stored or a job starts.
++    #[test]
++    fn upload_refuses_a_package_for_the_other_backend() {
++        let seed: [u8; 32] = include_str!("../../../keys/community-signing.key")
++            .lines()
++            .find(|l| !l.starts_with('#') && !l.trim().is_empty())
++            .and_then(|l| update::hash::unhex(l.trim()))
++            .and_then(|b| b.try_into().ok())
++            .unwrap();
++        let p =
++            update::pkg::build_for(&seed, update::card::Backend::Uboot, "20261128-000000", "k", b"image", &[]).unwrap();
++        let mut u = crate::ui::testkit::demo_ui();
++        let e = u.update_upload(&p).unwrap_err();
++        assert!(e.contains("U-Boot") && e.contains(&update::pkg::target(update::card::Backend::Uboot)), "{}", e);
++        assert!(u.upd.job.is_none());
++    }
+ }

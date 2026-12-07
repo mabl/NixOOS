@@ -1,0 +1,716 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 10:36:22 +0100
+Subject: [PATCH] XDMA: report the FPGA's temperature through hwmon when
+ firmware describes its register
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Many XDMA designs export the code of the FPGA's XADC or System Monitor
+temperature channel in a register of their user logic, and the host has
+to watch it: a fan or a thermal policy that follows the FPGA needs the
+temperature in the kernel. Today each application maps the BAR and
+converts the word itself, which leaves the reading outside the thermal
+framework and puts a userspace reader on a BAR whose owner the driver
+is.
+
+When the firmware node of the PCI endpoint carries
+xlnx,temperature-register = <bar offset>, register a hwmon device
+"xdma" with one temperature channel and HWMON_C_REGISTER_TZ. With a
+device tree thermal zone that names the endpoint in its thermal-sensors
+(the PCI core gives the endpoint its node, and the hwmon core takes the
+node of the nearest parent that has one), the zone gets the channel as
+its sensor. Nothing changes for a device without the property.
+
+The register's place and packing belong to the design, not to the XDMA
+IP, and the PCI IDs are configurable and often Xilinx's defaults, so
+they cannot select it: the properties describe it (binding in
+docs/bindings/xlnx,xdma-temperature.yaml). The code is the field
+xlnx,temperature-mask selects (default bits 11:0), converted as
+offset + code * full-scale / 2^width with the 7 series XADC's transfer
+function as default (503.975 °C, -273.15 °C; UG480); other sensors set
+xlnx,temperature-full-scale-millicelsius and -offset-millicelsius.
+A property that is present but malformed (wrong number of cells, a
+mask that is not one field, a full scale that is not positive, a BAR
+that is not a mapped user or bypass BAR, an offset outside it) fails
+the probe instead of falling back to a default.
+mgb4 (drivers/media/pci/mgb4) reads its XDMA card's XADC temperature
+the same way, for its own card.
+
+A read never turns an invalid code into a temperature, since a single
+bogus value (the field all ones reads as 230 °C) would fire a critical
+trip:
+- a word of all ones, the value of a read no completion answered, and a
+  device in reset or error recovery give -EIO;
+- a field of all zeros or all ones, or a temperature outside
+  xlnx,temperature-valid-range-millicelsius, gives -EAGAIN until the
+  first valid reading since registration (the conversion has not
+  produced a value yet; the thermal core retries every 250 ms and keeps
+  the zone) and -ENODATA afterwards (the core holds the zone's cooling
+  requests, retries with a growing interval and, if the error
+  persists, disables the zone with a message).
+The first word read and the time to the first valid reading are
+logged; later invalid words are logged rate-limited.
+
+The PCI error and reset callbacks take the sensor offline under its
+lock before they take the device offline, and back online after it
+recovered: no register read is in flight across an orderly reset or
+recovery. A link that drops without warning is not covered.
+
+The hwmon device is registered and unregistered explicitly, not with
+devm: the PCI device's devres is released only after remove() has
+unmapped the BARs, so a poll of the zone could read an unmapped BAR.
+xpdev_free(), the common end of remove and of a failed probe,
+unregisters it first; hwmon_device_unregister() removes the sysfs files
+and unregisters the zone, cancelling its polling, before it returns.
+
+The ordering relies on the hwmon core serialising reads also for the
+thermal zone and on hwmon_device_unregister() removing the zone before
+it returns, both as in Linux 7.3, the only version this was checked
+against; on older kernels, or without hwmon, the driver builds as
+before and warns when the property is present.
+---
+ .../docs/bindings/xlnx,xdma-temperature.yaml  | 108 +++++
+ XDMA/linux-kernel/xdma/Makefile               |   2 +-
+ XDMA/linux-kernel/xdma/xdma_hwmon.c           | 368 ++++++++++++++++++
+ XDMA/linux-kernel/xdma/xdma_hwmon.h           |  25 ++
+ XDMA/linux-kernel/xdma/xdma_mod.c             |  19 +-
+ XDMA/linux-kernel/xdma/xdma_mod.h             |   2 +
+ 6 files changed, 521 insertions(+), 3 deletions(-)
+ create mode 100644 XDMA/linux-kernel/docs/bindings/xlnx,xdma-temperature.yaml
+ create mode 100644 XDMA/linux-kernel/xdma/xdma_hwmon.c
+ create mode 100644 XDMA/linux-kernel/xdma/xdma_hwmon.h
+
+diff --git a/XDMA/linux-kernel/docs/bindings/xlnx,xdma-temperature.yaml b/XDMA/linux-kernel/docs/bindings/xlnx,xdma-temperature.yaml
+new file mode 100644
+index 0000000..ccba601
+--- /dev/null
++++ b/XDMA/linux-kernel/docs/bindings/xlnx,xdma-temperature.yaml
+@@ -0,0 +1,108 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/pci/xlnx,xdma-temperature.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Temperature register of an FPGA design behind an XDMA endpoint
++
++maintainers:
++  - NixOOS contributors <nixoos@example.invalid>
++
++description: |
++  Many designs built around the Xilinx DMA/Bridge Subsystem for PCI Express
++  (XDMA, PG195) export the code of the FPGA's XADC or System Monitor
++  temperature channel in a register of their user logic. Where that register
++  is, and how the code is packed into it, is a property of the design, not of
++  the XDMA IP: the PCI IDs are configurable and often left at Xilinx's
++  defaults, so they cannot identify it. These properties on the node of the
++  PCI endpoint describe the register. The xdma-chr driver then reports the
++  temperature as a hwmon channel, and a thermal zone may name the endpoint in
++  its thermal-sensors.
++
++  The temperature in millidegrees Celsius is
++    offset + code * full-scale / 2^width,
++  where code is the field selected by the mask and width the number of bits
++  in the mask. The defaults are the field and the transfer function of the 7
++  series XADC's temperature code (UG480); other sensors, and parts whose
++  sensor differs, set the properties. A code whose field is all
++  zeros or all ones, or whose temperature lies outside the valid range, is not
++  a temperature: the driver reports an error instead.
++
++select:
++  required:
++    - xlnx,temperature-register
++
++allOf:
++  - $ref: /schemas/pci/pci-device.yaml#
++
++properties:
++  xlnx,temperature-register:
++    description:
++      The PCI BAR (0 to 5; not the XDMA configuration BAR) and the byte offset
++      in it of the 32-bit register that holds the temperature code. Reading
++      it must have no side effects.
++    $ref: /schemas/types.yaml#/definitions/uint32-array
++    items:
++      - maximum: 5
++      - multipleOf: 4
++
++  xlnx,temperature-mask:
++    description:
++      The bits of the register that hold the code. They must form one
++      contiguous field of at most 31 bits.
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 1
++    maximum: 0xfffffffe
++    default: 0xfff
++
++  xlnx,temperature-full-scale-millicelsius:
++    description: The temperature span of the whole code range.
++    minimum: 1
++    default: 503975
++
++  xlnx,temperature-offset-millicelsius:
++    description: The temperature of code 0.
++    default: -273150
++
++  xlnx,temperature-valid-range-millicelsius:
++    description:
++      The lowest and the highest temperature that is a reading. Choose the
++      upper bound above every trip point that uses the sensor, so that a real
++      reading of an overheating device is never rejected.
++    items:
++      - description: lowest valid temperature
++      - description: highest valid temperature
++
++  "#thermal-sensor-cells":
++    const: 0
++
++required:
++  - reg
++  - xlnx,temperature-register
++
++additionalProperties: true
++
++examples:
++  - |
++    pcie {
++        #address-cells = <3>;
++        #size-cells = <2>;
++
++        pcie@0,0 {
++            reg = <0x0 0 0 0 0>;
++            #address-cells = <3>;
++            #size-cells = <2>;
++            ranges;
++            device_type = "pci";
++            bus-range = <1 1>;
++
++            fpga@0,0 {
++                compatible = "pci10ee,7024";
++                reg = <0x10000 0 0 0 0>;
++                xlnx,temperature-register = <1 0x1438>;
++                xlnx,temperature-valid-range-millicelsius = <(-40000) 150000>;
++                #thermal-sensor-cells = <0>;
++            };
++        };
++    };
+diff --git a/XDMA/linux-kernel/xdma/Makefile b/XDMA/linux-kernel/xdma/Makefile
+index 5495cd4..d7d20b1 100644
+--- a/XDMA/linux-kernel/xdma/Makefile
++++ b/XDMA/linux-kernel/xdma/Makefile
+@@ -78,7 +78,7 @@ endif
+ #EXTRA_CFLAGS += -DINTERNAL_TESTING
+ 
+ ifneq ($(KERNELRELEASE),)
+-	$(TARGET_MODULE)-objs := libxdma.o xdma_cdev.o cdev_ctrl.o cdev_events.o cdev_sgdma.o cdev_xvc.o cdev_bypass.o xdma_mod.o 
++	$(TARGET_MODULE)-objs := libxdma.o xdma_cdev.o cdev_ctrl.o cdev_events.o cdev_sgdma.o cdev_xvc.o cdev_bypass.o xdma_hwmon.o xdma_mod.o
+ 	obj-m := $(TARGET_MODULE).o
+ else
+ 	MODLIB:=/lib/modules/$(shell uname -r)
+diff --git a/XDMA/linux-kernel/xdma/xdma_hwmon.c b/XDMA/linux-kernel/xdma/xdma_hwmon.c
+new file mode 100644
+index 0000000..1e06dd5
+--- /dev/null
++++ b/XDMA/linux-kernel/xdma/xdma_hwmon.c
+@@ -0,0 +1,368 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Optional temperature sensor of the FPGA behind an XDMA endpoint
++ *
++ * Many XDMA designs export the code of the FPGA's XADC or System Monitor
++ * temperature channel in a register of their user logic. When the firmware
++ * node of the PCI device describes that register, the driver registers a
++ * hwmon device with one temperature channel. A device tree thermal zone that
++ * names the endpoint in its thermal-sensors then gets the channel as its
++ * sensor through the hwmon core. Binding: docs/bindings/xlnx,xdma-temperature.yaml
++ */
++
++#define pr_fmt(fmt)	KBUILD_MODNAME ":%s: " fmt, __func__
++
++#include <linux/bitops.h>
++#include <linux/device.h>
++#include <linux/hwmon.h>
++#include <linux/jiffies.h>
++#include <linux/mutex.h>
++#include <linux/pci.h>
++#include <linux/property.h>
++#include <linux/slab.h>
++#include "libxdma.h"
++#include "xdma_mod.h"
++#include "xdma_hwmon.h"
++
++#define XDMA_TEMP_REGISTER	"xlnx,temperature-register"
++#define XDMA_TEMP_MASK		"xlnx,temperature-mask"
++#define XDMA_TEMP_FULL_SCALE	"xlnx,temperature-full-scale-millicelsius"
++#define XDMA_TEMP_OFFSET	"xlnx,temperature-offset-millicelsius"
++#define XDMA_TEMP_VALID_RANGE	"xlnx,temperature-valid-range-millicelsius"
++
++#if XDMA_HWMON
++
++/* the field and the transfer function of the 7 series XADC's temperature code (UG480) */
++#define XDMA_TEMP_DEFAULT_MASK		0xfff
++#define XDMA_TEMP_DEFAULT_FULL_SCALE	503975
++#define XDMA_TEMP_DEFAULT_OFFSET	(-273150)
++
++struct xdma_hwmon {
++	struct xdma_dev *xdev;
++	struct device *dev;		/* the PCI device, for messages */
++	struct mutex lock;		/* reads against offline */
++	bool offline;			/* reset or error recovery */
++	void __iomem *reg;
++	u32 mask;
++	unsigned int shift;
++	unsigned int width;
++	s32 full_scale;
++	s32 offset;
++	s32 valid_min;
++	s32 valid_max;
++	unsigned long registered;	/* jiffies */
++	bool valid_seen;
++	bool first_noted;
++	struct device *hwmon_dev;
++};
++
++/*
++ * A code is a temperature only when its field is neither all zeros nor all
++ * ones and the temperature lies in the valid range. Before the first valid
++ * reading since registration the conversion has not produced a value yet:
++ * the thermal core retries -EAGAIN and keeps the zone. Afterwards an invalid
++ * code is a fault, -ENODATA: the core holds the zone's cooling requests and
++ * retries with a growing interval, and disables the zone with a message when
++ * the fault persists. A read no completion answered (all ones) and a device
++ * in reset or error recovery give -EIO. No error becomes a temperature.
++ */
++static int xdma_hwmon_convert(struct xdma_hwmon *hw, u32 word, long *val)
++{
++	u32 code = (word & hw->mask) >> hw->shift;
++	s64 temp;
++
++	if (word == U32_MAX)
++		return -EIO;
++
++	temp = hw->offset + (s64)(((u64)code * hw->full_scale +
++				   BIT_ULL(hw->width - 1)) >> hw->width);
++
++	if (code == 0 || code == hw->mask >> hw->shift ||
++	    temp < hw->valid_min || temp > hw->valid_max)
++		return hw->valid_seen ? -ENODATA : -EAGAIN;
++
++	*val = temp;
++	return 0;
++}
++
++/* the hwmon core serialises the calls; hw->lock orders them against reset */
++static int xdma_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
++			   u32 attr, int channel, long *val)
++{
++	struct xdma_hwmon *hw = dev_get_drvdata(dev);
++	u32 word;
++	int rv;
++
++	if (type != hwmon_temp || attr != hwmon_temp_input)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&hw->lock);
++	if (hw->offline || pci_channel_offline(hw->xdev->pdev)) {
++		mutex_unlock(&hw->lock);
++		return -EIO;
++	}
++	word = ioread32(hw->reg);
++	mutex_unlock(&hw->lock);
++
++	rv = xdma_hwmon_convert(hw, word, val);
++
++	if (!hw->first_noted) {
++		dev_info(hw->dev, "temperature register: first word 0x%08x\n",
++			 word);
++		hw->first_noted = true;
++	}
++
++	if (!rv && !hw->valid_seen) {
++		dev_info(hw->dev,
++			 "temperature register: first valid reading %u ms after the sensor's registration\n",
++			 jiffies_to_msecs(jiffies - hw->registered));
++		hw->valid_seen = true;
++	} else if (rv == -ENODATA || (rv == -EIO && hw->valid_seen)) {
++		dev_warn_ratelimited(hw->dev,
++				     "temperature register: invalid word 0x%08x\n",
++				     word);
++	}
++
++	return rv;
++}
++
++static umode_t xdma_hwmon_is_visible(const void *data,
++				     enum hwmon_sensor_types type,
++				     u32 attr, int channel)
++{
++	if (type == hwmon_temp && attr == hwmon_temp_input)
++		return 0444;
++
++	return 0;
++}
++
++static const struct hwmon_ops xdma_hwmon_ops = {
++	.is_visible = xdma_hwmon_is_visible,
++	.read = xdma_hwmon_read,
++};
++
++/* not "* const": the type of hwmon_chip_info.info before Linux 6.4 */
++static const struct hwmon_channel_info *xdma_hwmon_info[] = {
++	HWMON_CHANNEL_INFO(chip, HWMON_C_REGISTER_TZ),
++	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
++	NULL
++};
++
++static const struct hwmon_chip_info xdma_hwmon_chip_info = {
++	.ops = &xdma_hwmon_ops,
++	.info = xdma_hwmon_info,
++};
++
++/* an optional property: one u32 if present, else *val unchanged */
++static int xdma_hwmon_read_opt(struct device *dev, const char *name, u32 *val)
++{
++	int rv;
++
++	if (!device_property_present(dev, name))
++		return 0;
++
++	rv = device_property_count_u32(dev, name);
++	if (rv != 1) {
++		dev_err(dev, "%s: not one cell\n", name);
++		return rv < 0 ? rv : -EINVAL;
++	}
++
++	return device_property_read_u32(dev, name, val);
++}
++
++/* a non-zero mask whose set bits are one field of at most 31 bits */
++static bool xdma_hwmon_mask_ok(u32 mask)
++{
++	u32 field;
++
++	if (!mask || mask == U32_MAX)
++		return false;
++
++	field = mask >> __ffs(mask);
++	return !(field & (field + 1));
++}
++
++static int xdma_hwmon_parse(struct xdma_pci_dev *xpdev, struct xdma_hwmon *hw)
++{
++	struct device *dev = &xpdev->pdev->dev;
++	struct xdma_dev *xdev = xpdev->xdev;
++	u32 reg[2], range[2];
++	u32 mask = XDMA_TEMP_DEFAULT_MASK;
++	u32 full_scale = XDMA_TEMP_DEFAULT_FULL_SCALE;
++	u32 offset = (u32)XDMA_TEMP_DEFAULT_OFFSET;
++	int rv;
++
++	rv = device_property_count_u32(dev, XDMA_TEMP_REGISTER);
++	if (rv == ARRAY_SIZE(reg))
++		rv = device_property_read_u32_array(dev, XDMA_TEMP_REGISTER,
++						    reg, ARRAY_SIZE(reg));
++	else if (rv >= 0)
++		rv = -EINVAL;
++	if (rv) {
++		dev_err(dev, "%s: cannot read <bar offset>: %d\n",
++			XDMA_TEMP_REGISTER, rv);
++		return rv;
++	}
++
++	if (reg[0] >= XDMA_BAR_NUM || !xdev->bar[reg[0]] ||
++	    (int)reg[0] == xdev->config_bar_idx) {
++		dev_err(dev, "%s: BAR %u is not a mapped user or bypass BAR\n",
++			XDMA_TEMP_REGISTER, reg[0]);
++		return -EINVAL;
++	}
++
++	if (!IS_ALIGNED(reg[1], 4) ||
++	    (u64)reg[1] + sizeof(u32) > (u64)xdev->bar_size[reg[0]]) {
++		dev_err(dev, "%s: offset 0x%x is not a word of BAR %u\n",
++			XDMA_TEMP_REGISTER, reg[1], reg[0]);
++		return -EINVAL;
++	}
++
++	rv = xdma_hwmon_read_opt(dev, XDMA_TEMP_MASK, &mask);
++	if (rv)
++		return rv;
++	if (!xdma_hwmon_mask_ok(mask)) {
++		dev_err(dev, "%s: 0x%x is not one field\n", XDMA_TEMP_MASK,
++			mask);
++		return -EINVAL;
++	}
++
++	rv = xdma_hwmon_read_opt(dev, XDMA_TEMP_FULL_SCALE, &full_scale);
++	if (rv)
++		return rv;
++	if ((s32)full_scale <= 0) {
++		dev_err(dev, "%s: %d is not positive\n", XDMA_TEMP_FULL_SCALE,
++			(s32)full_scale);
++		return -EINVAL;
++	}
++
++	rv = xdma_hwmon_read_opt(dev, XDMA_TEMP_OFFSET, &offset);
++	if (rv)
++		return rv;
++
++	hw->valid_min = S32_MIN;
++	hw->valid_max = S32_MAX;
++	if (device_property_present(dev, XDMA_TEMP_VALID_RANGE)) {
++		rv = device_property_count_u32(dev, XDMA_TEMP_VALID_RANGE);
++		if (rv == ARRAY_SIZE(range))
++			rv = device_property_read_u32_array(dev,
++							    XDMA_TEMP_VALID_RANGE,
++							    range,
++							    ARRAY_SIZE(range));
++		else if (rv >= 0)
++			rv = -EINVAL;
++		if (rv || (s32)range[0] >= (s32)range[1]) {
++			dev_err(dev, "%s: not <min max> with min < max\n",
++				XDMA_TEMP_VALID_RANGE);
++			return rv ? rv : -EINVAL;
++		}
++		hw->valid_min = range[0];
++		hw->valid_max = range[1];
++	}
++
++	hw->xdev = xdev;
++	hw->dev = dev;
++	hw->reg = xdev->bar[reg[0]] + reg[1];
++	hw->mask = mask;
++	hw->shift = __ffs(mask);
++	hw->width = hweight32(mask);
++	hw->full_scale = full_scale;
++	hw->offset = offset;
++
++	return 0;
++}
++
++int xdma_hwmon_register(struct xdma_pci_dev *xpdev)
++{
++	struct device *dev = &xpdev->pdev->dev;
++	struct xdma_hwmon *hw;
++	int rv;
++
++	if (!device_property_present(dev, XDMA_TEMP_REGISTER))
++		return 0;
++
++	hw = kzalloc_obj(*hw);
++	if (!hw)
++		return -ENOMEM;
++
++	rv = xdma_hwmon_parse(xpdev, hw);
++	if (rv)
++		goto err_free;
++
++	mutex_init(&hw->lock);
++	hw->registered = jiffies;
++	hw->hwmon_dev = hwmon_device_register_with_info(dev, "xdma", hw,
++							&xdma_hwmon_chip_info,
++							NULL);
++	if (IS_ERR(hw->hwmon_dev)) {
++		rv = PTR_ERR(hw->hwmon_dev);
++		dev_err(dev, "cannot register the temperature sensor: %d\n", rv);
++		goto err_destroy;
++	}
++
++	xpdev->hwmon = hw;
++	return 0;
++
++err_destroy:
++	mutex_destroy(&hw->lock);
++err_free:
++	kfree(hw);
++	return rv;
++}
++
++/*
++ * Unregisters the hwmon device and with it the thermal zone. When this
++ * returns, neither sysfs nor the zone's polling reads the register any more,
++ * so the BARs may be unmapped. Not devm: the PCI device's devres would be
++ * released only after remove() has unmapped the BARs.
++ */
++void xdma_hwmon_unregister(struct xdma_pci_dev *xpdev)
++{
++	struct xdma_hwmon *hw = xpdev->hwmon;
++
++	if (!hw)
++		return;
++
++	hwmon_device_unregister(hw->hwmon_dev);
++	xpdev->hwmon = NULL;
++	mutex_destroy(&hw->lock);
++	kfree(hw);
++}
++
++/*
++ * Called before the endpoint is reset or recovered from an error, and after:
++ * when it returns with offline true, no read of the register is in flight
++ * and none starts until it is called with false. A link that drops without
++ * warning is not covered: no driver can know in advance.
++ */
++void xdma_hwmon_set_offline(struct xdma_pci_dev *xpdev, bool offline)
++{
++	struct xdma_hwmon *hw = xpdev ? xpdev->hwmon : NULL;
++
++	if (!hw)
++		return;
++
++	mutex_lock(&hw->lock);
++	hw->offline = offline;
++	mutex_unlock(&hw->lock);
++}
++
++#else /* !XDMA_HWMON */
++
++int xdma_hwmon_register(struct xdma_pci_dev *xpdev)
++{
++	if (device_property_present(&xpdev->pdev->dev, XDMA_TEMP_REGISTER))
++		dev_warn(&xpdev->pdev->dev,
++			 "temperature sensor described, but built without hwmon support\n");
++	return 0;
++}
++
++void xdma_hwmon_unregister(struct xdma_pci_dev *xpdev)
++{
++}
++
++void xdma_hwmon_set_offline(struct xdma_pci_dev *xpdev, bool offline)
++{
++}
++
++#endif /* XDMA_HWMON */
+diff --git a/XDMA/linux-kernel/xdma/xdma_hwmon.h b/XDMA/linux-kernel/xdma/xdma_hwmon.h
+new file mode 100644
+index 0000000..16d7dc8
+--- /dev/null
++++ b/XDMA/linux-kernel/xdma/xdma_hwmon.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __XDMA_HWMON_H__
++#define __XDMA_HWMON_H__
++
++#include <linux/kconfig.h>
++#include "libxdma.h"
++
++/*
++ * The lifetime rules below rely on the hwmon core serialising the read
++ * callbacks also for the thermal zone and on hwmon_device_unregister()
++ * removing the zone before it returns; both verified in Linux 7.3 only.
++ */
++#if IS_REACHABLE(CONFIG_HWMON) && LINUX_VERSION_CHECK(7, 3, 0)
++#define XDMA_HWMON	1
++#else
++#define XDMA_HWMON	0
++#endif
++
++struct xdma_pci_dev;
++
++int xdma_hwmon_register(struct xdma_pci_dev *xpdev);
++void xdma_hwmon_unregister(struct xdma_pci_dev *xpdev);
++void xdma_hwmon_set_offline(struct xdma_pci_dev *xpdev, bool offline);
++
++#endif /* __XDMA_HWMON_H__ */
+diff --git a/XDMA/linux-kernel/xdma/xdma_mod.c b/XDMA/linux-kernel/xdma/xdma_mod.c
+index 4a7c0e6..cf1dbc9 100644
+--- a/XDMA/linux-kernel/xdma/xdma_mod.c
++++ b/XDMA/linux-kernel/xdma/xdma_mod.c
+@@ -28,6 +28,7 @@
+ #include "libxdma.h"
+ #include "xdma_mod.h"
+ #include "xdma_cdev.h"
++#include "xdma_hwmon.h"
+ #include "version.h"
+ 
+ #define DRV_MODULE_NAME		"xdma-chr"
+@@ -60,6 +61,8 @@ static void xpdev_free(struct xdma_pci_dev *xpdev)
+ {
+ 	struct xdma_dev *xdev = xpdev->xdev;
+ 
++	/* no reader of the sensor's register is left once this returns */
++	xdma_hwmon_unregister(xpdev);
+ 	pr_info("xpdev 0x%p, destroy_interfaces, xdev 0x%p.\n", xpdev, xdev);
+ 	xpdev_destroy_interfaces(xpdev);
+ 	xpdev->xdev = NULL;
+@@ -160,6 +163,10 @@ static int probe_one(struct pci_dev *pdev, const struct pci_device_id *id)
+ 	if (rv)
+ 		goto err_out;
+ 
++	rv = xdma_hwmon_register(xpdev);
++	if (rv)
++		goto err_out;
++
+ 	dev_set_drvdata(&pdev->dev, xpdev);
+ 
+ 	pci_save_state(pdev);
+@@ -201,12 +208,14 @@ static pci_ers_result_t xdma_error_detected(struct pci_dev *pdev,
+ 	case pci_channel_io_frozen:
+ 		pr_warn("dev 0x%p,0x%p, frozen state error, reset controller\n",
+ 			pdev, xpdev);
++		xdma_hwmon_set_offline(xpdev, true);
+ 		xdma_device_offline(pdev, xpdev->xdev);
+ 		pci_disable_device(pdev);
+ 		return PCI_ERS_RESULT_NEED_RESET;
+ 	case pci_channel_io_perm_failure:
+ 		pr_warn("dev 0x%p,0x%p, failure state error, req. disconnect\n",
+ 			pdev, xpdev);
++		xdma_hwmon_set_offline(xpdev, true);
+ 		return PCI_ERS_RESULT_DISCONNECT;
+ 	}
+ 	return PCI_ERS_RESULT_NEED_RESET;
+@@ -226,6 +235,7 @@ static pci_ers_result_t xdma_slot_reset(struct pci_dev *pdev)
+ 	pci_restore_state(pdev);
+ 	pci_save_state(pdev);
+ 	xdma_device_online(pdev, xpdev->xdev);
++	xdma_hwmon_set_offline(xpdev, false);
+ 
+ 	return PCI_ERS_RESULT_RECOVERED;
+ }
+@@ -249,6 +259,7 @@ static void xdma_reset_prepare(struct pci_dev *pdev)
+ 	struct xdma_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
+ 
+ 	pr_info("dev 0x%p,0x%p.\n", pdev, xpdev);
++	xdma_hwmon_set_offline(xpdev, true);
+ 	xdma_device_offline(pdev, xpdev->xdev);
+ }
+ 
+@@ -258,6 +269,7 @@ static void xdma_reset_done(struct pci_dev *pdev)
+ 
+ 	pr_info("dev 0x%p,0x%p.\n", pdev, xpdev);
+ 	xdma_device_online(pdev, xpdev->xdev);
++	xdma_hwmon_set_offline(xpdev, false);
+ }
+ 
+ #else
+@@ -267,10 +279,13 @@ static void xdma_reset_notify(struct pci_dev *pdev, bool prepare)
+ 
+ 	pr_info("dev 0x%p,0x%p, prepare %d.\n", pdev, xpdev, prepare);
+ 
+-	if (prepare)
++	if (prepare) {
++		xdma_hwmon_set_offline(xpdev, true);
+ 		xdma_device_offline(pdev, xpdev->xdev);
+-	else
++	} else {
+ 		xdma_device_online(pdev, xpdev->xdev);
++		xdma_hwmon_set_offline(xpdev, false);
++	}
+ }
+ #endif
+ 
+diff --git a/XDMA/linux-kernel/xdma/xdma_mod.h b/XDMA/linux-kernel/xdma/xdma_mod.h
+index f483c7b..d8b41ca 100644
+--- a/XDMA/linux-kernel/xdma/xdma_mod.h
++++ b/XDMA/linux-kernel/xdma/xdma_mod.h
+@@ -109,6 +109,8 @@ struct xdma_pci_dev {
+ 
+ 	struct xdma_cdev xvc_cdev;
+ 
++	struct xdma_hwmon *hwmon;	/* optional temperature sensor */
++
+ 	void *data;
+ };
+ 

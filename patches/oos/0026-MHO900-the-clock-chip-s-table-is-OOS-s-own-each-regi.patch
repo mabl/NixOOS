@@ -1,0 +1,1552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 06:35:38 +0100
+Subject: [PATCH] MHO900: the clock chip's table is OOS's own, each register
+ from the LMK04826 data sheet
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The bring-up wrote the unit's clock table from /rigol/resource/conf,
+136 register words without a stated meaning, as the stock start does.
+OOS now has the table of the clock chip, a TI LMK04826, as its own
+source for hardware code 3 and up: hal::mho::lmk04826 composes every
+register from its named fields with the meaning of TI's data sheet
+(SNAS605AS, revision AS; the section and table at each register), in
+the data sheet's recommended order (register 0 with RESET, 0x000 to
+0x165, 0x171, 0x172, 0x17C, 0x17D, then 0x166 to 0x1FFF; 0x168 starts
+the VCO calibration). It writes 127 words; read-only registers are not
+written.
+
+The values follow the board's clock plan as the stock software and
+the data sheet show it: single-loop mode with PLL1 off and OSCin into
+PLL2; PLL2 with reference divider 1, the doubler, prescaler 2 and
+feedback divider 50 (VCO0 at 200 x OSCin; a 2 GHz VCO and 10 MHz OSCin
+assumed, neither measured); DCLKout2 /8 LVDS with duty cycle
+correction, DCLKout4 /20 LVPECL, DCLKout6 the VCO in LVDS, DCLKout8 /2
+LCPECL with SYSREF on SDCLKout9, DCLKout10 /16 LVDS with SYSREF on
+SDCLKout11 (LVPECL), OSCout the buffered OSCin; the SYSREF pulser with
+requests from the SYNC/SYSREF_REQ pin, divider 320; Status_LD2 on the
+PLL2 lock detect (which makes 0x183's lock bit valid). Which device
+each output feeds is not known; the comments name leads, assumed.
+
+SDCLKout5 and SDCLKout7 carry their groups' device clocks: group 4
+SDCLKout5 DCLKout4's 100 MHz, group 6 SDCLKout7 DCLKout6's 2 GHz, each
+with SDCLKoutY_MUX on the device clock, SDCLKoutY_DIS_MODE 0, the
+SYSREF path powered down (SDCLKoutY_PD 1) and format LVDS. In the data
+sheet's figure 12 the SDCLKoutY_PD box holds only the output's SYSREF
+path (digital delay, half step, analog delay); the device clock reaches
+SDCLKoutY_MUX outside it, and only SDCLKoutY_FMT = 0 powers the output
+down (table 24, section 11.1.1.5). On an MHO984 the FPGA's count at
+0x1210 reads 0 with SDCLKout5 off and 49999 with it on: SDCLKout5 is a
+clock the FPGA needs for that count, taken to be its control clock
+(assumed). SDCLKout7's consumer is not known; it is on as in the units'
+tables, in their format. Group::sysref_path names the SYSREF path's
+power; a test checks that every SDCLKout with a format carries a clock.
+
+Fields the plan does not set take what the data sheet requires (the
+fixed registers, the LMK04826's OPT_REG values, the lock window,
+SYSREF_CLR cleared), or, where the data sheet leaves the choice open,
+the value the stock system writes, each a named field or word with what
+is known: SDCLKoutY_DDLY code 1 (two VCO cycles, the local SYSREF
+delay; no effect on SDCLKout5 and 7 or in the groups that are off),
+SYNC_MODE 3 (the pulser started by a write of SYSREF_PULSE_CNT; the
+table writes 0x13E before 0x143, so it starts no pulse train itself),
+DCLKout8_ADLYg_PD 0 (no analog delay is selected, so no effect here),
+and the ten registers the stock system writes outside the data sheet's
+map, each in its place (0x102 + 4·X of each group 0x55, 0x189 to 0x18B
+0; GROUP_HOLE, OUTSIDE_MAP; meaning and reset values not known).
+OSCin_FREQ (0 to 63 MHz; PLL2 locks with it and the FPGA's count reads
+49999 on an MHO984), the CLKin routing of single-loop mode (table 8),
+PLL2_N_CAL (no effect outside cascaded zero-delay mode) and the fields
+without effect in this mode (PLL1, its inputs and holdover, the
+powered-down groups, unused delays) keep the data sheet's values or
+their power-on defaults.
+
+lmk04826::compare tells per register whether a unit's table and OOS's
+write the same values, differ, write it another number of times, or
+only one writes it (register 0 as sent, bit 4 cleared), never with the
+values. lmk04826::DIFFERENCES documents each difference per field (22
+entries): for a register both write, the bits that may differ (written
+as often by both); else that only the unit's table writes it. Any other
+bit, a register missing or written another number of times is a
+difference beyond the documented ones. Against the code-3 table of the
+stock update and of two MHO984s: 135 registers, 113 equal, 13 differ,
+0 written another number of times, 0 only in OOS's table, 9 only in the
+unit's (read-only), none beyond the documented differences.
+
+`oos-fpgad bringup` writes OOS's table on codes 3 and up after reading
+the unit's table and comparing it with OOS's, before anything is
+switched on: a unit's file that is missing, unreadable or malformed,
+or a difference beyond the documented ones, stops it. --clock-table
+FILE writes FILE instead (it must read and parse: the unit's table,
+for an A/B on the bench). A malformed table line is named by its
+number only, never echoed. Codes 1 and 2 keep the unit's tables;
+mho-start keeps writing the unit's table. `oos-fpgad clock-table`
+prints OOS's table in the units' file format, `--compare FILE` the
+comparison with its counts (exit code 1 beyond the documented
+differences). An option of the MHO900's commands given without its
+value is refused instead of falling back to the default.
+tools/pr-gate.sh classes the new file as a hardware path (live).
+docs/protocols/mho-acquisition.md section 1.1 describes the plan, the
+rules and the differences; docs/mho.md the commands. Tests: every
+register written once and inside the data sheet's map or in the stock
+system's place outside it, the recommended order with SYNC_MODE 3
+after 0x13E, PLL2 at 200 x OSCin, the outputs' dividers and formats,
+the fields taken from the stock system in every group, the comparison
+with made-up tables (a changed PLL2 prescaler or doubler beside the
+documented OSCin_FREQ difference, a documented register missing or
+written twice, an equal register written twice, SDCLKout5 or 7 off,
+all refused), options without values, a malformed line not echoed,
+and that no value of a unit's table is printed.
+
+Behaviour: on the MHO900 the bring-up's clock step writes OOS's own
+table on hardware code 3 and up (after comparing the unit's with it)
+instead of the unit's, and takes --clock-table; oos-fpgad has the
+command clock-table (read only), and its help names both; an option
+without its value is refused (also by mho-start). The DHO800/DHO900
+are unchanged.
+---
+ changelog.d/mho-clock-table.md    |   6 +
+ docs/mho.md                       |  21 +-
+ docs/protocols/mho-acquisition.md |  83 ++-
+ fpgad/src/mho/bringup.rs          |  64 ++-
+ fpgad/src/mho/clocktable.rs       | 142 ++++++
+ fpgad/src/mho/mod.rs              |  64 ++-
+ fpgad/src/mho/start.rs            |   2 +-
+ hal/src/mho/bringup.rs            |  15 +-
+ hal/src/mho/lmk04826.rs           | 809 ++++++++++++++++++++++++++++++
+ hal/src/mho/mod.rs                |   1 +
+ tools/pr-gate.sh                  |   2 +-
+ 11 files changed, 1176 insertions(+), 33 deletions(-)
+ create mode 100644 changelog.d/mho-clock-table.md
+ create mode 100644 fpgad/src/mho/clocktable.rs
+ create mode 100644 hal/src/mho/lmk04826.rs
+
+diff --git a/changelog.d/mho-clock-table.md b/changelog.d/mho-clock-table.md
+new file mode 100644
+index 00000000..9e6a078a
+--- /dev/null
++++ b/changelog.d/mho-clock-table.md
+@@ -0,0 +1,6 @@
++Changed:
++
++- MHO900 bring-up: the clock step writes OOS's own table of the clock chip on hardware code 3 and up, each register
++  from the chip's data sheet and, where the data sheet leaves a choice open, at the stock value, after comparing the
++  unit's table with it; `--clock-table FILE` writes another table, and `oos-fpgad clock-table --compare FILE` shows
++  where a unit's table differs, without its values ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 78781cae..88ce76da 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -190,7 +190,8 @@ install still changes the card. What keeps it small:
+ `oos-fpgad bringup --hw-code N --yes` over SSH starts the acquisition board the way the stock system does
+ (protocols/mho-acquisition.md, section 1) and stops at the first step that fails, saying what it saw. Nothing starts it
+ by itself, and nothing of it outlasts a power-off. **Verified on the unit** (hp197's MHO98, hardware code 3, mho-dev-5,
+-GitHub issue #4) up to `pcie`: the clock chip reads TI's vendor ID before and after its 136 words, the FPGA takes the
++GitHub issue #4) up to `pcie`: the clock chip reads TI's vendor ID before and after the unit's 136 words (the bring-up
++then wrote the unit's table), the FPGA takes the
+ unit's image in 3.0 s and raises DONE, the PCIe link trains at 5.0 GT/s on four lanes (the DHO800/DHO900: two), xdma
+ binds the endpoint 10ee:7024 with a 64 KiB and a 16 MiB BAR, and the FPGA version reads 0x20260110, the value
+ mho-check.py reads under the stock system. The `adc` step is verified on that MHO98 and on an MHO934 (issue #248),
+@@ -200,13 +201,19 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | step | what it does | what it reads back |
+ |---|---|---|
+ | `power` | `adc_power`, `afe_power` = 1 (GPIO0_A1, GPIO0_A2) | |
+-| `clock` | reads the clock chip's five ID registers over the 3-wire bus (GPIO1_C1..C3); only when they are an LMK04826's it pulses `sysref_reset` (GPIO1_C6: 1 for 1 ms, then 0, as the stock start does) and writes the unit's own table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code), register 0 with its bit 4 (`SPI_3WIRE_DIS`) cleared as the stock start sends it | the five ID registers before and after, then the PLL2 lock read-back (0x15f, 0x16e, 0x183); the step fails unless the ID is the LMK04826's both times and the read-back is valid (a status multiplexer on the PLL2 lock detect, the loss latch not held clear) and reads PLL2 locked with no loss latched |
++| `clock` | reads the clock chip's five ID registers over the 3-wire bus (GPIO1_C1..C3); only when they are an LMK04826's it pulses `sysref_reset` (GPIO1_C6: 1 for 1 ms, then 0, as the stock start does) and writes OOS's own table (hardware code 3 and up; protocols/mho-acquisition.md, section 1.1) or, on codes 1 and 2 and with `--clock-table FILE`, the unit's table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code) or FILE, register 0 with its bit 4 (`SPI_3WIRE_DIS`) cleared as the stock start sends it | the five ID registers before and after, then the PLL2 lock read-back (0x15f, 0x16e, 0x183); the step fails unless the ID is the LMK04826's both times and the read-back is valid (a status multiplexer on the PLL2 lock detect, the loss latch not held clear) and reads PLL2 locked with no loss latched |
+ | `fpga` | `fpga_power` = 1 (GPIO1_A0); PROGRAM_B (GPIO1_B5) low, then high; the unit's own image from `/rigol/FPGA` (`acq::fpga_image`) over `/dev/spidev5.0` at 25 MHz (slave serial; the name comes from the device tree's `spi5` alias, without which the port is `/dev/spidev2.0`); 5 s | INIT_B (GPIO2_C7) and DONE (GPIO2_C4) |
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210 (62500 on the DHO800/DHO900), then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set |
+ 
+ `--until power|clock|fpga|pcie|adc` ends after that step (`adc`, the last, without it); without `--yes` it only says what it would do and reads the
+-hardware-code straps. The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
++hardware-code straps. With OOS's own clock table it first compares the unit's table with it, register by register and
++without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
++on when the unit's table is missing, unreadable or malformed, or differs beyond the per-field differences documented
++in `lmk04826::DIFFERENCES`; `--clock-table
++/rigol/resource/conf/init_all_clock_V00_03.txt` writes the unit's table instead, for a comparison on the bench. The
++own table is **verified on the unit** (an MHO984, hardware code 3): PLL2 locks and the clock meter reads 49999.
++The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
+ far), because how the straps map to it is not known yet. The clock chip's frame is that of its data sheet (TI
+ SNAS605AS: 24 bits, MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The
+ five ID registers, the `sysref_reset` pulse, register 0 sent without bit 4 and the lock read-back are those of the
+@@ -218,6 +225,14 @@ What it answers: whether the board's supplies, clock chip and FPGA come up under
+ read as under the stock system. The next steps (the ADCs and their data lines, the front ends, a first record) build on
+ its output.
+ 
++### The clock chip's table (read only)
++
++`oos-fpgad clock-table` prints OOS's own table of the clock chip in the units' file format; `oos-fpgad clock-table
++--compare FILE` compares a unit's table with it: one line per register (equal, differs in the documented fields only
++or beyond them, written another number of times, or written by one only, with the documented reason), then the
++counts, and exit code 0 when no difference goes beyond the documented ones. It never prints a value
++of the unit's table ([protocols/mho-acquisition.md](protocols/mho-acquisition.md), section 1.1).
++
+ ### The calibration files (read only)
+ 
+ `oos-fpgad calfiles` reads the unit's calibration files in `/rigol/data` (and the stock defaults in
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 634f391b..5ad07626 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -32,8 +32,9 @@ depend on it. Code 1 is an early board; codes 2 and up are later ones.
+ The clock tables are TI register words: 136 lines `R<n> 0x<aaaadd>`, 24 bits = register address (bits 23:8) and data
+ (bits 7:0), the fields apart by a tab; the first line, a reset of R0, carries a label: `R0 (INIT)` then `0x000090`
+ (verified on a unit: the bring-up's error on an MHO98, GitHub issue #4). They are the unit's own files `/rigol/resource/conf/init_all_clock_V00_01.txt`
+-(code 1), `_V00_02.txt` (code 2) and `_V00_03.txt` (codes 3 and up) (platform probe). OOS ships none of them; the
+-bring-up of docs/mho.md reads the unit's own at run time, as it reads the FPGA image. The bus: chip select gpio 50
++(code 1), `_V00_02.txt` (code 2) and `_V00_03.txt` (codes 3 and up) (platform probe). OOS ships none of them: for
++codes 3 and up it has a table of its own (section 1.1), and for codes 1 and 2 the bring-up of docs/mho.md reads the
++unit's own at run time, as it reads the FPGA image. The bus: chip select gpio 50
+ (active low, idle high), clock gpio 49 (idle low), one data line gpio 51, and `sysref_reset` gpio 54, left at 0 by the
+ stock system (platform probe). The stock clock driver takes these four lines and no others. gpio 52 (GPIO1_C4), listed
+ as `reset` beside them in the platform probe, is the DSI panel's reset, as on the DHO: under OOS the panel driver holds
+@@ -59,6 +60,84 @@ selects the PLL2 lock detect (2; the data sheet makes the read-back valid only t
+ it holds the loss latch clear, so a loss could not be seen), bit 1 is set and bit 2 clear. The message tells these
+ cases apart.
+ 
++### 1.1 OOS's own clock table (hardware code 3 and up)
++
++`hal/src/mho/lmk04826.rs` holds the clock chip's table as OOS's own source: each register composed from its named
++fields with the meaning of TI's data sheet (SNAS605AS, revision AS, May 2020; the section and table of each register
++are named in the code), in the data sheet's recommended order (section 9.5.1: register 0 with RESET, 0x000 to 0x165,
++0x171, 0x172, 0x17C, 0x17D, then 0x166 to 0x1FFF; writing 0x168 starts the VCO calibration). It writes 127 words;
++read-only registers are not written. **Verified on the unit** (an MHO984, hardware code 3): PLL2 locks and the FPGA's
++clock meter reads 49999.
++
++What the board needs is the clock plan of the stock table for code 3 and up, known from the stock software and the
++data sheet (assumed where marked):
++
++| part | setting |
++|---|---|
++| mode | single loop (data sheet 9.4.3, table 8): PLL1 powered down, the reference on OSCin straight into PLL2 |
++| PLL2 | reference divider 1, the doubler on, prescaler 2, feedback divider 50: the VCO (VCO0) at 200 × OSCin. The stock software's timing fits a 2 GHz VCO and so a 10 MHz OSCin (assumed: neither is measured; 2 GHz is above VCO0's guaranteed 1840 to 1970 MHz) |
++| DCLKout2 | ÷8 (250 MHz at 2 GHz), LVDS, with duty cycle correction |
++| DCLKout4, SDCLKout5 | ÷20 (100 MHz), LVPECL 1600 mV; the same device clock, LVDS (the FPGA's control clock, which its count at 0x1210 needs: section 4) |
++| DCLKout6, SDCLKout7 | the VCO (2 GHz), LVDS; the same device clock, LVDS (consumer not known) |
++| DCLKout8, SDCLKout9 | ÷2 (1 GHz), LCPECL; SYSREF, LCPECL |
++| DCLKout10, SDCLKout11 | ÷16 (125 MHz), LVDS; SYSREF, LVPECL 1600 mV |
++| OSCout | the buffered OSCin, LVCMOS |
++| groups 0/1, 12/13 and SDCLKout3 | powered down (SDCLKout3: format off) |
++| SYSREF | the pulser, with requests from the SYNC/SYSREF_REQ pin enabled (continuous pulses while it is asserted) and SYNC_MODE 3 (a write of SYSREF_PULSE_CNT starts a pulse train), as the stock system sets it; divider 320 (6.25 MHz); the local SYSREF digital delay two VCO cycles in every group, as the stock system sets it; no divider is reset by SYSREF (every SYNC_DIS bit set) |
++| status pins | Status_LD2 the PLL2 lock detect (which makes the lock bit of 0x183 valid), Status_LD1 the PLL1 lock detect (low), both push-pull |
++
++Which device each output feeds is not known (the board's nets are not traced); the code names leads (the ADCs'
++sample clock on DCLKout6, the generator DAC's clock and SYSREF on DCLKout8/SDCLKout9, a transceiver reference and
++SYSREF for its link on DCLKout10/SDCLKout11, the second ADC's sample clock on SDCLKout7), all assumed. A field the
++plan does not set: a value the data sheet requires is written so (the fixed registers 0x145, 0x171, 0x172, the
++LMK04826's OPT_REG values, the PLL2 lock window, SYSREF_CLR cleared); a field without effect in this mode (PLL1, its
++inputs and holdover, the fields of a powered-down output, delays not used) keeps its power-on default or is turned off;
++where the data sheet's own definition calls for a value, that value. Where the data sheet leaves a choice open and
++nothing explains one value over another, the table takes the stock system's value, named with its field: the local
++SYSREF digital delay `SDCLKoutY_DDLY` (two VCO cycles), `SYNC_MODE` 3, DCLKout8's glitchless analog-delay power
++`DCLKout8_ADLYg_PD` 0. The ten registers the stock system writes outside the data sheet's register map (0x102 + 4·X
++of each group, 0x55; 0x189 to 0x18B, 0) are written as it writes them, in its place: their meaning and reset values are
++not known (the build's gap G-ACQ-12).
++
++An SDCLKout is not switched off by `SDCLKoutY_PD`. In the data sheet's figure 12 that bit powers down only the
++output's SYSREF path (digital delay, half step, analog delay); the device clock reaches `SDCLKoutY_MUX` outside it,
++and table 24 puts the output into the `SDCLKoutY_DIS_MODE` state, which for mode 0 is "active in normal operation"
++(section 11.1.1.5 too: `SDCLKoutY_PD` "can be set" where a pair uses no SYSREF). With `SDCLKoutY_MUX` on the device
++clock the output carries its group's device clock; only `SDCLKoutY_FMT` = 0 powers it down. OOS's first table read
++`SDCLKoutY_PD` as the output's power-down and turned SDCLKout5 and 7 off as unused. On an MHO984 (one power-on, PLL2
++locked in every run) the FPGA's count at 0x1210 (section 4) then read 0; with SDCLKout5 on it read 49999, as with the
++units' tables, with SDCLKout7 alone on it read 0, and the stock table with these two outputs off read 0 too.
++SDCLKout5 is therefore a clock that count needs, taken to be the FPGA's control clock (its LVDS format matches the
++FPGA image's LVDS input for that clock; from an analysis of the image, assumed). The count does not need SDCLKout7;
++it is on as in the units' tables, consumer not known.
++
++`oos-fpgad clock-table --compare FILE` compares a unit's table with OOS's register by register (register 0 as sent,
++bit 4 cleared): equal, differs (in the documented fields only, or beyond them), written another number of times, or
++written by one only, with the documented reason, and the counts; it never prints a value of the unit's table. A
++difference is allowed only as `lmk04826::DIFFERENCES` documents it, per field: for each register the bits that may
++differ (both tables writing it as often), or that only the unit's table writes it. Another bit, a register missing or
++written another number of times is a difference beyond the documented ones. Against the code-3 table of the stock
++update and of two MHO984s (one per unit, the same result): 135 registers, 113 equal, 13 differ, 0 written another
++number of times, 0 only in OOS's table, 9 only in the unit's, none beyond the documented differences:
++
++| registers | fields that may differ, why |
++|---|---|
++| 0x003–0x006, 0x00C, 0x00D, 0x184, 0x185, 0x188 | read-only (ID and read-back registers): a write has no effect |
++| 0x100, 0x107, 0x130, 0x137 | any field of the powered-down groups 0/1 and 12/13: no effect |
++| 0x11B, 0x123 | DCLKoutX_ADLY and _ADLY_MUX, used only with another output mux: no effect |
++| 0x146, 0x14E, 0x156, 0x15A | any PLL1, CLKin or holdover field there: no effect with PLL1 powered down |
++| 0x147 | CLKin_SEL_MODE, CLKin1_OUT_MUX, CLKin0_OUT_MUX: both inputs routed off, as the data sheet's table 8 has it for single-loop mode |
++| 0x162 | OSCin_FREQ only (PLL2_P and the doubler must be equal): OOS sets 0 to 63 MHz, the range of every reference with which PLL2 can lock at 200 × OSCin; the stock table sets another range and locks all the same (why is not known); with OOS's range PLL2 locked and the FPGA's clock count read 49999 on an MHO984 (2026-12-06) |
++| 0x165 | PLL2_N_CAL[7:0], used only in cascaded zero-delay mode: OOS sets it to PLL2_N |
++
++The bring-up (`oos-fpgad bringup`, docs/mho.md) writes OOS's table for codes 3 and up. Before anything is switched
++on it reads the unit's `init_all_clock_V00_03.txt` and compares it with OOS's; it stops when that file is missing,
++unreadable or malformed (a malformed line is named by its number only) or differs beyond the documented differences.
++`--clock-table FILE` writes FILE instead (a file that reads and parses: the unit's table, for a comparison on the
++bench). An option given without its value is refused. Codes 1 and 2 keep
++the unit's tables: their PLL2 and outputs differ from code 3's, and no own table is written for them yet. mho-start
++writes the unit's table as before.
++
+ The FPGA image is chosen by the hardware code; the file is the unit's own under `/rigol/FPGA` (OOS may read it at run
+ time, it cannot ship it, ADR 0013):
+ 
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 156edb56..1c43cb09 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -3,12 +3,12 @@
+ 
+ //! `oos-fpgad bringup`: the first bring-up step of the MHO900's acquisition board, run by hand (docs/mho.md,
+ //! "Bring-up, step 1"). The stock order of docs/protocols/mho-acquisition.md, section 1: supplies of the ADCs and front
+-//! ends, the sample clock (the unit's own table over the 3-wire bus, after its ID was read back, then the ID and the
+-//! PLL2 lock read back), the FPGA supply, the
++//! ends, the sample clock (OOS's own table, or the unit's on hardware codes 1 and 2, over the 3-wire bus, after its ID
++//! was read back, then the ID and the PLL2 lock read back), the FPGA supply, the
+ //! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the ADCs through
+ //! the FPGA's SPI bridge, read only. Each step says
+-//! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition. Not yet
+-//! verified on hardware.
++//! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition.
++//! **Verified on the unit** (an MHO984, hardware code 3).
+ 
+ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, bringup as b};
+@@ -37,7 +37,14 @@ pub(super) fn run(args: &[String]) -> i32 {
+         eprintln!("oos-fpgad bringup: no clock table or FPGA image is known for hardware code {}", code);
+         return 2;
+     };
+-    println!("bringup: hardware code {} (given), clock table {}, FPGA image {}", code, table, image);
++    println!("bringup: hardware code {} (given), FPGA image {}", code, image);
++    let (words, source) = match clock_source(code, super::opt(args, "--clock-table"), table) {
++        Ok(t) => t,
++        Err(e) => {
++            println!("bringup: clock FAILED: {}", e);
++            return 1;
++        }
++    };
+     straps();
+     if !args.iter().any(|a| a == "--yes") {
+         println!(
+@@ -48,7 +55,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+     }
+     let steps: [Stage; 5] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+-        ("clock", &|| clock(table)),
++        ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+         ("adc", &adc),
+@@ -155,14 +162,45 @@ impl Pll {
+     }
+ }
+ 
+-/// The sample clock: the chip's five ID registers first (a wrong bus, line or chip stops here, before anything is
+-/// written), the `sysref_reset` pulse, the unit's table with register 0 keeping the 3-wire mode, then the ID again and
+-/// the PLL2 lock read-back; the step fails unless both are as an LMK04826 with a locked PLL2 reads them.
+-pub(super) fn clock(table: &str) -> Result<(), String> {
++/// The clock table to write and what it is: the file given with `--clock-table` (it must read and parse); else for
++/// hardware code 3 and up OOS's own table (hal/src/mho/lmk04826.rs), after the unit's table was read and compared with
++/// it register by register (counts and the registers whose difference is not documented, no values); for codes 1 and
++/// 2 the unit's own table, as OOS's covers code 3 and up only. Any error (the unit's file missing, unreadable or
++/// malformed, or a difference beyond the documented ones) stops the bring-up before anything is switched on.
++fn clock_source(code: u32, given: Option<&str>, table: &str) -> Result<(Vec<u32>, String), String> {
++    use oos_hal::mho::lmk04826 as lmk;
++    if let Some(f) = given {
++        return Ok((super::clocktable::unit_table(f)?, format!("the table {} (given)", f)));
++    }
++    let unit = format!("{}/{}", b::CLOCK_DIR, table);
++    let own = (3..=11).contains(&code);
++    let needed = if own { "for the comparison" } else { "on this hardware code" };
++    let words = super::clocktable::unit_table(&unit).map_err(|e| format!("the unit's table, needed {}: {}", needed, e))?;
++    if !own {
++        return Ok((words, format!("the unit's table {} (OOS's own is for hardware code 3 and up)", unit)));
++    }
++    if !super::clocktable::report(&unit, &words, false, &mut std::io::stdout()) {
++        return Err(format!(
++            "the unit's table differs from OOS's beyond the documented differences (above); nothing switched on or \
++             written. `--clock-table {}` writes the unit's table instead",
++            unit
++        ));
++    }
++    Ok((lmk::table(), "OOS's own table (hal/src/mho/lmk04826.rs)".into()))
++}
++
++/// The sample clock from the unit's table `table` in `b::CLOCK_DIR` (mho-start).
++pub(super) fn clock_file(table: &str) -> Result<(), String> {
+     let path = format!("{}/{}", b::CLOCK_DIR, table);
+-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path, e))?;
+-    let words = b::parse_clock_table(&text).map_err(|e| format!("{}: {}", path, e))?;
+-    println!("bringup: {} holds {} register words", path, words.len());
++    clock(&super::clocktable::unit_table(&path)?, &path)
++}
++
++/// The sample clock: the chip's five ID registers first (a wrong bus, line or chip stops here, before anything is
++/// written), the `sysref_reset` pulse, the table `words` (`source` says which) with register 0 keeping the 3-wire
++/// mode, then the ID again and the PLL2 lock read-back; the step fails unless both are as an LMK04826 with a locked
++/// PLL2 reads them.
++pub(super) fn clock(words: &[u32], source: &str) -> Result<(), String> {
++    println!("bringup: {}: {} register words", source, words.len());
+     let mut pll = Pll::open()?;
+     let id = |pll: &mut Pll| -> Result<Vec<u8>, String> {
+         let mut v = Vec::new();
+diff --git a/fpgad/src/mho/clocktable.rs b/fpgad/src/mho/clocktable.rs
+new file mode 100644
+index 00000000..ee3efc6f
+--- /dev/null
++++ b/fpgad/src/mho/clocktable.rs
+@@ -0,0 +1,142 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! `oos-fpgad clock-table [--compare FILE]`: OOS's own table of the clock chip (hal/src/mho/lmk04826.rs), printed in
++//! the units' file format, or compared register by register with a unit's table: per register whether both write the
++//! same values, differ, or only one writes it, and the counts. A unit's values are never printed. Reads only.
++
++use oos_hal::mho::{bringup as b, lmk04826 as lmk};
++use std::io::Write;
++
++pub(super) fn run(args: &[String]) -> i32 {
++    let mut out = std::io::stdout();
++    let Some(path) = super::opt(args, "--compare") else {
++        for w in lmk::table() {
++            let _ = writeln!(out, "R{}\t0x{:06x}", w >> 8, w);
++        }
++        return 0;
++    };
++    match unit_table(path) {
++        Ok(unit) => {
++            if report(path, &unit, true, &mut out) {
++                0
++            } else {
++                1
++            }
++        }
++        Err(e) => {
++            eprintln!("oos-fpgad clock-table: {}", e);
++            2
++        }
++    }
++}
++
++/// The words of a unit's table file.
++pub(super) fn unit_table(path: &str) -> Result<Vec<u32>, String> {
++    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path, e))?;
++    b::parse_clock_table(&text).map_err(|e| format!("{}: {}", path, e))
++}
++
++/// Prints the comparison of OOS's table with the unit's `unit` (read from `name`): one line per register (`all`), or
++/// only for those whose difference is not documented, then the counts. True when every difference is one
++/// `lmk::DIFFERENCES` allows: in its documented fields only, or a register only the unit's table writes where that is
++/// documented. Never a value: a difference names the register, and whether it stays in the documented fields.
++pub(super) fn report(name: &str, unit: &[u32], all: bool, out: &mut impl Write) -> bool {
++    use lmk::Cmp;
++    let cmp = lmk::compare(&lmk::table(), unit);
++    let _ = writeln!(
++        out,
++        "clock-table: OOS's table against {} ({} words), per register (register 0 as sent, bit 4 cleared); no values",
++        name,
++        unit.len()
++    );
++    for &(a, c) in &cmp {
++        let ok = lmk::documented(a, c);
++        let what = match c {
++            Cmp::Equal => "equal".to_string(),
++            Cmp::Differs { .. } if ok => "differs in the documented fields only".into(),
++            Cmp::Differs { .. } => "differs beyond the documented fields".into(),
++            Cmp::Count { own, unit } => format!("written {} times in OOS's table, {} in the unit's", own, unit),
++            Cmp::OnlyOwn => "only in OOS's table".into(),
++            Cmp::OnlyUnit => "only in the unit's table".into(),
++        };
++        let why = match (c, ok, lmk::why(a)) {
++            (Cmp::Equal, ..) => String::new(),
++            (_, true, Some(w)) => format!(" (documented: {})", w),
++            (_, false, Some(w)) => format!(" (NOT as documented: {})", w),
++            (_, _, None) => " (NOT documented)".into(),
++        };
++        if all || !ok {
++            let _ = writeln!(out, "R{} {:#06x}: {}{}", a, a, what, why);
++        }
++    }
++    let n = |f: &dyn Fn(&Cmp) -> bool| cmp.iter().filter(|c| f(&c.1)).count();
++    let bad = lmk::unexpected(&cmp);
++    let _ = writeln!(
++        out,
++        "clock-table: {} registers: {} equal, {} differ, {} written another number of times, {} only in OOS's table, {} \
++         only in the unit's; {} beyond the documented differences",
++        cmp.len(),
++        n(&|c| *c == Cmp::Equal),
++        n(&|c| matches!(c, Cmp::Differs { .. })),
++        n(&|c| matches!(c, Cmp::Count { .. })),
++        n(&|c| *c == Cmp::OnlyOwn),
++        n(&|c| *c == Cmp::OnlyUnit),
++        bad.len()
++    );
++    bad.is_empty()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Break it catches: a unit's value in the output, an undocumented difference passed, a difference not counted.
++    #[test]
++    fn the_comparison_prints_registers_and_counts_never_values() {
++        let own = lmk::table();
++        let mut out = Vec::new();
++        assert!(report("same", &own, true, &mut out));
++        let text = String::from_utf8(out).unwrap();
++        assert!(text.contains(&format!("{} equal, 0 differ, 0 written another", own.len() - 1)), "{}", text);
++
++        // a made-up unit table: register 0x161 with another value, 0x1f0 written, 0x145 left out, and 0x003 written
++        // (read-only: a documented difference)
++        let mut unit: Vec<u32> = own.iter().copied().filter(|w| w >> 8 != 0x145).collect();
++        let at = unit.iter().position(|w| w >> 8 == 0x161).unwrap();
++        unit[at] = 0x0161ab;
++        unit.extend([0x01f001, 0x000306]);
++        let mut out = Vec::new();
++        let ok = report("unit", &unit, true, &mut out);
++        let text = String::from_utf8(out).unwrap();
++        assert!(!ok, "{}", text);
++        assert!(text.contains("R353 0x0161: differs beyond the documented fields (NOT documented)"), "{}", text);
++        assert!(text.contains("R496 0x01f0: only in the unit's table (NOT documented)"), "{}", text);
++        assert!(text.contains("R3 0x0003: only in the unit's table (documented: read-only"), "{}", text);
++        assert!(text.contains("R325 0x0145: only in OOS's table"), "{}", text);
++        assert!(
++            text.contains("1 differ, 0 written another number of times, 1 only in OOS's table, 2 only in the unit's; 3 \
++                           beyond the documented differences"),
++            "{}",
++            text
++        );
++        assert!(!text.contains("0xab") && !text.contains("0161ab"), "no unit value: {}", text);
++        // the bring-up's short form: only the undocumented registers and the counts
++        let mut out = Vec::new();
++        report("unit", &unit, false, &mut out);
++        let text = String::from_utf8(out).unwrap();
++        assert_eq!(text.lines().count(), 5, "{}", text);
++        assert!(!text.contains(": equal"), "{}", text);
++
++        // 0x162 with its prescaler changed: a documented register, but not a documented field; 0x168 written twice
++        let mut unit = own.clone();
++        let at = unit.iter().position(|w| w >> 8 == 0x162).unwrap();
++        unit[at] ^= 1 << 5;
++        unit.push(own[own.iter().position(|w| w >> 8 == 0x168).unwrap()]);
++        let mut out = Vec::new();
++        assert!(!report("unit", &unit, false, &mut out));
++        let text = String::from_utf8(out).unwrap();
++        assert!(text.contains("R354 0x0162: differs beyond the documented fields (NOT as documented: OSCin_FREQ"), "{}", text);
++        assert!(text.contains("R360 0x0168: written 1 times in OOS's table, 2 in the unit's (NOT documented)"), "{}", text);
++    }
++}
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 5db406e9..f218251e 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -2,13 +2,14 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+-//! the two commands below are run by hand by owners who test them.
++//! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+-//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc] [--yes]
++//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc] [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+-//!       supplies, the sample clock from the unit's own table (it goes on only when the clock chip reads as an LMK04826
+-//!       before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile: lost at
+-//!       power-off), PCIe, and a read of the first registers. Not yet verified on hardware.
++//!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
++//!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
++//!       LMK04826 before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile:
++//!       lost at power-off), PCIe, and a read of the first registers. Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -26,11 +27,17 @@
+ //!       whether its CRCs and length pass and its record counts, then the record of cal_vertical.hex that CH4 at
+ //!       1 MOhm, 50 mV/div and full bandwidth selects; the record's values only with `--values` (docs/mho.md).
+ //!
++//!   oos-fpgad clock-table [--compare FILE]
++//!       OOS's own table of the clock chip in the units' file format, or (`--compare`) compared register by register
++//!       with a unit's table FILE: equal, differs, or written by one only, with the documented reason, and the counts;
++//!       never a value of the unit's table. Reads only.
++//!
+ //! Every other command but `model` (answered by the neutral part) and `help` is refused.
+ 
+ #[cfg(target_os = "linux")]
+ mod bringup;
+ mod calfiles;
++mod clocktable;
+ #[cfg(target_os = "linux")]
+ mod start;
+ 
+@@ -39,17 +46,46 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+ }
+ 
++/// The options of the commands here that take a value.
++const VALUED: [&str; 11] = [
++    "--hw-code",
++    "--until",
++    "--clock-table",
++    "--compare",
++    "--dir",
++    "--model",
++    "--snapshot",
++    "--init",
++    "--capture",
++    "--recipe",
++    "--n",
++];
++
++/// The first option of `VALUED` in `args` without its value (last, or followed by another option): such a command
++/// line is refused rather than run with the default in place of the missing value.
++fn missing_value(args: &[String]) -> Option<&str> {
++    args.iter().enumerate().find_map(|(i, a)| {
++        let next = args.get(i + 1).map(|s| s.as_str());
++        (VALUED.contains(&a.as_str()) && next.is_none_or(|n| n.starts_with("--"))).then_some(a.as_str())
++    })
++}
++
+ /// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
+ /// code 3.
+ pub(crate) fn run(cmd: &str, args: &[String]) {
+     let family = oos_hal::target::ACTIVE.family_name;
++    if let Some(o) = missing_value(args) {
++        eprintln!("oos-fpgad {}: {} needs a value", cmd, o);
++        std::process::exit(2);
++    }
+     match cmd {
+         "help" | "--help" | "-h" => {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc] \
+-                 [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
++                 [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+-                 files, read only. Nothing else drives {} hardware.",
++                 files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
++                 only. Nothing else drives {} hardware.",
+                 family, family
+             );
+         }
+@@ -64,6 +100,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+             }
+         }
+         "calfiles" => std::process::exit(calfiles::run(args)),
++        "clock-table" => std::process::exit(clocktable::run(args)),
+         "mho-start" => {
+             #[cfg(target_os = "linux")]
+             std::process::exit(start::run(args));
+@@ -80,3 +117,16 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    // Break it catches: `--clock-table` or `--compare` without a file taken as no option (the default table used).
++    #[test]
++    fn an_option_without_its_value_is_refused() {
++        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        assert_eq!(super::missing_value(&a(&["--hw-code", "3", "--clock-table"])), Some("--clock-table"));
++        assert_eq!(super::missing_value(&a(&["--compare", "--yes"])), Some("--compare"));
++        assert_eq!(super::missing_value(&a(&["--hw-code", "3", "--clock-table", "f", "--yes"])), None);
++        assert_eq!(super::missing_value(&a(&["--values"])), None);
++    }
++}
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index f6a894fd..afdf6e05 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -194,7 +194,7 @@ fn bring_up(args: &[String], table: &str, image: &str) -> Result<(), i32> {
+     if !args.iter().any(|a| a == "--no-bringup") {
+         let up: [super::bringup::Stage; 4] = [
+             ("power", &|| super::bringup::power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+-            ("clock", &|| super::bringup::clock(table)),
++            ("clock", &|| super::bringup::clock_file(table)),
+             ("fpga", &|| super::bringup::power(&[b::line::FPGA_POWER]).and_then(|_| super::bringup::fpga(image))),
+             ("pcie", &super::bringup::pcie),
+         ];
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index e458b143..6e0c2ede 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -2,10 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ //! The first bring-up of the MHO900's acquisition board under OOS (docs/mho.md, "Bring-up, step 1";
+-//! docs/protocols/mho-acquisition.md, section 1): the supplies, the sample clock from the unit's own register table,
+-//! the FPGA from the unit's own image, then PCIe. These are the pure parts: the GPIO lines by name, the clock table's
+-//! words and their frames on the 3-wire bus, and the payload of a bitstream file. `oos-fpgad bringup` runs them, only
+-//! when an owner starts it by hand.
++//! docs/protocols/mho-acquisition.md, section 1): the supplies, the sample clock from OOS's own register table
++//! (`lmk04826`; the unit's own on hardware codes 1 and 2), the FPGA from the unit's own image, then PCIe. These are the
++//! pure parts: the GPIO lines by name, the clock table's words and their frames on the 3-wire bus, and the payload of a
++//! bitstream file. `oos-fpgad bringup` runs them, only when an owner starts it by hand.
+ //!
+ //! **Verified on the unit** (an MHO984, hardware code 3).
+ //! The lines, the order and the files are those of the stock system (platform
+@@ -73,7 +73,7 @@ pub fn clock_table(hw_code: u32) -> Option<&'static str> {
+ /// fields apart by a tab or spaces. A line may carry a label in brackets after `R<n>`: the first line of the units'
+ /// tables is `R0 (INIT)` with the reset word 0x000090 (verified on a unit: hp197's MHO98 in GitHub issue #4). Empty
+ /// lines are passed over; anything else, a word with the read bit (23), more than 24 bits or an address that is not
+-/// `<n>` is an error.
++/// `<n>` is an error, which names the line by its number only.
+ pub fn parse_clock_table(text: &str) -> Result<Vec<u32>, String> {
+     let mut words = Vec::new();
+     for (n, l) in text.lines().enumerate() {
+@@ -81,7 +81,8 @@ pub fn parse_clock_table(text: &str) -> Result<Vec<u32>, String> {
+         if l.is_empty() {
+             continue;
+         }
+-        let bad = |what: &str| format!("line {}: {:?} is not `R<n> 0x<word>`{}", n + 1, l, what);
++        // the line itself is not repeated: it is a word of the unit's table
++        let bad = |what: &str| format!("line {}: not `R<n> 0x<word>`{}", n + 1, what);
+         let f: Vec<&str> = l.split_whitespace().collect();
+         let (r, v) = match f[..] {
+             [r, v] => (r, v),
+@@ -273,6 +274,8 @@ mod tests {
+         assert!(parse_clock_table("R0 90").is_err());
+         assert!(parse_clock_table("X0 0x000090").is_err());
+         assert!(parse_clock_table("R0 0x000090 extra").is_err());
++        let e = parse_clock_table("R0 0x000090\nR354 0x0163ab\n").unwrap_err();
++        assert!(e.starts_with("line 2:") && !e.contains("63ab") && !e.contains("R354"), "no word repeated: {}", e);
+     }
+ 
+     // Break it catches: register 0 sent with the 3-wire mode turned off (the read-back after the table is lost), the
+diff --git a/hal/src/mho/lmk04826.rs b/hal/src/mho/lmk04826.rs
+new file mode 100644
+index 00000000..11a31799
+--- /dev/null
++++ b/hal/src/mho/lmk04826.rs
+@@ -0,0 +1,809 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The register table of the MHO900's clock chip, a TI LMK04826, as OOS's own source (docs/protocols/mho-acquisition.md,
++//! section 1.1): every register composed from its named fields with the meaning TI's data sheet gives them (TI
++//! SNAS605AS, "LMK0482x Ultra Low-Noise JESD204B Compliant Clock Jitter Cleaner With Dual Loop PLLs", revision AS,
++//! May 2020; sections and tables named at each register). No byte of a stock table is in it.
++//!
++//! What the board needs is the clock plan the stock table of hardware code 3 and up sets, as far as it is known from
++//! the stock software and the data sheet (hardware codes 1 and 2 have tables of their own; the bring-up writes the
++//! unit's for them):
++//!
++//! - **single-loop mode** (section 9.4.3, table 8): PLL1 powered down, the reference on OSCin straight into PLL2;
++//! - **PLL2**: reference divider 1, the reference doubler on, prescaler 2, feedback divider 50, so the VCO runs at
++//!   200 × OSCin on VCO0. The stock software's timing (a 250 ps sample period, a 4 ns FPGA clock, a 1 GHz generator
++//!   DAC reference) fits a 2 GHz VCO and so a 10 MHz OSCin; neither frequency has been measured, and 2 GHz is above the
++//!   LMK04826's guaranteed VCO0 range of 1840 to 1970 MHz (data sheet, electrical characteristics);
++//! - **outputs** (by divider at that VCO): DCLKout2 ÷8 (250 MHz, LVDS, with duty cycle correction), DCLKout4 ÷20
++//!   (100 MHz, LVPECL 1600 mV) with the same clock on SDCLKout5 (LVDS), DCLKout6 the VCO itself (2 GHz, LVDS) with the
++//!   same clock on SDCLKout7 (LVDS), DCLKout8 ÷2 (1 GHz, LCPECL) with SYSREF on SDCLKout9 (LCPECL), DCLKout10 ÷16
++//!   (125 MHz, LVDS) with SYSREF on SDCLKout11 (LVPECL 1600 mV), OSCout the buffered OSCin (LVCMOS); SDCLKout3 and the
++//!   groups 0/1 and 12/13 off. An SDCLKout carries its group's device clock when SDCLKoutY_MUX selects it (table 22);
++//!   SDCLKoutY_PD powers down only its SYSREF path (figure 12: the digital delay, half step and analog delay), and with
++//!   SDCLKoutY_DIS_MODE 0 the output stays active (table 24; section 11.1.1.5: SDCLKoutY_PD "can be set" where the pair
++//!   uses no SYSREF): only SDCLKoutY_FMT turns the output off (table 25). Which device each output feeds is **not
++//!   known**: the board's nets are not traced (the comments name leads, assumed; SDCLKout5 is shown necessary for the
++//!   FPGA's clock count at 0x1210, `bringup::ADC_CLOCK_COUNT`);
++//! - **SYSREF**: the pulser, with SYSREF requests from the SYNC/SYSREF_REQ pin enabled (continuous pulses while the pin
++//!   is asserted) and SYNC mode 3 (a write of SYSREF_PULSE_CNT starts a pulse train), SYSREF divider 320 (6.25 MHz at
++//!   2 GHz), the local SYSREF digital delay two VCO cycles; where that pin is driven from is not known;
++//! - **status pins**: Status_LD2 the PLL2 lock detect (push-pull), which also makes the lock read-back of 0x183 valid
++//!   (table 82); Status_LD1 the PLL1 lock detect (push-pull; low, as PLL1 is off).
++//!
++//! The rules for a field the plan does not set: a value the data sheet requires is written as it requires it (the fixed
++//! registers, SYSREF_CLR, the lock window); a field without effect in this mode (PLL1 and its inputs, holdover, the
++//! fields of a powered-down output, delays not used) keeps its power-on default, named as such; where the data sheet's
++//! table for single-loop mode or a field's own definition calls for a value, that value. Where the data sheet leaves a
++//! choice open and nothing here explains one value over another, the table takes the value the stock system writes,
++//! named with its field (`SDCLK_DDLY`, the SYNC mode, DCLKout8's glitchless analog-delay power), and the registers the
++//! stock system writes outside the data sheet's map are written as it writes them (`OUTSIDE_MAP`); gap G-ACQ-12 keeps
++//! what stays unexplained. Where this differs from the units' tables, `DIFFERENCES` says so per field and why;
++//! `compare` checks a unit's table against this one.
++//!
++//! The order is the data sheet's recommended programming sequence (section 9.5.1): register 0 with RESET, 0x000 to
++//! 0x165 in numeric order, 0x171, 0x172, 0x17C, 0x17D, then 0x166 to 0x1FFF; writing 0x168 starts PLL2's VCO
++//! calibration. Read-only registers (the ID and read-back registers) are not written. **Verified on the
++//! unit** (an MHO984, hardware code 3): PLL2 locks and the FPGA's clock meter reads 49999.
++
++use crate::mho::bringup::chip_word;
++
++/// An output format (DCLKoutX_FMT, SDCLKoutY_FMT: table 25).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Fmt {
++    Off = 0,
++    Lvds = 1,
++    Lvpecl1600 = 5,
++    Lcpecl = 7,
++}
++
++/// The input of a device clock buffer (DCLKoutX_MUX: table 21).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DclkMux {
++    /// the divider alone
++    Divider = 0,
++    /// the divider with duty cycle correction and half step
++    DividerDcc = 1,
++    /// the VCO, the divider unused (an equivalent divide of 1)
++    Bypass = 2,
++}
++
++/// One output group: a device clock DCLKoutX and its partner SDCLKoutY (Y = X + 1), registers 0x100 + 4·X to
++/// 0x107 + 4·X (section 9.7.2, tables 19 to 25).
++#[derive(Clone, Copy, Debug)]
++pub struct Group {
++    /// X, the device clock's number (0, 2, ..., 12)
++    pub x: u8,
++    /// whether the group is powered (CLKoutX_Y_PD = 0, table 24)
++    pub powered: bool,
++    /// DCLKoutX_DIV (table 19)
++    pub div: u8,
++    pub mux: DclkMux,
++    pub dclk_fmt: Fmt,
++    /// SDCLKoutY_MUX = 1, the SYSREF output instead of the device clock (table 22)
++    pub sysref: bool,
++    /// whether SDCLKoutY's SYSREF path is powered (SDCLKoutY_PD = 0, table 24): the digital delay, half step and
++    /// analog delay that figure 12 draws inside SDCLKoutY_PD. It does not switch the output: with SDCLKoutY_DIS_MODE 0
++    /// the output stays active and carries what SDCLKoutY_MUX selects (the device clock needs no SYSREF path)
++    pub sysref_path: bool,
++    /// SDCLKoutY_FMT; `Fmt::Off` is what powers the output down (table 25)
++    pub sdclk_fmt: Fmt,
++    /// whether DCLKoutX's glitchless analog delay is powered (DCLKoutX_ADLYg_PD = 0, table 24)
++    pub adlyg_powered: bool,
++}
++
++/// The power-on default of DCLKoutX_DIV (table 19): 2 for X = 0 and 12, 4 for X = 2, 8 for the others.
++const fn div_default(x: u8) -> u8 {
++    match x {
++        0 | 12 => 2,
++        2 => 4,
++        _ => 8,
++    }
++}
++
++/// A group powered down with all its fields at their defaults but the power-downs and the formats (off).
++const fn unused(x: u8) -> Group {
++    Group {
++        x,
++        powered: false,
++        div: div_default(x),
++        mux: DclkMux::Divider,
++        dclk_fmt: Fmt::Off,
++        sysref: false,
++        sysref_path: false,
++        sdclk_fmt: Fmt::Off,
++        adlyg_powered: false,
++    }
++}
++
++/// The seven output groups.
++pub const GROUPS: [Group; 7] = [
++    // DCLKout0/SDCLKout1: powered down on hardware code 3 and up (used on codes 1 and 2; no consumer known)
++    unused(0),
++    // DCLKout2: VCO ÷8, 250 MHz at a 2 GHz VCO, LVDS, with duty cycle correction; consumer not known (the FPGA's
++    // main clock is 250 MHz, but the FPGA image takes it through a ÷2 buffer from a 500 MHz source, assumed: not this
++    // output). SDCLKout3 off (format off): no consumer known.
++    Group {
++        x: 2,
++        powered: true,
++        div: 8,
++        mux: DclkMux::DividerDcc,
++        dclk_fmt: Fmt::Lvds,
++        sysref: false,
++        sysref_path: false,
++        sdclk_fmt: Fmt::Off,
++        adlyg_powered: false,
++    },
++    // DCLKout4: VCO ÷20, 100 MHz, LVPECL 1600 mV; consumer not known (another 100 MHz clock into the FPGA, assumed).
++    // SDCLKout5: the same 100 MHz device clock (SDCLKoutY_MUX 0; its SYSREF path powered down, as no SYSREF goes out
++    // here), in LVDS. It feeds the FPGA's control clock, a clock its count at 0x1210 needs (`bringup::ADC_CLOCK_COUNT`):
++    // on an MHO984 that count stayed 0 with this output off and read 49999, as with the units' tables, with it on, the
++    // rest of the table the same (which FPGA input it reaches is assumed: the board's net is not traced). LVDS because
++    // the FPGA image takes its control clock through an LVDS input (from an analysis of the image, assumed).
++    Group {
++        x: 4,
++        powered: true,
++        div: 20,
++        mux: DclkMux::Divider,
++        dclk_fmt: Fmt::Lvpecl1600,
++        sysref: false,
++        sysref_path: false,
++        sdclk_fmt: Fmt::Lvds,
++        adlyg_powered: false,
++    },
++    // DCLKout6: the VCO, 2 GHz, LVDS (bypass: the divider is unused; its field holds 1, the bypass's equivalent divide);
++    // consumer not known (the ADCs' sample clock, assumed). SDCLKout7: the same 2 GHz device clock (SDCLKoutY_MUX 0,
++    // SYSREF path powered down), in LVDS like DCLKout6. Its consumer is not known (the second ADC's sample clock,
++    // assumed): the count at 0x1210 does not need it (on an MHO984 it read 49999 with SDCLKout5 on and this output
++    // off, and 0 with this output on and SDCLKout5 off), and it is on because the units' tables have it on with the
++    // acquisition working; LVDS is the format they use, the standard its consumer needs is not known.
++    Group {
++        x: 6,
++        powered: true,
++        div: 1,
++        mux: DclkMux::Bypass,
++        dclk_fmt: Fmt::Lvds,
++        sysref: false,
++        sysref_path: false,
++        sdclk_fmt: Fmt::Lvds,
++        adlyg_powered: false,
++    },
++    // DCLKout8: VCO ÷2, 1 GHz, LCPECL, and SYSREF on SDCLKout9, LCPECL; consumer not known (the generator DAC's 1 GHz
++    // clock and its SYSREF, assumed). Its glitchless analog delay is powered, as the stock system sets it (the only
++    // group so; no analog delay is selected, so the data sheet gives it no effect here: G-ACQ-12).
++    Group {
++        x: 8,
++        powered: true,
++        div: 2,
++        mux: DclkMux::Divider,
++        dclk_fmt: Fmt::Lcpecl,
++        sysref: true,
++        sysref_path: true,
++        sdclk_fmt: Fmt::Lcpecl,
++        adlyg_powered: true,
++    },
++    // DCLKout10: VCO ÷16, 125 MHz, LVDS, and SYSREF on SDCLKout11, LVPECL 1600 mV; consumer not known (the FPGA's
++    // transceiver reference for the generator DAC's link, and its SYSREF, assumed).
++    Group {
++        x: 10,
++        powered: true,
++        div: 16,
++        mux: DclkMux::Divider,
++        dclk_fmt: Fmt::Lvds,
++        sysref: true,
++        sysref_path: true,
++        sdclk_fmt: Fmt::Lvpecl1600,
++        adlyg_powered: false,
++    },
++    // DCLKout12/SDCLKout13: powered down on hardware code 3 and up (used on codes 1 and 2; no consumer known)
++    unused(12),
++];
++
++/// SDCLKoutY_DDLY (table 22), the local SYSREF digital delay, in every group: code 1, two VCO cycles, as the stock system
++/// sets it. On SDCLKout9 and 11 it delays SYSREF against its device clock; on SDCLKout5 and 7, which carry the device
++/// clock, and in the groups that are off it has no effect. Why two cycles and not the bypass is not known (G-ACQ-12).
++pub const SDCLK_DDLY: u8 = 1;
++
++/// The word the stock system writes to the address 0x102 + 4·X of each group, which is not in the data sheet's register
++/// map (table 11; the same as the group's digital delay counters at 0x101 + 4·X hold). Its meaning and reset value are
++/// not known; written as the stock system writes it, in its place (`OUTSIDE_MAP`, G-ACQ-12).
++pub const GROUP_HOLE: u8 = 0x55;
++
++/// The registers of a group (section 9.7.2), in numeric order, as (address, data).
++pub fn group_words(g: &Group) -> [(u16, u8); 8] {
++    let base = 0x100 + 4 * g.x as u16;
++    let bit = |b: bool, n: u8| (b as u8) << n;
++    [
++        // table 19: CLKoutX_Y_ODL 0, CLKoutX_Y_IDL 0 (default drive levels), DCLKoutX_DIV (32 is written 0)
++        (base, g.div & 0x1f),
++        // table 20: DCLKoutX_DDLY_CNTH 5, _CNTL 5 (defaults; no digital delay is used)
++        (base + 1, 5 << 4 | 5),
++        // not in the register map: the stock system's word (`GROUP_HOLE`)
++        (base + 2, GROUP_HOLE),
++        // table 21: DCLKoutX_ADLY 0, DCLKoutX_ADLY_MUX 0 (defaults; no analog delay), DCLKoutX_MUX
++        (base + 3, g.mux as u8),
++        // table 22: DCLKoutX_HS 0, SDCLKoutY_MUX (SYSREF or device clock), SDCLKoutY_DDLY (`SDCLK_DDLY`),
++        // SDCLKoutY_HS 0
++        (base + 4, bit(g.sysref, 5) | SDCLK_DDLY << 1),
++        // table 23: SDCLKoutY_ADLY_EN 0, SDCLKoutY_ADLY 0 (defaults; no analog delay)
++        (base + 5, 0),
++        // table 24: DCLKoutX_DDLY_PD 1: the digital delay is used only for a SYNC, which this table does not do
++        // (section 9.3.1, item 3: powered down after it); DCLKoutX_HSg_PD 1, DCLKoutX_ADLY_PD 1 (defaults: half step and
++        // analog delay unused); DCLKoutX_ADLYg_PD (`Group::adlyg_powered`); CLKoutX_Y_PD; SDCLKoutY_DIS_MODE 0
++        // (default): the output stays active while SDCLKoutY_PD is set, so that an SDCLKout on the device clock runs;
++        // SDCLKoutY_PD, the SYSREF path's power-down (figure 12)
++        (base + 6, 1 << 7 | 1 << 6 | bit(!g.adlyg_powered, 5) | 1 << 4 | bit(!g.powered, 3) | bit(!g.sysref_path, 0)),
++        // table 25: SDCLKoutY_POL 0, SDCLKoutY_FMT (off powers the output down), DCLKoutX_POL 0 (normal polarity),
++        // DCLKoutX_FMT
++        (base + 7, (g.sdclk_fmt as u8) << 4 | g.dclk_fmt as u8),
++    ]
++}
++
++/// The registers the stock system writes that are not in the data sheet's register map (table 11): the seven group
++/// addresses 0x102 + 4·X (`GROUP_HOLE`) and 0x189 to 0x18B (0, after the read-back registers). Their meaning and reset
++/// values are not known; OOS writes them as the stock system writes them, in its order (G-ACQ-12).
++pub const OUTSIDE_MAP: [u16; 10] = [0x102, 0x10a, 0x112, 0x11a, 0x122, 0x12a, 0x132, 0x189, 0x18a, 0x18b];
++
++/// PLL2 (section 9.7.8): reference divider, prescaler code (table 66: 1 is ÷2), feedback divider.
++pub const PLL2_R: u16 = 1;
++pub const PLL2_P_CODE: u8 = 1;
++pub const PLL2_N: u32 = 50;
++/// The SYSREF divider (table 28): 320, 6.25 MHz at a 2 GHz VCO.
++pub const SYSREF_DIV: u16 = 320;
++/// The two fixed values of OPT_REG_1 and OPT_REG_2 for the LMK04826 (tables 79, 80).
++pub const OPT_REG_1: u8 = 24;
++pub const OPT_REG_2: u8 = 119;
++
++/// A field's value `v` at its lowest bit `lsb`, for fields written as 0 by name.
++const fn field(v: u8, lsb: u8) -> u8 {
++    v << lsb
++}
++
++/// The registers of 0x138 to 0x165 (sections 9.7.3 to 9.7.8.3), in numeric order, as (address, data).
++fn system_words() -> Vec<(u16, u8)> {
++    vec![
++        // 0x138 (table 26): VCO_MUX 0, VCO0 drives the distribution; OSCout_MUX 0, the buffered OSCin; OSCout_FMT 6,
++        // LVCMOS (normal, inverted). OSCout is used: consumer not known.
++        (0x138, field(0, 5) | field(0, 4) | 6),
++        // 0x139 (table 27): SYSREF_CLKin0_MUX 0, from the SYSREF mux; SYSREF_MUX 2, the pulser (the SYSREF request
++        // mode of section 9.3.2.2.3 needs it)
++        (0x139, 2),
++        // 0x13A, 0x13B (table 28): SYSREF_DIV
++        (0x13a, (SYSREF_DIV >> 8) as u8),
++        (0x13b, SYSREF_DIV as u8),
++        // 0x13C, 0x13D (table 29): SYSREF_DDLY 8 (default; the SYSREF digital delay is powered down in 0x140)
++        (0x13c, 0),
++        (0x13d, 8),
++        // 0x13E (table 30): SYSREF_PULSE_CNT 3, 8 pulses (default). With SYNC_MODE 3 a write of this register starts a
++        // pulse train; 0x143 sets that mode after this write, so the table itself starts none
++        (0x13e, 3),
++        // 0x13F (table 31): PLL2_NCLK_MUX 0, the prescaler; PLL1_NCLK_MUX 0; FB_MUX 0; FB_MUX_EN 0, no zero-delay
++        // (single-loop mode, table 8)
++        (0x13f, 0),
++        // 0x140 (table 32): PLL1_PD 1 (single-loop mode); VCO_LDO_PD 0, VCO_PD 0, OSCin_PD 0 (the VCO and OSCin run);
++        // SYSREF_GBL_PD 0; SYSREF_PD 0 (SYSREF outputs in use); SYSREF_DDLY_PD 1 (the global SYSREF digital delay is
++        // not used); SYSREF_PLSR_PD 0 (the pulser powered, as table 1 has it for SYSREF requests)
++        (0x140, 1 << 7 | 1 << 1),
++        // 0x141 (table 33): no dynamic digital delay (default)
++        (0x141, 0),
++        // 0x142 (table 34): DDLYd_STEP_CNT 0, no adjustment (default)
++        (0x142, 0),
++        // 0x143 (table 35): SYSREF_CLR 0: set by the reset, it must be cleared before SYSREF is used (section
++        // 9.3.2.1.2); the reset and the words before this one hold it far longer than the 15 cycles it needs.
++        // SYNC_1SHOT_EN 0, SYNC_POL 0 (defaults); SYNC_EN 1 (needed for SYSREF, table 2); SYNC_PLL2_DLD 0,
++        // SYNC_PLL1_DLD 0 (defaults); SYNC_MODE 3, the pulser started by a write of SYSREF_PULSE_CNT (table 1, "JESD204B
++        // pulser on SPI programming"), as the stock system sets it. Table 1 pairs the pin's SYSREF requests
++        // (SYSREF_REQ_EN, 0x16A) with SYNC_MODE 0; which of the two the board uses is not known (G-ACQ-12)
++        (0x143, 1 << 4 | 3),
++        // 0x144 (table 36): SYNC_DISSYSREF and every SYNC_DISX 1: SYSREF neither resets its own divider nor the
++        // device clocks' (section 9.3.2.1.1, step 3), so the clocks run on while SYSREF pulses
++        (0x144, 0xff),
++        // 0x145 (table 37): fixed, always 127
++        (0x145, 127),
++        // 0x146 (table 40): CLKin1_EN 1, CLKin0_EN 1, bipolar inputs (defaults; PLL1 and its inputs are off)
++        (0x146, 1 << 4 | 1 << 3),
++        // 0x147 (table 41): CLKin_SEL_POL 0, CLKin_SEL_MODE 3 (defaults; PLL1 is off); CLKin1_OUT_MUX 3 and
++        // CLKin0_OUT_MUX 3, off: single-loop mode turns CLKin1 off (table 8) and uses neither input
++        (0x147, 3 << 4 | 3 << 2 | 3),
++        // 0x148 (table 42): CLKin_SEL0_MUX 0, CLKin_SEL0_TYPE 2, an input with pull-down (defaults)
++        (0x148, 2),
++        // 0x149 (table 43): SDIO_RDBK_TYPE 1, the data line open drain during a read-back in 3-wire mode (default; the
++        // bring-up reads the chip through it); CLKin_SEL1_MUX 0, CLKin_SEL1_TYPE 2, an input with pull-down (defaults)
++        (0x149, 1 << 6 | 2),
++        // 0x14A (table 44): RESET_MUX 0, RESET_TYPE 2, an input with pull-down (defaults). The data sheet advises an
++        // output when the pin is unused (section 9.5.1.3); where the pin goes is not known (the line sysref_reset may
++        // drive it), and an output could drive against it: it stays an input.
++        (0x14a, 2),
++        // 0x14B to 0x152 (tables 45 to 52): holdover at its defaults (it needs PLL1): TRACK_EN 1, MAN_DAC_EN 1,
++        // MAN_DAC 512, DAC_TRIP_LOW 0, DAC_CLK_MULT 0, DAC_TRIP_HIGH 0, DAC_CLK_CNTR 127, HOLDOVER_HITLESS_SWITCH 1,
++        // HOLDOVER_EN 1, HOLDOVER_DLD_CNT 512
++        (0x14b, 1 << 4 | 1 << 2 | 2),
++        (0x14c, 0),
++        (0x14d, 0),
++        (0x14e, 0),
++        (0x14f, 127),
++        (0x150, 1 << 1 | 1),
++        (0x151, 2),
++        (0x152, 0),
++        // 0x153 to 0x15E (tables 53 to 62): PLL1's dividers, charge pump, lock count and delays at their defaults
++        // (PLL1 is powered down): CLKin0_R 120, CLKin1_R 150, CLKin2_R 150, PLL1_N 120, PLL1_WND_SIZE 3, CP_TRI 0,
++        // CP_POL 1, CP_GAIN 4, PLL1_DLD_CNT 8192, PLL1_R_DLY 0, PLL1_N_DLY 0
++        (0x153, 0),
++        (0x154, 120),
++        (0x155, 0),
++        (0x156, 150),
++        (0x157, 0),
++        (0x158, 150),
++        (0x159, 0),
++        (0x15a, 120),
++        (0x15b, 3 << 6 | 1 << 4 | 4),
++        (0x15c, 0x20),
++        (0x15d, 0),
++        (0x15e, 0),
++        // 0x15F (table 63): PLL1_LD_MUX 1, Status_LD1 shows the PLL1 lock detect (low: PLL1 is off); PLL1_LD_TYPE 3,
++        // push-pull. The pin is driven: consumer not known.
++        (0x15f, 1 << 3 | 3),
++        // 0x160, 0x161 (table 65): PLL2_R
++        (0x160, (PLL2_R >> 8) as u8),
++        (0x161, PLL2_R as u8),
++        // 0x162 (table 66): PLL2_P (code 1: ÷2); OSCin_FREQ 0, 0 to 63 MHz: the reference the frequency calibration is
++        // set for, and every OSCin with which PLL2 can lock at 200 × OSCin (9.2 to 12.5 MHz for the VCO ranges, 18.4
++        // to 25 MHz doubled) is below 63 MHz; PLL2_XTAL_EN 0, no crystal; PLL2_REF_2X_EN 1, the doubler on
++        (0x162, PLL2_P_CODE << 5 | field(0, 2) | field(0, 1) | 1),
++        // 0x163 to 0x165 (table 68): PLL2_N_CAL, the feedback divider of the calibration in cascaded zero-delay mode
++        // only (PLL2_NCLK_MUX 0 here): the same as PLL2_N, so the calibration aims at the VCO frequency in any reading
++        (0x163, (PLL2_N >> 16) as u8),
++        (0x164, (PLL2_N >> 8) as u8),
++        (0x165, PLL2_N as u8),
++    ]
++}
++
++/// The registers after 0x165, in the data sheet's order (section 9.5.1, steps 3 to 6), as (address, data).
++fn pll2_words() -> Vec<(u16, u8)> {
++    vec![
++        // 0x171, 0x172 (tables 38, 39): fixed, always 170 and 2
++        (0x171, 170),
++        (0x172, 2),
++        // 0x174 (VCO1_DIV) is the LMK04821's alone, "left unprogrammed" on the LMK04826 (table 78): not written
++        // 0x17C, 0x17D (tables 79, 80): the LMK04826's values, written before PLL2_N
++        (0x17c, OPT_REG_1),
++        (0x17d, OPT_REG_2),
++        // 0x166 to 0x168 (table 70): PLL2_FCAL_DIS 0, the VCO calibration runs when 0x168 is written; PLL2_N
++        (0x166, (PLL2_N >> 16) as u8 & 3),
++        (0x167, (PLL2_N >> 8) as u8),
++        (0x168, PLL2_N as u8),
++        // 0x169 (table 71): PLL2_WND_SIZE 2 (3.7 ns, the only value allowed); PLL2_CP_GAIN 3, 3200 uA (default);
++        // PLL2_CP_POL 0, negative slope (required for the internal VCO); PLL2_CP_TRI 0; bit 0 1 (required)
++        (0x169, 2 << 5 | 3 << 3 | 1),
++        // 0x16A, 0x16B (table 73): SYSREF_REQ_EN 1, the SYNC/SYSREF_REQ pin requests continuous SYSREF (section
++        // 9.3.2.2.3; where the pin is driven from is not known); PLL2_DLD_CNT 8192 (default)
++        (0x16a, 1 << 6 | 0x20),
++        (0x16b, 0),
++        // 0x16C, 0x16D (tables 74, 75): the internal loop filter poles at their defaults, R4 = R3 = 200 Ohm,
++        // C4 = C3 = 10 pF, the least they add to the board's external loop filter (not known)
++        (0x16c, 0),
++        (0x16d, 0),
++        // 0x16E (table 76): PLL2_LD_MUX 2, Status_LD2 shows the PLL2 lock detect, which makes 0x183's lock bit valid
++        // (table 82); PLL2_LD_TYPE 3, push-pull
++        (0x16e, 2 << 3 | 3),
++        // 0x173 (table 77): PLL2_PRE_PD 0, PLL2_PD 0: PLL2 and its prescaler run
++        (0x173, 0),
++        // 0x182, 0x183 (tables 81, 82): CLR_PLL1_LD_LOST 0, CLR_PLL2_LD_LOST 0: the loss-of-lock latches armed (the
++        // bring-up's lock check needs bit 0 of 0x183 clear)
++        (0x182, 0),
++        (0x183, 0),
++        // 0x189 to 0x18B: not in the register map; 0, as the stock system writes them (`OUTSIDE_MAP`)
++        (0x189, 0),
++        (0x18a, 0),
++        (0x18b, 0),
++        // 0x1FFD to 0x1FFF (table 86): SPI_LOCK 0, 0, 83: registers unlocked, written in this order
++        (0x1ffd, 0),
++        (0x1ffe, 0),
++        (0x1fff, 83),
++    ]
++}
++
++/// The table as (address, data), in the order it is written.
++pub fn registers() -> Vec<(u16, u8)> {
++    // 0x000 (table 12): RESET 1 with SPI_3WIRE_DIS 0 (the 3-wire mode kept: the chip is read back through it), then
++    // RESET 0; 0x002 (table 13): POWERDOWN 0
++    let mut v = vec![(0x000, 1 << 7), (0x000, 0), (0x002, 0)];
++    v.extend(GROUPS.iter().flat_map(group_words));
++    v.extend(system_words());
++    v.extend(pll2_words());
++    v
++}
++
++/// The table as 24-bit write words (address in bits 23:8, data in 7:0), as a unit's table holds them.
++pub fn table() -> Vec<u32> {
++    registers().iter().map(|&(a, d)| (a as u32) << 8 | d as u32).collect()
++}
++
++const READ_ONLY: &str = "read-only (tables 14 to 18, 83 to 85): a write has no effect; OOS does not write it";
++const OFF_GROUP: &str =
++    "any field of a powered-down output group (CLKoutX_Y_PD 1 in a register that compares equal): no \
++                         effect; OOS keeps the defaults and turns the formats off";
++const NO_ADLY: &str = "DCLKoutX_ADLY and DCLKoutX_ADLY_MUX, used only with DCLKoutX_MUX 3: no effect with this \
++                       output's mux; OOS keeps the defaults";
++const PLL1_OFF: &str = "a PLL1, CLKin or holdover field, without effect while PLL1 is powered down; OOS keeps the \
++                        default";
++/// What may differ in a documented register.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Allowed {
++    /// both tables write it the same number of times; the values may differ in these bits only (the documented
++    /// fields)
++    Bits(u8),
++    /// only the unit's table writes it
++    OnlyUnit,
++}
++
++/// The registers where OOS's table is known to differ from the units' table for hardware code 3 and up
++/// (`init_all_clock_V00_03.txt`), the fields (bits) that may differ or that only the unit's table writes the register,
++/// and why (docs/protocols/mho-acquisition.md, section 1.1). Found by `compare` (register by register, no values)
++/// against the stock update's copy of that file and both units', and explained from the data sheet where it can be;
++/// "unexplained" marks those it cannot. Any other difference (another bit, a register missing or written another
++/// number of times) stops the bring-up before it switches anything on.
++pub const DIFFERENCES: [(u16, Allowed, &str); 22] = [
++    (0x003, Allowed::OnlyUnit, READ_ONLY),
++    (0x004, Allowed::OnlyUnit, READ_ONLY),
++    (0x005, Allowed::OnlyUnit, READ_ONLY),
++    (0x006, Allowed::OnlyUnit, READ_ONLY),
++    (0x00c, Allowed::OnlyUnit, READ_ONLY),
++    (0x00d, Allowed::OnlyUnit, READ_ONLY),
++    (0x100, Allowed::Bits(0x7f), OFF_GROUP),
++    (0x107, Allowed::Bits(0xff), OFF_GROUP),
++    (0x11b, Allowed::Bits(0xfc), NO_ADLY),
++    (0x123, Allowed::Bits(0xfc), NO_ADLY),
++    (0x130, Allowed::Bits(0x7f), OFF_GROUP),
++    (0x137, Allowed::Bits(0xff), OFF_GROUP),
++    (0x146, Allowed::Bits(0x3f), PLL1_OFF),
++    (
++        0x147,
++        Allowed::Bits(0x7f),
++        "CLKin1_OUT_MUX and CLKin0_OUT_MUX: OOS turns both off, as table 8 has it for single-loop mode (neither input is \
++         used); CLKin_SEL_MODE at its default (PLL1 off)",
++    ),
++    (0x14e, Allowed::Bits(0xff), PLL1_OFF),
++    (0x156, Allowed::Bits(0xff), PLL1_OFF),
++    (0x15a, Allowed::Bits(0xff), PLL1_OFF),
++    (
++        0x162,
++        Allowed::Bits(0x1c),
++        "OSCin_FREQ: OOS sets 0 to 63 MHz, the range of every reference with which PLL2 can lock at 200 x OSCin; the \
++         units' table sets another range and locks all the same (why is not known). With OOS's range PLL2 locked and \
++         the FPGA's clock count read 49999 on an MHO984 (2026-12-06), so it stays; PLL2_P and the doubler must be \
++         equal",
++    ),
++    (
++        0x165,
++        Allowed::Bits(0xff),
++        "PLL2_N_CAL[7:0], used only in cascaded zero-delay mode: OOS sets it to PLL2_N; the units' table has another \
++         value",
++    ),
++    (0x184, Allowed::OnlyUnit, READ_ONLY),
++    (0x185, Allowed::OnlyUnit, READ_ONLY),
++    (0x188, Allowed::OnlyUnit, READ_ONLY),
++];
++
++/// How a register compares between OOS's table and a unit's.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Cmp {
++    /// both write it, the same values in the same order
++    Equal,
++    /// both write it as often, but not the same values; `bits` are those that differ in any write (never printed: with
++    /// OOS's own values they would give the unit's)
++    Differs { bits: u8 },
++    /// both write it, but not as often (`own`, `unit` times)
++    Count { own: usize, unit: usize },
++    /// only OOS's table writes it
++    OnlyOwn,
++    /// only the unit's table writes it
++    OnlyUnit,
++}
++
++/// Per register (by address, ascending) how `own` and `unit` compare: the values each writes to it, in order. A unit's
++/// register-0 words are taken as the bring-up sends them (`bringup::chip_word`, bit 4 cleared). The order of the
++/// registers within a table is not compared.
++pub fn compare(own: &[u32], unit: &[u32]) -> Vec<(u16, Cmp)> {
++    use std::collections::BTreeMap;
++    let mut m: BTreeMap<u16, (Vec<u8>, Vec<u8>)> = BTreeMap::new();
++    for &w in own {
++        m.entry((w >> 8) as u16).or_default().0.push(w as u8);
++    }
++    for &w in unit {
++        m.entry((w >> 8) as u16).or_default().1.push(chip_word(w) as u8);
++    }
++    m.into_iter()
++        .map(|(a, (o, u))| {
++            let c = match (o.len(), u.len()) {
++                (_, 0) => Cmp::OnlyOwn,
++                (0, _) => Cmp::OnlyUnit,
++                (n, k) if n != k => Cmp::Count { own: n, unit: k },
++                _ if o == u => Cmp::Equal,
++                _ => Cmp::Differs { bits: o.iter().zip(&u).fold(0, |b, (x, y)| b | (x ^ y)) },
++            };
++            (a, c)
++        })
++        .collect()
++}
++
++/// Whether a register's comparison is equal or one `DIFFERENCES` allows: only the unit's table writes it where that
++/// is documented, or both write it as often and every differing bit is in the documented fields.
++pub fn documented(addr: u16, c: Cmp) -> bool {
++    let allowed = DIFFERENCES.iter().find(|d| d.0 == addr).map(|d| d.1);
++    match (c, allowed) {
++        (Cmp::Equal, _) => true,
++        (Cmp::Differs { bits }, Some(Allowed::Bits(m))) => bits & !m == 0,
++        (Cmp::OnlyUnit, Some(Allowed::OnlyUnit)) => true,
++        _ => false,
++    }
++}
++
++/// The registers of a comparison whose difference `DIFFERENCES` does not allow.
++pub fn unexpected(cmp: &[(u16, Cmp)]) -> Vec<u16> {
++    cmp.iter().filter(|(a, c)| !documented(*a, *c)).map(|(a, _)| *a).collect()
++}
++
++/// The reason `DIFFERENCES` gives for a register.
++pub fn why(addr: u16) -> Option<&'static str> {
++    DIFFERENCES.iter().find(|d| d.0 == addr).map(|d| d.2)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // Break it catches: a register written twice by mistake, a read-only register written, the reset or the 3-wire bit
++    // wrong, a register outside the data sheet's map.
++    #[test]
++    fn every_register_is_the_data_sheets_and_written_once() {
++        let r = registers();
++        assert_eq!(&r[..2], &[(0x000, 0x80), (0x000, 0x00)], "reset keeping the 3-wire mode, then normal");
++        let mut seen = std::collections::BTreeSet::new();
++        for &(a, _) in &r[1..] {
++            assert!(seen.insert(a), "{:#05x} written twice", a);
++        }
++        let writable = |a: u16| match a {
++            0x000 | 0x002 | 0x138..=0x16e | 0x171..=0x173 | 0x17c | 0x17d | 0x182 | 0x183 | 0x1ffd..=0x1fff => true,
++            0x100..=0x137 => a % 8 != 2,
++            _ => false,
++        };
++        for &(a, _) in &r {
++            assert!(
++                writable(a) || OUTSIDE_MAP.contains(&a),
++                "{:#05x} is neither a writable register of the LMK04826 nor one the stock system writes outside the map",
++                a
++            );
++        }
++        assert!(OUTSIDE_MAP.iter().all(|&a| !writable(a) && r.iter().filter(|x| x.0 == a).count() == 1));
++        // 0x000 twice, 0x002, seven groups of eight, 0x138..=0x16e, 0x171..=0x173, 0x17c, 0x17d, 0x182, 0x183,
++        // 0x189..=0x18b, SPI_LOCK
++        assert_eq!(r.len(), 3 + 56 + (0x16e - 0x138 + 1) + 3 + 2 + 2 + 3 + 3);
++        assert!(table().iter().all(|w| w >> 23 == 0 && chip_word(*w) == *w), "no read bit, no 3-wire disable");
++    }
++
++    // Break it catches: the data sheet's sequence broken (PLL2_N before the fixed and OPT registers, SPI_LOCK out of
++    // order), the VCO calibration started before the PLL2 reference settings.
++    #[test]
++    fn the_order_is_the_recommended_sequence() {
++        let pos = |a: u16| registers().iter().position(|r| r.0 == a).unwrap();
++        assert!(pos(0x165) < pos(0x171) && pos(0x172) < pos(0x17c) && pos(0x17d) < pos(0x166));
++        assert!(pos(0x160) < pos(0x168) && pos(0x162) < pos(0x168) && pos(0x140) < pos(0x168));
++        assert!(pos(0x1ffd) + 1 == pos(0x1ffe) && pos(0x1ffe) + 1 == pos(0x1fff));
++        let r = registers();
++        let numeric: Vec<u16> = r[1..].iter().map(|r| r.0).take_while(|&a| a <= 0x165).collect();
++        assert!(numeric.windows(2).all(|w| w[0] < w[1]), "0x000 to 0x165 in numeric order");
++    }
++
++    fn reg(a: u16) -> u8 {
++        registers().iter().rev().find(|r| r.0 == a).unwrap().1
++    }
++
++    // Break it catches: a wrong field position in the PLL2 words (the VCO would not be 200 x OSCin), the lock window or
++    // fixed bit lost, the read-back multiplexer off the PLL2 lock detect (the bring-up's lock check needs it).
++    #[test]
++    fn pll2_runs_the_vco_at_200_times_oscin_and_reports_its_lock() {
++        let r = (reg(0x160) as u32 & 0xf) << 8 | reg(0x161) as u32;
++        let n = (reg(0x166) as u32 & 3) << 16 | (reg(0x167) as u32) << 8 | reg(0x168) as u32;
++        let p = match reg(0x162) >> 5 {
++            0 => 8,
++            1 | 2 => 2,
++            c => c as u32,
++        };
++        let doubler = 1 + (reg(0x162) & 1) as u32;
++        assert_eq!(doubler * p * n / r, 200);
++        assert_eq!(reg(0x162) >> 2 & 7, 0, "OSCin_FREQ: below 63 MHz");
++        assert_eq!(reg(0x13f) & 0x10, 0, "PLL2 N from the prescaler");
++        assert_eq!(reg(0x138) >> 5 & 3, 0, "VCO0");
++        assert_eq!(reg(0x140) >> 4 & 0xf, 0b1000, "PLL1 down; VCO LDO, VCO and OSCin up");
++        assert_eq!((reg(0x169) >> 5 & 3, reg(0x169) & 0b101), (2, 1), "window 3.7 ns, CP_POL 0, bit 0 set");
++        assert_eq!(reg(0x16e) >> 3, crate::mho::bringup::LD_MUX_PLL2_DLD);
++        assert_eq!(reg(0x183) & crate::mho::bringup::CLR_PLL2_LD_LOST, 0);
++        assert_eq!((reg(0x145), reg(0x171), reg(0x172), reg(0x17c), reg(0x17d)), (127, 170, 2, 24, 119));
++        assert_eq!((reg(0x1ffd), reg(0x1ffe), reg(0x1fff)), (0, 0, 83));
++    }
++
++    // Break it catches: an output's divider, format or mux in the wrong bits, a SYSREF output left on the device clock,
++    // a powered-down group with an output still on, SDCLKout5 or 7 off again.
++    #[test]
++    fn the_outputs_are_the_clock_plans() {
++        let freq = |x: u8| {
++            let g = GROUPS.iter().find(|g| g.x == x).unwrap();
++            let w = group_words(g);
++            let div = match (w[3].1 & 3, w[0].1 & 0x1f) {
++                (2, _) => 1,
++                (_, 0) => 32,
++                (_, d) => d as u32,
++            };
++            (2000 / div, w[6].1 >> 3 & 1 == 0, w[7].1 & 7, w[7].1 >> 4 & 7, w[4].1 >> 5 & 1, w[6].1 & 1 == 0)
++        };
++        // (MHz at 2 GHz, group powered, DCLK format, SDCLK format, SDCLK is SYSREF, SDCLK's SYSREF path powered)
++        assert_eq!(freq(2), (250, true, 1, 0, 0, false));
++        assert_eq!(freq(4), (100, true, 5, 1, 0, false));
++        assert_eq!(freq(6), (2000, true, 1, 1, 0, false));
++        assert_eq!(freq(8), (1000, true, 7, 7, 1, true));
++        assert_eq!(freq(10), (125, true, 1, 5, 1, true));
++        for x in [0, 12] {
++            let w = group_words(GROUPS.iter().find(|g| g.x == x).unwrap());
++            assert_eq!((w[6].1, w[7].1), (0xf9, 0), "group {} all off", x);
++        }
++        assert_eq!(GROUPS.map(|g| g.x), [0, 2, 4, 6, 8, 10, 12]);
++        let sysref_div = (reg(0x13a) as u32 & 0x1f) << 8 | reg(0x13b) as u32;
++        assert_eq!(2_000_000 / sysref_div, 6250, "SYSREF 6.25 MHz");
++        assert_eq!((reg(0x139) & 3, reg(0x16a) >> 6 & 1, reg(0x143) & 3, reg(0x143) >> 4 & 1), (2, 1, 3, 1));
++        assert!(registers().iter().position(|r| r.0 == 0x13e) < registers().iter().position(|r| r.0 == 0x143));
++        assert_eq!(reg(0x143) >> 7, 0, "SYSREF_CLR cleared");
++    }
++
++    // Break it catches: an SDCLKout taken as off because SDCLKoutY_PD is set (it powers down the SYSREF path only), a
++    // disable mode that would idle an SDCLKout on the device clock, a SYSREF output without its SYSREF path, SDCLKout5
++    // (the FPGA's control clock) or SDCLKout7 left off.
++    #[test]
++    fn each_sdclkout_with_a_format_carries_a_clock() {
++        let (mut device, mut sysref, mut off) = (vec![], vec![], vec![]);
++        for g in GROUPS {
++            let w = group_words(&g);
++            let y = g.x + 1;
++            let (group_on, fmt) = (w[6].1 >> 3 & 1 == 0, w[7].1 >> 4 & 7);
++            let (dis_mode, path_on, sysref_mux) = (w[6].1 >> 1 & 3, w[6].1 & 1 == 0, w[4].1 >> 5 & 1 == 1);
++            if !group_on || fmt == Fmt::Off as u8 {
++                off.push(y);
++                continue;
++            }
++            assert_eq!(dis_mode, 0, "SDCLKout{} active in normal operation", y);
++            if sysref_mux {
++                assert!(path_on, "SDCLKout{}: a SYSREF output needs SDCLKoutY_PD 0 (table 1)", y);
++                sysref.push(y);
++            } else {
++                assert!(!path_on, "SDCLKout{}: no SYSREF path for the device clock (section 11.1.1.5)", y);
++                device.push(y);
++            }
++        }
++        assert_eq!((device, sysref, off), (vec![5, 7], vec![9, 11], vec![1, 3, 13]));
++        assert_eq!(reg(0x140) >> 2 & 3, 0, "SYSREF_GBL_PD 0, SYSREF_PD 0");
++        // SDCLKout5's format is LVDS, the FPGA's input standard for its control clock
++        assert_eq!(reg(0x117) >> 4 & 7, Fmt::Lvds as u8);
++    }
++
++    // Break it catches: a register-0 word of a unit compared with bit 4 set (every unit's table would differ there), a
++    // register only one side writes taken as equal, a second write of a register lost.
++    #[test]
++    fn a_comparison_names_each_register_once() {
++        let own = [0x000080, 0x000000, 0x000200, 0x014000];
++        let unit = [0x000090, 0x000010, 0x000201, 0x000306, 0x014000];
++        assert_eq!(
++            compare(&own, &unit),
++            [(0x000, Cmp::Equal), (0x002, Cmp::Differs { bits: 1 }), (0x003, Cmp::OnlyUnit), (0x140, Cmp::Equal)]
++        );
++        assert_eq!(compare(&own, &own[..2]), [(0x000, Cmp::Equal), (0x002, Cmp::OnlyOwn), (0x140, Cmp::OnlyOwn)]);
++        assert_eq!(compare(&[0x000080, 0x000000], &[0x000080])[0].1, Cmp::Count { own: 2, unit: 1 });
++        let t = table();
++        assert!(compare(&t, &t).iter().all(|c| c.1 == Cmp::Equal));
++        assert!(unexpected(&compare(&t, &t)).is_empty());
++        assert!(DIFFERENCES.windows(2).all(|w| w[0].0 < w[1].0), "sorted, each register once");
++        // a register documented as only the unit's is one OOS does not write, one with bits is one it writes
++        let own: std::collections::BTreeSet<u16> = registers().iter().map(|r| r.0).collect();
++        for (a, allowed, why) in DIFFERENCES {
++            assert_eq!(own.contains(&a), allowed != Allowed::OnlyUnit, "{:#05x}", a);
++            assert!(!why.is_empty());
++        }
++    }
++
++    // Break it catches: a field taken over from the stock system lost or moved (SYSREF's local delay, the SYNC mode,
++    // DCLKout8's glitchless analog-delay power), a register outside the map written at another place or not at all.
++    #[test]
++    fn the_stock_choices_are_in_their_fields() {
++        for g in GROUPS {
++            let w = group_words(&g);
++            assert_eq!(w[4].1 >> 1 & 0xf, 1, "group {}: SDCLKoutY_DDLY two VCO cycles", g.x);
++            assert_eq!(w[2], (0x102 + 4 * g.x as u16, GROUP_HOLE));
++            assert_eq!(w[6].1 >> 5 & 1 == 0, g.x == 8, "group {}: DCLKoutX_ADLYg_PD", g.x);
++        }
++        assert_eq!(reg(0x143) & 3, 3, "SYNC_MODE 3");
++        let pos = |a: u16| registers().iter().position(|r| r.0 == a).unwrap();
++        assert!(pos(0x183) < pos(0x189) && pos(0x189) + 2 == pos(0x18b) && pos(0x18b) < pos(0x1ffd));
++        assert_eq!((reg(0x189), reg(0x18a), reg(0x18b)), (0, 0, 0));
++    }
++
++    /// OOS's table with the documented differences applied in their fields: a stand-in for a unit's table.
++    fn documented_unit() -> Vec<u32> {
++        let mut u: Vec<u32> = table()
++            .iter()
++            .map(|&w| match DIFFERENCES.iter().find(|d| d.0 as u32 == w >> 8) {
++                Some((_, Allowed::Bits(m), _)) => w ^ (*m as u32 & m.wrapping_neg() as u32),
++                _ => w,
++            })
++            .collect();
++        u.extend(DIFFERENCES.iter().filter(|d| d.1 == Allowed::OnlyUnit).map(|d| (d.0 as u32) << 8));
++        u
++    }
++
++    // Break it catches: a documented address taken as a licence for any bit (the PLL2 prescaler or the doubler changed
++    // beside OSCin_FREQ at 0x162), a documented register missing from the unit's table or written twice, a register
++    // only the unit's table writes where OOS's writes it too.
++    #[test]
++    fn only_the_documented_fields_may_differ() {
++        let own = table();
++        let unit = documented_unit();
++        let cmp = compare(&own, &unit);
++        assert!(unexpected(&cmp).is_empty(), "{:x?}", unexpected(&cmp));
++        assert!(cmp.iter().any(|c| c.0 == 0x162 && matches!(c.1, Cmp::Differs { .. })));
++        let with = |f: &dyn Fn(&mut Vec<u32>)| {
++            let mut u = unit.clone();
++            f(&mut u);
++            unexpected(&compare(&own, &u))
++        };
++        let at = |u: &Vec<u32>, a: u32| u.iter().position(|w| w >> 8 == a).unwrap();
++        // the prescaler code (bits 7:5) and the doubler (bit 0) beside the documented OSCin_FREQ
++        assert_eq!(
++            with(&|u| {
++                let i = at(u, 0x162);
++                u[i] ^= 1 << 5
++            }),
++            [0x162]
++        );
++        assert_eq!(
++            with(&|u| {
++                let i = at(u, 0x162);
++                u[i] ^= 1
++            }),
++            [0x162]
++        );
++        // a table with SDCLKout5 or SDCLKout7 off: no longer a documented difference
++        for a in [0x117, 0x11f] {
++            assert_eq!(
++                with(&|u| {
++                    let i = at(u, a);
++                    u[i] &= !0x70
++                }),
++                [a as u16]
++            );
++        }
++        // a documented register missing, or written twice
++        assert_eq!(
++            with(&|u| {
++                let i = at(u, 0x162);
++                u.remove(i);
++            }),
++            [0x162]
++        );
++        assert_eq!(
++            with(&|u| {
++                let i = at(u, 0x162);
++                u.push(u[i])
++            }),
++            [0x162]
++        );
++        // an equal register written twice, a read-only one in OOS's table too
++        assert_eq!(
++            with(&|u| {
++                let i = at(u, 0x168);
++                u.push(u[i])
++            }),
++            [0x168]
++        );
++        let mut own2 = own.clone();
++        own2.push(0x000306);
++        assert_eq!(unexpected(&compare(&own2, &unit)), [0x003]);
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 0b0f7232..59d3de42 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -45,6 +45,7 @@ pub mod calfiles;
+ pub mod counter;
+ pub mod datalines;
+ pub mod la;
++pub mod lmk04826;
+ pub mod recipe;
+ pub mod settings;
+ pub mod snapshot;
+diff --git a/tools/pr-gate.sh b/tools/pr-gate.sh
+index 05aeae59..18c7cbcb 100755
+--- a/tools/pr-gate.sh
++++ b/tools/pr-gate.sh
+@@ -44,7 +44,7 @@ hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|fpgad/|boot/
+ # what only a run on a unit proves even for a refactoring (ADR 0042): how the scope starts and updates, and what runs
+ # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
+ live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/dho/boot/|fpgad/build\.rs$|'
+-live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|calfiles)|"
++live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|calfiles|clocktable)|"
+ live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|"
+ live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
+ # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop

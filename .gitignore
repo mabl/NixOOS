@@ -1,0 +1,16 @@
+result
+result-*
+/out/
+*.img
+!boards/**/*.img
+.direnv/
+
+# Local development notes and generated files
+/AGENTS.md
+/opencode.json
+/docs/plan.md
+.playwright-mcp/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.rumdl_cache/

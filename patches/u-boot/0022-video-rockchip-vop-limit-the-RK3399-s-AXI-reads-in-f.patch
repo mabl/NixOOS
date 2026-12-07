@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 11:49:23 +0100
+Subject: [PATCH] video: rockchip: vop: limit the RK3399's AXI reads in flight
+ to 30
+
+VOP_SYS_CTRL1 bits 17:13 and 12 (axi_outstanding_max_num and
+axi_max_outstanding_en, M_AXI_OUTSTANDING_MAX_NUM and
+M_AXI_MAX_OUTSTANDING_EN in vop_rk3288.h) cap the number of AXI read
+transactions a VOP has in flight; both reset to 0, the cap off. The TRM
+gives the controller's own maximum as 32 reads with the MMU off and 31
+with it on (RK3288 TRM, VOP chapter; the RK3399's VOPs have the same
+register at the same offset).
+
+Rockchip's U-Boot sets the cap to 30 for every VOP of this generation
+when it initialises one (drivers/video/drm/rockchip_vop.c), as its
+kernel does; the boot loader of the Rigol MHO900 (RK3399) leaves
+VOP-lit's SYS_CTRL1 at 0x3d000. This driver resets the VOP at probe and
+never writes the register, so the VOP scans out without the cap.
+
+Let the driver data give the cap and set it at probe, after the reset;
+give the RK3399's two VOPs Rockchip's 30. The RK3288 and RK3328 keep
+their configuration.
+
+What the cap changes on the bus has not been measured; Rockchip's
+drivers give no reason for it.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/rk3399_vop.c |  5 +++++
+ drivers/video/rockchip/rk_vop.c     | 10 ++++++++++
+ drivers/video/rockchip/rk_vop.h     |  2 ++
+ 3 files changed, 17 insertions(+)
+
+diff --git a/drivers/video/rockchip/rk3399_vop.c b/drivers/video/rockchip/rk3399_vop.c
+index fb68a794..87bde25b 100644
+--- a/drivers/video/rockchip/rk3399_vop.c
++++ b/drivers/video/rockchip/rk3399_vop.c
+@@ -91,11 +91,15 @@ static int rk3399_vop_remove(struct udevice *dev)
+ #define RK3399_INTR_STATUS0		0x288
+ #define RK3399_DSP_HOLD_VALID_INTR	BIT(13)
+ 
++/* As Rockchip's U-Boot and kernel set it */
++#define RK3399_AXI_OUTSTANDING_MAX	30
++
+ struct rkvop_driverdata rk3399_lit_driverdata = {
+ 	.intr_en = RK3399_INTR_EN0,
+ 	.intr_clear = RK3399_INTR_CLEAR0,
+ 	.intr_status = RK3399_INTR_STATUS0,
+ 	.dsp_hold_valid = RK3399_DSP_HOLD_VALID_INTR,
++	.axi_outstanding_max = RK3399_AXI_OUTSTANDING_MAX,
+ 	.set_pin_polarity = rk3399_set_pin_polarity,
+ };
+ 
+@@ -104,6 +108,7 @@ struct rkvop_driverdata rk3399_big_driverdata = {
+ 	.intr_clear = RK3399_INTR_CLEAR0,
+ 	.intr_status = RK3399_INTR_STATUS0,
+ 	.dsp_hold_valid = RK3399_DSP_HOLD_VALID_INTR,
++	.axi_outstanding_max = RK3399_AXI_OUTSTANDING_MAX,
+ 	.features = VOP_FEATURE_OUTPUT_10BIT,
+ 	.set_pin_polarity = rk3399_set_pin_polarity,
+ };
+diff --git a/drivers/video/rockchip/rk_vop.c b/drivers/video/rockchip/rk_vop.c
+index 50db74b3..fde2f415 100644
+--- a/drivers/video/rockchip/rk_vop.c
++++ b/drivers/video/rockchip/rk_vop.c
+@@ -562,6 +562,16 @@ int rk_vop_probe(struct udevice *dev)
+ 	priv->win_offset = ops->win_offset;
+ 	priv->dsp_offset = ops->dsp_offset;
+ 
++	if (ops->axi_outstanding_max) {
++		struct rk3288_vop *regs = priv->regs;
++
++		clrsetbits_le32(&regs->sys_ctrl1,
++				M_AXI_OUTSTANDING_MAX_NUM |
++				M_AXI_MAX_OUTSTANDING_EN,
++				V_AXI_OUTSTANDING_MAX_NUM(ops->axi_outstanding_max) |
++				V_AXI_MAX_OUTSTANDING_EN(1));
++	}
++
+ 	/*
+ 	 * Try all the ports until we find one that works. In practice this
+ 	 * tries EDP first if available, then HDMI.
+diff --git a/drivers/video/rockchip/rk_vop.h b/drivers/video/rockchip/rk_vop.h
+index b99ba90c..bfbf6b7d 100644
+--- a/drivers/video/rockchip/rk_vop.h
++++ b/drivers/video/rockchip/rk_vop.h
+@@ -31,6 +31,8 @@ struct rkvop_driverdata {
+ 	u32 intr_clear;
+ 	u32 intr_status;
+ 	u32 dsp_hold_valid;
++	/* AXI reads in flight at most (SYS_CTRL1); 0 leaves the limit off */
++	u32 axi_outstanding_max;
+ 	/* configuration */
+ 	u32 features;
+ 	/* block-specific setters/getters */

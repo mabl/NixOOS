@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 19:58:36 +0100
+Subject: [PATCH] net: eth-uclass: report a failed start from eth_init()
+
+eth_init() tries the current device and, when eth_start_udev() fails,
+replaces the driver's error by eth_errno. eth_errno is the most recent
+probe failure, so after a device probed fine it is 0: a start() that
+fails - the Designware MAC's DMA reset timing out because the PHY
+supplies no clock, for instance, which returns before its descriptors
+are set up - leaves the loop with ret == 0 once every device has been
+tried, and eth_init() reports success. Netconsole and the network
+commands then send through a MAC that was never started.
+
+Keep the error eth_start_udev() returned. When the current device is
+gone because its probe failed (eth_get_dev() returned NULL), the probe
+error is in eth_errno, so take it from there, and fall back to -ENODEV
+should it be 0 too. With several devices and ethrotate the loop goes on
+to the next one as before; the error of the last device tried is what
+remains when none could be started.
+
+Add a sandbox hook, sandbox_eth_fail_start(), and a DM test: the only
+device tried (ethrotate no) fails to start with -ETIMEDOUT, so
+eth_init() returns -ETIMEDOUT and the device is not active; with
+rotation the next device is started and becomes the active one; and the
+device works again once its start succeeds.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/sandbox/include/asm/eth.h | 13 ++++++++
+ drivers/net/sandbox.c          | 17 +++++++++++
+ net/eth-uclass.c               |  5 ++--
+ test/dm/eth.c                  | 55 ++++++++++++++++++++++++++++++++++
+ 4 files changed, 87 insertions(+), 3 deletions(-)
+
+diff --git a/arch/sandbox/include/asm/eth.h b/arch/sandbox/include/asm/eth.h
+index 083a7371..fad45fc7 100644
+--- a/arch/sandbox/include/asm/eth.h
++++ b/arch/sandbox/include/asm/eth.h
+@@ -84,6 +84,7 @@ typedef int sandbox_eth_tx_hand_f(struct udevice *dev, void *pkt,
+  * recv_packets - number of packets returned
+  * tx_handler - function to generate responses to sent packets
+  * priv - a pointer to some structure a test may want to keep track of
++ * start_err - error the start() operation returns, 0 for a start that works
+  */
+ struct eth_sandbox_priv {
+ 	uchar fake_host_hwaddr[ARP_HLEN];
+@@ -96,6 +97,7 @@ struct eth_sandbox_priv {
+ 	int recv_packets;
+ 	sandbox_eth_tx_hand_f *tx_handler;
+ 	void *priv;
++	int start_err;
+ };
+ 
+ /*
+@@ -112,4 +114,15 @@ void sandbox_eth_set_tx_handler(int index, sandbox_eth_tx_hand_f *handler);
+  */
+ void sandbox_eth_set_priv(int index, void *priv);
+ 
++/**
++ * sandbox_eth_fail_start() - make a device's start() operation fail
++ *
++ * Models a MAC that cannot be started, for instance one whose reset times
++ * out because the PHY supplies no clock.
++ *
++ * @index: The alias index (also DM seq number)
++ * @err: The negative error start() returns, or 0 for a start that works
++ */
++void sandbox_eth_fail_start(int index, int err);
++
+ #endif /* __ETH_H */
+diff --git a/drivers/net/sandbox.c b/drivers/net/sandbox.c
+index e1daeb6c..bcedb4cf 100644
+--- a/drivers/net/sandbox.c
++++ b/drivers/net/sandbox.c
+@@ -348,6 +348,20 @@ static int sb_default_handler(struct udevice *dev, void *packet,
+ 	return 0;
+ }
+ 
++void sandbox_eth_fail_start(int index, int err)
++{
++	struct udevice *dev;
++	struct eth_sandbox_priv *priv;
++	int ret;
++
++	ret = uclass_get_device(UCLASS_ETH, index, &dev);
++	if (ret)
++		return;
++
++	priv = dev_get_priv(dev);
++	priv->start_err = err;
++}
++
+ /*
+  * sandbox_eth_set_tx_handler()
+  *
+@@ -400,6 +414,9 @@ static int sb_eth_start(struct udevice *dev)
+ 
+ 	debug("eth_sandbox: Start\n");
+ 
++	if (priv->start_err)
++		return priv->start_err;
++
+ 	priv->recv_packets = 0;
+ 	for (int i = 0; i < PKTBUFSRX; i++) {
+ 		priv->recv_packet_buffer[i] = net_rx_packets[i];
+diff --git a/net/eth-uclass.c b/net/eth-uclass.c
+index 07ec59b9..d76f410a 100644
+--- a/net/eth-uclass.c
++++ b/net/eth-uclass.c
+@@ -349,14 +349,13 @@ int eth_init(void)
+ 			debug("Trying %s\n", current->name);
+ 
+ 			ret = eth_start_udev(current);
+-			if (ret < 0)
+-				ret = eth_errno;
+-			else
++			if (!ret)
+ 				break;
+ 
+ 			debug("FAIL\n");
+ 		} else {
+ 			debug("PROBE FAIL\n");
++			ret = eth_errno ? eth_errno : -ENODEV;
+ 		}
+ 
+ 		/*
+diff --git a/test/dm/eth.c b/test/dm/eth.c
+index f3a972c5..d78bff07 100644
+--- a/test/dm/eth.c
++++ b/test/dm/eth.c
+@@ -449,6 +449,61 @@ static int dm_test_net_retry(struct unit_test_state *uts)
+ }
+ DM_TEST(dm_test_net_retry, UTF_SCAN_FDT);
+ 
++/* The asserts include a return on fail; cleanup in the caller */
++static int _dm_test_eth_init_fail(struct unit_test_state *uts)
++{
++	struct udevice *dev;
++
++	/*
++	 * The only device tried (ethrotate is no) cannot be started: eth_init()
++	 * must say so with the driver's error, not report success
++	 */
++	env_set("ethact", "eth@10002000");
++	env_set("ethrotate", "no");
++	eth_set_current();
++	sandbox_eth_fail_start(0, -ETIMEDOUT);
++	ut_asserteq(-ETIMEDOUT, eth_init());
++	ut_assertok(uclass_get_device(UCLASS_ETH, 0, &dev));
++	ut_asserteq_ptr(dev, eth_get_dev());
++	ut_assert(!eth_is_active(dev));
++	eth_halt();
++
++	/*
++	 * With rotation the next device is tried: eth_init() succeeds on it and
++	 * it becomes the active one
++	 */
++	env_set("ethrotate", NULL);
++	ut_assertok(eth_init());
++	ut_asserteq_str("eth@10003000", env_get("ethact"));
++	ut_assert(eth_is_active(eth_get_dev()));
++	eth_halt();
++
++	/* started again, the device works as before */
++	sandbox_eth_fail_start(0, 0);
++	env_set("ethact", "eth@10002000");
++	eth_set_current();
++	ut_assertok(eth_init());
++	ut_asserteq_str("eth@10002000", env_get("ethact"));
++	eth_halt();
++
++	return 0;
++}
++
++static int dm_test_eth_init_fail(struct unit_test_state *uts)
++{
++	int retval;
++
++	retval = _dm_test_eth_init_fail(uts);
++
++	/* Restore the env and the device */
++	env_set("ethrotate", NULL);
++	sandbox_eth_fail_start(0, 0);
++	eth_halt();
++
++	return retval;
++}
++DM_TEST(dm_test_eth_init_fail, UTF_SCAN_FDT);
++
+ #if CONFIG_IS_ENABLED(NET_LEGACY)
+ static int sb_check_arp_reply(struct udevice *dev, void *packet,
+ 			      unsigned int len)

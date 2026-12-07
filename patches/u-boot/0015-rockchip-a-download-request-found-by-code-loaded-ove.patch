@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 07:32:30 +0100
+Subject: [PATCH] rockchip: a download request found by code loaded over USB is
+ served, not repeated
+
+Software asks for the boot ROM's USB download mode by writing
+BOOT_BROM_DOWNLOAD to the boot-mode register and resetting; the first TPL or
+SPL to run clears the flag and returns to the ROM, which enters download mode.
+A first stage that is not U-Boot's may leave the flag in place when it returns
+to the ROM: Rockchip's rk3399_ddr_800MHz_v1.30.bin does. The code the host
+then uploads, if it is U-Boot's TPL or SPL, finds the flag still set, takes it
+for a fresh request and returns to the ROM for download once more.
+
+When the ROM reports that it loaded the running code over USB, the request has
+been served: clear it and carry on. A flagged boot from any other device, and
+a SoC whose boot source is unknown (no ROCKCHIP_BROM_BOOTSOURCE), enter
+download mode as before.
+
+Seen on a Rigol MHO984 (RK3399) whose stock software enters mask ROM this way:
+with rk3399_ddr_800MHz_v1.30.bin as the 0x471 stage, a u-boot-rockchip-usb472.bin
+whose SPL links the bootrom helper returned to the ROM at once, and that RK3399's
+ROM then accepted further transfers but executed none of them until a power
+cycle. With this change the same SPL runs through TF-A to U-Boot.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/bootrom.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm/mach-rockchip/bootrom.c b/arch/arm/mach-rockchip/bootrom.c
+index 1db38546..d1d9dd3a 100644
+--- a/arch/arm/mach-rockchip/bootrom.c
++++ b/arch/arm/mach-rockchip/bootrom.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2017 Google, Inc
+  */
+ 
++#include <config.h>
+ #include <hang.h>
+ #include <setjmp.h>
+ #include <asm/arch-rockchip/bootrom.h>
+@@ -51,6 +52,16 @@ static bool check_back_to_brom_dnl_flag(void)
+ 		boot_mode = readl(CONFIG_ROCKCHIP_BOOT_MODE_REG);
+ 		if (boot_mode == BOOT_BROM_DOWNLOAD) {
+ 			writel(0, CONFIG_ROCKCHIP_BOOT_MODE_REG);
++			/*
++			 * Loaded over USB, this code is what the request
++			 * asked for: the ROM is in download mode and the
++			 * host has sent the next stage. Returning to the ROM
++			 * for download again left an RK3399's ROM accepting
++			 * transfers that it never executed, until a power
++			 * cycle.
++			 */
++			if (read_brom_bootsource_id() == BROM_BOOTSOURCE_USB)
++				return false;
+ 			return true;
+ 		}
+ 	}

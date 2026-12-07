@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:19:53 +0100
+Subject: [PATCH] dt-bindings: arm: rockchip: add the Rigol MHO900 main board
+
+Add the vendor prefix of RIGOL Technologies and the main board of the
+MHO900 oscilloscopes (MHO934, MHO954, MHO984, MHO98), an RK3399 board.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ Documentation/devicetree/bindings/arm/rockchip.yaml    | 5 +++++
+ Documentation/devicetree/bindings/vendor-prefixes.yaml | 2 ++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/arm/rockchip.yaml b/Documentation/devicetree/bindings/arm/rockchip.yaml
+index a799bb843..262a7931c 100644
+--- a/Documentation/devicetree/bindings/arm/rockchip.yaml
++++ b/Documentation/devicetree/bindings/arm/rockchip.yaml
+@@ -1138,6 +1138,11 @@ properties:
+           - const: relfor,saib
+           - const: rockchip,rv1109
+ 
++      - description: Rigol MHO900 oscilloscope main board
++        items:
++          - const: rigol,mho900
++          - const: rockchip,rk3399
++
+       - description: Rikomagic MK808 v1
+         items:
+           - const: rikomagic,mk808
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index ba2002969..cec824afb 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -1431,6 +1431,8 @@ patternProperties:
+     description: Richtek Technology Corporation
+   "^ricoh,.*":
+     description: Ricoh Co. Ltd.
++  "^rigol,.*":
++    description: RIGOL Technologies Co., Ltd.
+   "^rikomagic,.*":
+     description: Rikomagic Tech Corp. Ltd
+   "^riot,.*":

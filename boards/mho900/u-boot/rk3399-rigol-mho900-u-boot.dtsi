@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * U-Boot additions: the RK3399 SPL/TPL properties, and for U-Boot's own TPL the open LPDDR4 initialization (U-Boot's
+ * generic LPDDR4 parameters; the TPL trains them and runs the memory at 800 MHz, see docs/mainline-gaps.md
+ * G-DDR-1/2). Rockchip's DDR init (external TPL) needs no parameters here, as for generic-rk3399.
+ */
+
+#include "rk3399-u-boot.dtsi"
+#ifndef CONFIG_ROCKCHIP_EXTERNAL_TPL
+#include "rk3399-sdram-lpddr4-100.dtsi"
+#endif
+
+/ {
+	chosen {
+		/* the internal SD card is the only boot medium (no eMMC fitted) */
+		u-boot,spl-boot-order = &sdmmc;
+	};
+};

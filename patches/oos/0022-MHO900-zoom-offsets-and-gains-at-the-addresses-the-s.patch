@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 04:33:43 +0100
+Subject: [PATCH] MHO900: zoom offsets and gains at the addresses the stock
+ system writes
+
+The read path has a digital gain and offset per lane for the main view
+(0x14c8 + 12k, 0x14d0 + 12k) and a copy for the zoom view. OOS wrote
+the zoom copy alternating, gain in 0x14f8 + 8k and offset in
+0x14fc + 8k, because read-backs under the stock system looked that way.
+The stock system's address-labelled writes put the four zoom offsets in
+0x14f8 + 4k and the four gains in 0x1508 + 4k, in every pass, the same
+layout as the DHO800/DHO900's (afe-settings.md 4.1, dho::wpu); with
+zoom off it writes the main gain and offset words there, gains first.
+A read of these words shows pairs whatever was written, so the
+read-backs do not tell where a word goes. A plan also replayed the
+recording's zoom words, which are such read-backs.
+
+settings::slot_words now names the zoom gain 0x1508 + 4k and the zoom
+offset 0x14f8 + 4k, so Plan::set_slots writes a channel's words there,
+and a plan's zoom words are each slot's main words
+(settings::zoom_like_main), not the recording's; a slot without main
+words gets no zoom words. The snapshot's start (mho-start) does the same
+with the snapshot's words, which hold the same read-backs, and its
+read-back report leaves the zoom words out (settings::ZOOM_WORDS). The
+plan writes in address order, so the zoom offsets go out before the
+zoom gains; with CH1 and CH4 on and zoom off the stock system writes
+the gains first, and nothing is known that makes the order matter. OOS shows no
+zoom view of the board's, so nothing on the screen changes.
+
+docs/protocols/mho-acquisition.md, sections 10 (steps 4 and 6), 11
+and 12.3, give the
+addresses and say that the read-backs are not the layout.
+
+Tests (hal, OOS_BOARD=mho, synthetic recording): a plan's zoom words
+are the main words of each slot at 0x14f8 + 4k and 0x1508 + 4k, the
+recorded read-backs are not written, slots without main words get no
+zoom words; set_slots writes CH2's slots 1 and 3 (recorded with CH1)
+there and leaves slot 0; slot_words(1) is 0x14d4, 0x14dc, 0x150c,
+0x14fc; the snapshot's start writes the zoom words from the main slots,
+not the snapshot's deliberately wrong zoom words, and none for a slot
+without main words, with the mode word still last.
+
+Behaviour: on the MHO900 a setting and mho-start's start write the zoom
+words at 0x14f8 + 4k (offsets) and 0x1508 + 4k (gains), each slot's
+main words, where they wrote alternating words partly from the
+recording's or the snapshot's read-back. The
+DHO800/DHO900 are unchanged.
+---
+ docs/protocols/mho-acquisition.md | 26 ++++++++---
+ fpgad/src/mho/start.rs            |  9 +++-
+ hal/src/mho/settings.rs           | 72 +++++++++++++++++++++++++++----
+ hal/src/mho/snapshot.rs           | 41 ++++++++++++++++--
+ 4 files changed, 128 insertions(+), 20 deletions(-)
+
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 8a4ebf51..322e0d4e 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -529,8 +529,9 @@ and 4); a step that does not read back as written does not stop the run, it is r
+ 3. Nothing of the generators': their serial DAC link (0x20004 to 0x20818), 0x10120 and 0x2003c are left to their
+    own start (section 12.5). Up to mho-dev-70 this step wrote 0x2003c = 1, 5 ms, 0, the snapshot's words of the
+    block and 0x10120 with bit 0 set for 50 ms (the phase `link`; a recipe naming it is refused now).
+-4. The FPGA's configuration: the snapshot's words in address order, the SCU's mode word 0x4008 last. Left out: the
+-   status and read-back words (0x11e8, 0x1208, 0x120c, 0x1210, 0x1438, 0x401c, 0x4030, 0x4034, 0x40b0, 0x40b4,
++4. The FPGA's configuration: the snapshot's words in address order, the SCU's mode word 0x4008 last; the zoom words
++   0x14f8 to 0x1514 are each slot's main gain and offset, not the snapshot's read-back of them (section 12.3). Left
++   out: the status and read-back words (0x11e8, 0x1208, 0x120c, 0x1210, 0x1438, 0x401c, 0x4030, 0x4034, 0x40b0, 0x40b4,
+    0x40c0, 0x40c4, 0x4100) and the words the arm writes itself (0x1000, 0x4004, 0x400c, 0x4010 to 0x4018, 0x4080).
+    The control words 0x4004, 0x400c, 0x1000 and 0x4080 read back with state bits: an MHO934 and an MHO98 read
+    different values in the same setting, and 0x4080 with its done bit set (verified on the unit, `--snapshot`,
+@@ -544,7 +545,9 @@ and 4); a step that does not read back as written does not stop the run, it is r
+    made them when it started. Then the front end of the snapshot's channel: the set of its switch-on, then the words
+    of its scale, in the order the stock
+    system sent them (section 8); then the twelve select lines at the levels the snapshot read.
+-6. A read-back of steps 2 and 4: how many words and registers read as in the snapshot, and the first that do not.
++6. A read-back of steps 2 and 4: how many words and registers read as in the snapshot, and the first that do not
++   (the generators' words and the zoom words left out: this start does not write the first, and the second do not
++   read back what was written).
+    A write-only register or a status bit may read otherwise and be right.
+ 7. One acquisition with the sequences of the DHO800/DHO900 (acquisition-start.md, record-play.md): the status
+    cleared, the arm, up to 2 s for 0x4080 bit 30, the play side's pass-through, the play-last read-out of 4000
+@@ -771,7 +774,7 @@ at the trigger point; with the probe on CH1 the other way round. So the DHO800/D
+   10 k points, 2 GSa/s at most); every other set in the four-channel mode (ratio 4, segment 0x800, 1 GSa/s at most).
+   ADC 0 keeps CH1's input mode (0x9460) with two channels; with four both ADCs change (0x1860 and 0x0149).
+ - The read path's digital gain and offset (afe-settings.md 4.1: 0x14c8 + 12k and 0x14d0 + 12k, the zoom copies
+-  0x14f8 + 8k and 0x14fc + 8k) has one slot per k: with one channel all four hold it, with CH1 and another CH1 slots 0
++  0x1508 + 4k and 0x14f8 + 4k, section 12.3) has one slot per k: with one channel all four hold it, with CH1 and another CH1 slots 0
+   and 2 and the other 1 and 3, with four channel n slot n - 1. A channel's gain at a scale is the one in its slot
+   when it is recorded alone. At 1 V/div the set made from that (CH1+CH2) is word for word the recorded one.
+ - The offset is the front end's DAC word 0x28 alone, linear in the offset: `zero - offset / lsb`, with the zero of the
+@@ -1000,7 +1003,8 @@ bits 4 and 12. A field of 2 becomes 4 when that ADC's code is the larger of the
+ (`datalines::core_align`; the codes and words go to the log), and write them to both ADCs after every plan in place of
+ the recording's (`/oos/mho-adc-align` still comes first). Off without the file: **not yet verified on hardware** that it
+ ends the skew between the ADCs at 4 GSa/s. The zoom slots
+-0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written.
++0x14f8-0x1514 read back in pairs under OOS (0x476 0x476 0xfffff124 0xfffff124 ...) whatever is written: a read of
++these words does not show what was written to them (section 12.3).
+ 
+ **Seen on the unit** (JimmyPedersen's MHO934, mho-dev-51, issue #248; the probe compensation signal on all four
+ channels, 1 V/div, 500 us/div, 2 MSa/s): CH3 lay about 3.3 us (6 to 7 samples) behind CH1, CH2 and CH4 about 0.4 us;
+@@ -1154,8 +1158,16 @@ hardware.**
+ - Depth: 0x10e4 = depth, 0x1118 = depth + 56 (1 k, 10 k, 100 k points).
+ - 50 ohm changes, of the FPGA's words, only the channel's gain and offset (0x14c8 0x41d to 0x42f, 0x14d0 0xfffffc52
+   to 0xfffffa1f); no SPU word of its own. The front end's words are section 11's.
+-- The zoom slots from 0x14f8 (gain and offset alternating every 8 bytes) read as `settings::slot_words` writes them,
+-  with 1 to 4 channels on.
++- Zoom: the stock system writes each lane's zoom offset to 0x14f8 + 4k and its zoom gain to 0x1508 + 4k (k the lane,
++  0 to 3), the same layout as on the DHO800/DHO900 (afe-settings.md 4.1): in every pass of the stock system's
++  address-labelled writes the eight words are the four offsets, then the four gains, never gain and offset
++  alternating, and with zoom off they are the main gain and offset words. With CH1 and CH4 on (run mask 0x9)
++  and zoom off it writes the four gains first, then the four offsets; the order of its other paths is not known. Read back under the stock system they look like gain and offset alternating every 8 bytes, the layout
++  OOS wrote up to mho-dev-70 (`settings::slot_words`); a read of these words does not show what was written to them.
++  A plan now writes the zoom words at the stock system's addresses and sets them to each slot's main words, not to
++  the recording's read-back (`settings::zoom_like_main`), in address order (offsets before gains); so does the
++  snapshot's start (section 10, step 4), and its read-back leaves the zoom words out. OOS shows no zoom
++  view of the board's, so nothing on its screen shows them. **Not yet verified on hardware.**
+ 
+ ### 12.4 Measurement and analysis blocks
+ 
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index 34e1bc1c..dabc4d0b 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -372,9 +372,14 @@ fn adc_read(bar: &mut Bar1, n: u32, r: u8) -> Option<u16> {
+ 
+ /// The FPGA's words and the ADCs' registers against the snapshot: how many read as the stock system had them, and
+ /// the first that do not. A word may read otherwise and be right (a write-only register, a status bit): this is for
+-/// the report, it decides nothing. The generators' words are left out: this start does not write them.
++/// the report, it decides nothing. The generators' words are left out (this start does not write them), and so are
++/// the zoom words, whose read-back is not what was written (`settings::ZOOM_WORDS`).
+ fn read_back(bar: &mut Bar1, s: &Snapshot) {
+-    let skip = |a: &u32| snap::NOT_REPLAYED.iter().any(|(n, _)| n == a) || snap::generators(*a);
++    let skip = |a: &u32| {
++        snap::NOT_REPLAYED.iter().any(|(n, _)| n == a)
++            || snap::generators(*a)
++            || oos_hal::mho::settings::ZOOM_WORDS.contains(a)
++    };
+     let mut differ = Vec::new();
+     let words: Vec<(u32, u32)> = s.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| (a, v)).collect();
+     for &(a, v) in &words {
+diff --git a/hal/src/mho/settings.rs b/hal/src/mho/settings.rs
+index 2624a226..a6a5ac76 100644
+--- a/hal/src/mho/settings.rs
++++ b/hal/src/mho/settings.rs
+@@ -186,11 +186,43 @@ pub fn own_slot(s: &Setting, ch: usize) -> Option<(u32, u32)> {
+     Some((*s.fpga.get(&w[0])?, *s.fpga.get(&w[1])?))
+ }
+ 
+-/// The read path's digital gain and offset of slot `k` (0 to 3) and of its zoom copy (afe-settings.md 4.1): the
+-/// channel of each slot follows the channels recorded (`slots`).
++/// The read path's digital gain and offset of slot `k` (0 to 3) and of its zoom copy: the main gain and offset 12
++/// bytes apart per slot, the zoom offsets of the four slots from 0x14f8 and their gains from 0x1508 (as on the
++/// DHO800/DHO900, afe-settings.md 4.1). The channel of each slot follows the channels recorded (`slots`). The stock
++/// MHO900 system writes the zoom words there, offsets in 0x14f8 + 4k, gains in 0x1508 + 4k, also with zoom off; up to
++/// mho-dev-70 OOS wrote gain and offset alternating in 0x14f8 + 8k and 0x14fc + 8k, from read-backs that showed
++/// pairs (reading these words does not show what was written). The plan writes in address order, so the zoom offsets
++/// go before the zoom gains; the stock system writes the gains first, and no reason is known why the order would
++/// matter.
+ fn slot_words(k: usize) -> [u32; 4] {
+     let k = k as u32;
+-    [0x14c8 + 12 * k, 0x14d0 + 12 * k, 0x14f8 + 8 * k, 0x14fc + 8 * k]
++    [0x14c8 + 12 * k, 0x14d0 + 12 * k, 0x1508 + 4 * k, 0x14f8 + 4 * k]
++}
++
++/// The zoom words of the four slots, 0x14f8 to 0x1514 (`slot_words`): what a recording or a snapshot holds of them is
++/// what they read back, which is not what was written, so no read-back of them is compared with a written value.
++pub const ZOOM_WORDS: std::ops::RangeInclusive<u32> = 0x14f8..=0x1514;
++
++/// The words with each slot's zoom gain and offset set to its main ones, as the stock system writes them with zoom
++/// off (OOS shows no zoom view of the board's), and without zoom words for a slot whose main words are not there. A
++/// recording or a snapshot holds what the zoom words read back, not what was written to them. Used by the settings'
++/// plans and by the snapshot's start (`snapshot::Snapshot::plan`).
++pub fn zoom_like_main(fpga: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
++    let mut m: BTreeMap<u32, u32> = fpga.into_iter().collect();
++    for k in 0..4 {
++        let [g, o, zg, zo] = slot_words(k);
++        match (m.get(&g).copied(), m.get(&o).copied()) {
++            (Some(gv), Some(ov)) => {
++                m.insert(zg, gv);
++                m.insert(zo, ov);
++            }
++            _ => {
++                m.remove(&zg);
++                m.remove(&zo);
++            }
++        }
++    }
++    m.into_iter().collect()
+ }
+ 
+ /// The slots channel `ch` has in a record of the channels in `mask`: all four alone, the lower channel's 0 and 2 and
+@@ -441,7 +473,7 @@ impl Settings {
+             .map(|s| s.adc.clone())
+             .ok_or(format!("no ADC registers of CH{} recorded", ch))?;
+         // the scale's bits against 1 V/div, laid over the time base's word
+-        let fpga = tb
++        let fpga: Vec<(u32, u32)> = tb
+             .fpga
+             .iter()
+             .filter(|(a, _)| !skipped(**a))
+@@ -460,7 +492,7 @@ impl Settings {
+         let normal = normal_of(self.steps(ch, "tdiv"));
+         unroll(
+             Plan {
+-                fpga,
++                fpga: zoom_like_main(fpga),
+                 adc,
+                 afe: [own(&switch_on), own(&sc.afe)].concat(),
+                 select: sc.select.clone(),
+@@ -514,7 +546,8 @@ impl Settings {
+             // the channel's gain where it stands alone: slot 0 for CH1, slot 1 for the others (recorded with CH1)
+             let own = slot_words(if ch == 1 { 0 } else { 1 });
+             for k in slots(ch, mask) {
+-                for (dst, src) in slot_words(k).into_iter().zip(own) {
++                // the main words; the zoom words follow them (`zoom_like_main`)
++                for (dst, src) in slot_words(k).into_iter().zip(own).take(2) {
+                     if let Some(&w) = sc.fpga.get(&src) {
+                         fpga.insert(dst, w);
+                     }
+@@ -533,7 +566,7 @@ impl Settings {
+         let srate = tb.num("srate").filter(|&r| r > 0.0).ok_or("the time base's sample rate is not recorded")?;
+         unroll(
+             Plan {
+-                fpga: fpga.into_iter().collect(),
++                fpga: zoom_like_main(fpga.into_iter().collect()),
+                 adc,
+                 afe,
+                 select,
+@@ -671,7 +704,7 @@ mod tests {
+             (vec![0, 1, 2, 3], vec![0, 2], vec![1, 3], vec![1, 3])
+         );
+         assert_eq!((slots(2, 7), slots(3, 0xf), slots(4, 0xb)), (vec![1], vec![2], vec![3]));
+-        assert_eq!(slot_words(1), [0x14d4, 0x14dc, 0x1500, 0x1504]);
++        assert_eq!(slot_words(1), [0x14d4, 0x14dc, 0x150c, 0x14fc]);
+         let s = Settings::parse(&file()).unwrap();
+         assert_eq!(s.plan_many(&[(2, 0.1)], 2e-4), s.plan(2, 2e-4, 0.1));
+         assert!(s.plan_many(&[(1, 0.1), (2, 0.1)], 2e-4).unwrap_err().contains("--extended"));
+@@ -768,6 +801,29 @@ mod tests {
+         assert_eq!(delays_every_lane(&[(0x1128, 0xc001_0007)]), vec![(0x1128, 0xc001_0007)]);
+     }
+ 
++    // Break it catches: the zoom words alternating gain and offset (the old 0x14f8 + 8k), the zoom gains and offsets
++    // swapped, the recording's read-back of the zoom words replayed, a zoom word of a slot without main words written.
++    #[test]
++    fn the_zoom_words_are_the_main_words_at_the_stock_addresses() {
++        let main = "fpga 0x14c8 0x400\nfpga 0x14d0 0xfffff800\nfpga 0x14d4 0x401\nfpga 0x14dc 0xfffff801\n";
++        let read_back = "fpga 0x14f8 0x401\nfpga 0x14fc 0x401\nfpga 0x1500 0x9\nfpga 0x1508 0x7\nfpga 0x1514 0x5\n";
++        let t = file().replace("fpga 0x4008 0x188832a3\n", &format!("fpga 0x4008 0x188832a3\n{}{}", main, read_back));
++        let p = Settings::parse(&t).unwrap().plan(2, 2e-4, 0.1).unwrap();
++        let zoom: Vec<(u32, u32)> = p.fpga.iter().filter(|w| (0x14f8..=0x1514).contains(&w.0)).copied().collect();
++        // slot 0: offset 0x14f8, gain 0x1508; slot 1: 0x14fc, 0x150c, its main gain with the scale's bits (0x1234 at
++        // 0.1 V/div against 0x1000 at 1 V/div); slots 2 and 3 have no main words recorded
++        let g1 = 0x401 ^ 0x1234 ^ 0x1000;
++        assert_eq!(p.fpga.iter().find(|w| w.0 == 0x14d4), Some(&(0x14d4, g1)));
++        assert_eq!(zoom, [(0x14f8, 0xfffff800), (0x14fc, 0xfffff801), (0x1508, 0x400), (0x150c, g1)]);
++        let mut q = p.clone();
++        q.set_slots(2, 0x480, 0xffffe000);
++        let w: BTreeMap<u32, u32> = q.fpga.iter().copied().collect();
++        // CH2 recorded with CH1: slots 1 and 3
++        assert_eq!((w[&0x14d4], w[&0x14dc], w[&0x150c], w[&0x14fc]), (0x480, 0xffffe000, 0x480, 0xffffe000));
++        assert_eq!((w[&0x14ec], w[&0x14f4], w[&0x1514], w[&0x1504]), (0x480, 0xffffe000, 0x480, 0xffffe000));
++        assert_eq!((w[&0x14f8], w[&0x1508]), (0xfffff800, 0x400), "CH1's slot 0 stays");
++    }
++
+     // Break it catches: a channel's setting putting the generator's offset or amplitude back to the recording's, or
+     // writing the generators' serial DAC link or its sync request.
+     #[test]
+diff --git a/hal/src/mho/snapshot.rs b/hal/src/mho/snapshot.rs
+index e830c6d7..8a07906b 100644
+--- a/hal/src/mho/snapshot.rs
++++ b/hal/src/mho/snapshot.rs
+@@ -206,14 +206,17 @@ impl Snapshot {
+     }
+ 
+     /// The start in its phases, in order: the ADCs' registers, the FPGA's configuration (the SCU's mode word last; not
+-    /// the generators' words, which their own start sets: `afg::link_start`), the front ends' set-up of the stock
+-    /// program's start (`init`, from `parse_afe_init`; left out when empty), the snapshot channel's front end and the
++    /// the generators' words, which their own start sets: `afg::link_start`; the zoom words from the main gain and
++    /// offset of each slot, not the snapshot's read-back of them: `settings::zoom_like_main`), the front ends' set-up
++    /// of the stock program's start (`init`, from `parse_afe_init`; left out when empty), the snapshot channel's front end and the
+     /// select lines.
+     pub fn plan(&self, init: &[Step]) -> Result<Vec<(&'static str, Vec<Step>)>, String> {
+         let adc: Vec<Step> =
+             (0..2u32).flat_map(|n| self.adc[n as usize].iter().map(move |(&r, &d)| Step::Adc(n, r, d))).collect();
+         let skip = |a: &u32| generators(*a) || *a == MODE || NOT_REPLAYED.iter().any(|(n, _)| n == a);
+-        let mut cfg: Vec<Step> = self.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| Step::Wr(a, v)).collect();
++        let words = self.fpga.iter().filter(|(a, _)| !skip(a)).map(|(&a, &v)| (a, v)).collect();
++        let mut cfg: Vec<Step> =
++            super::settings::zoom_like_main(words).into_iter().map(|(a, v)| Step::Wr(a, v)).collect();
+         if self.fpga.contains_key(&MODE) {
+             cfg.push(Step::Wr(MODE, self.shadows().s4008));
+         }
+@@ -552,6 +555,38 @@ mod tests {
+         );
+     }
+ 
++    // Break it catches: the snapshot's read-back of the zoom words written at the start (they alias: not what the
++    // stock system wrote), a slot's zoom words left out or taken from another slot, zoom words for a slot without main
++    // words, the mode word no longer last.
++    #[test]
++    fn the_start_writes_the_zoom_words_from_the_main_slots() {
++        let main = "fpga 0x14c8 0x400\nfpga 0x14d0 0xfffff800\nfpga 0x14d4 0x480\nfpga 0x14dc 0xfffff900\n\
++                    fpga 0x14e0 0x500\nfpga 0x14e8 0xfffffa00\n";
++        let wrong: String = (0..8).map(|k| format!("fpga {:#x} 0x{:x}\n", 0x14f8 + 4 * k, 0x7000 + k)).collect();
++        let s = Snapshot::parse(&TEXT.replace("fpga 0x4004", &format!("{}{}fpga 0x4004", main, wrong))).unwrap();
++        let cfg = &s.plan(&[]).unwrap()[1].1;
++        let zoom: Vec<(u32, u32)> = cfg
++            .iter()
++            .filter_map(|w| match w {
++                Step::Wr(a, v) if (0x14f8..=0x1514).contains(a) => Some((*a, *v)),
++                _ => None,
++            })
++            .collect();
++        // offsets 0x14f8 + 4k, gains 0x1508 + 4k of slots 0 to 2; slot 3 has no main words, so none of its zoom words
++        assert_eq!(
++            zoom,
++            [
++                (0x14f8, 0xfffff800),
++                (0x14fc, 0xfffff900),
++                (0x1500, 0xfffffa00),
++                (0x1508, 0x400),
++                (0x150c, 0x480),
++                (0x1510, 0x500)
++            ]
++        );
++        assert_eq!(cfg.last(), Some(&Step::Wr(MODE, s.shadows().s4008)));
++    }
++
+     // Break it catches: the interleave field of the mode word left 0 (the DHO's word), another field than bits 11:8.
+     // Break it catches: the arm split elsewhere than after its stop sequence, a variant changing the writes.
+     #[test]

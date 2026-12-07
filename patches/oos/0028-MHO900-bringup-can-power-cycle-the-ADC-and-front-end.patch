@@ -1,0 +1,980 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 08:40:00 +0100
+Subject: [PATCH] MHO900: bringup can power-cycle the ADC and front-end
+ supplies as the stock system's low-power mode does
+
+The next acquisition step reads every ADC register before anything
+is written to an ADC, in a state that comes from a known event. The
+bring-up so far gave only the state after its own power-on, and the
+stock system has a second event that leaves the ADCs powered again
+without the FPGA being loaded anew: its low-power mode. On entry it
+stops the acquisition and waits for the stop, waits 100 ms, switches
+the front ends' supply (gpio 2) off, then the ADCs' (gpio 1), and
+waits 1 s; on exit it switches the ADCs' supply on, then the front
+ends', waits 100 ms, writes the clock table again and waits 100 ms
+before its driver start runs again. It touches neither the FPGA's
+supply nor the FPGA, makes no write known to isolate the FPGA's pins,
+and refuses the mode on hardware code 1. Known from the stock
+program's code; the rail levels, how fast they fall and whether the
+ADCs or the clock chip reset with them are not known, so the state
+after it is that of this supply cycle, not the ADCs' power-on reset
+state.
+
+`oos-fpgad bringup --until cycle` adds a step `cycle` after `adc`,
+which runs only when named, and only on hardware code 3, given and
+read from the straps (hal::mho::bringup::strap_code packs them as the
+stock hdcode driver does: GPIO12, 11, 8, 4 as bits 0 to 3, which the
+device tree names hd_code3 to hd_code0; check_cycle_code refuses code
+1, every other code and straps that disagree, before anything is
+switched on or written, also in the dry run). Before anything is
+switched: DONE high (which says the image is loaded, not that the
+FPGA's outputs are idle or that nothing back-powers the ADCs; stock
+rules out neither), registers 0x00 to 0x0f of both ADCs every read
+valid, and the acquisition reading stopped in place of stock's Stop:
+check_idle runs the stock status decoder (status_decoder) on 0x4030
+and 0x4034 with the run bit clear, as the bring-up loads the image
+anew and writes no FPGA register but the ADC bridge, so nothing armed
+an acquisition; a status other than 0 refuses with the supplies on.
+Both supply lines are taken at their level first, then the stock
+entry's 100 ms (each line is requested once a run and held: the GPIO
+character device refuses a second request of a line that is held,
+EBUSY, so every later cycle of the run switches the handles the first
+took), the supplies off in the stock order without a wait
+between them, 1 s, on in the stock order, 100 ms, the clock step again
+(ID before and after, the sysref_reset pulse, the table, the PLL2
+lock), 100 ms, the clock meter as in `adc`, and the same reads, every
+one valid. Nothing is read or sent between the first switch and the
+clock table. Whether the cycle reached the ADCs is judged from the
+powered reads only (cycle_evidence): reads that differ are evidence
+that it did, not proof that the supplies discharged; none differing is
+reported as inconclusive. A supply that does not switch after another
+has stops the step with "power the whole unit off now"
+(PARTIAL_POWER), without a retry. Nothing is written to an ADC
+register. The `adc` step's reads go through the same helpers
+(bridge_value, read_token) and print as before.
+
+Tests: the order and waits are the stock mode's and leave the FPGA's
+supply out; an answer counts only with its valid bit; the straps pack
+as the stock driver does; the cycle runs on code 3 with matching
+straps only; the status decoder's rows and the idle check; reads
+before and after give evidence or inconclusive; and with a recording
+board (fpgad): no register read or bridge transfer while the supplies
+are off, the lines taken and 100 ms waited before the first switch,
+the clock table after both are back, a status other than stopped or a
+not valid read before refuses with nothing switched, a failed
+switch after another stops with the power-off instruction (none when
+nothing had switched), and three cycles in a row against a test GPIO
+chip that refuses a held line as the kernel does switch the lines the
+first cycle took, each requested once and left at 1.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --hw-code 3 --until cycle
+--yes` checks that the acquisition reads stopped, switches the ADCs'
+and front ends' supplies off for 1 s and on again after the adc step,
+writes the clock chip again, and compares the reads before and after;
+on other hardware codes or straps it refuses. Without `--until cycle`
+the bring-up is unchanged. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-supply-cycle.md   |   6 +
+ docs/mho.md                       |   8 +-
+ docs/protocols/mho-acquisition.md |  19 ++
+ fpgad/src/mho/bringup.rs          | 508 +++++++++++++++++++++++++++---
+ fpgad/src/mho/mod.rs              |   7 +-
+ hal/src/mho/bringup.rs            | 195 +++++++++++-
+ 6 files changed, 698 insertions(+), 45 deletions(-)
+ create mode 100644 changelog.d/mho-supply-cycle.md
+
+diff --git a/changelog.d/mho-supply-cycle.md b/changelog.d/mho-supply-cycle.md
+new file mode 100644
+index 00000000..8c112f0d
+--- /dev/null
++++ b/changelog.d/mho-supply-cycle.md
+@@ -0,0 +1,6 @@
++Added:
++
++- MHO900 bring-up: `--until cycle` (hardware code 3, given and read from the straps) switches the ADCs' and front
++  ends' supplies off for 1 s and on again as the stock low-power mode does, after checking that the acquisition reads
++  stopped, and writes the clock chip again; nothing is read while the supplies are off, and reads before and after
++  tell whether the cycle changed the ADCs' registers ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 4b27a666..1d2e7537 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -205,8 +205,10 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `fpga` | `fpga_power` = 1 (GPIO1_A0); PROGRAM_B (GPIO1_B5) low, then high; the unit's own image from `/rigol/FPGA` (`acq::fpga_image`) over `/dev/spidev5.0` at 25 MHz (slave serial; the name comes from the device tree's `spi5` alias, without which the port is `/dev/spidev2.0`); 5 s | INIT_B (GPIO2_C7) and DONE (GPIO2_C4) |
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
++| `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
+ 
+-`--until power|clock|fpga|pcie|adc` ends after that step (`adc`, the last, without it); without `--yes` it only says what it would do and reads the
++`--until power|clock|fpga|pcie|adc|cycle` ends after that step (`adc` without it: `cycle` goes beyond the stock start
++and runs only when named); without `--yes` it only says what it would do and reads the
+ hardware-code straps. With OOS's own clock table it first compares the unit's table with it, register by register and
+ without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
+ on when the unit's table is missing, unreadable or malformed, or differs beyond the per-field differences documented
+@@ -214,7 +216,9 @@ in `lmk04826::DIFFERENCES`; `--clock-table
+ /rigol/resource/conf/init_all_clock_V00_03.txt` writes the unit's table instead, for a comparison on the bench. The
+ own table is **verified on the unit** (an MHO984, hardware code 3): PLL2 locks and the clock meter reads 49999.
+ The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
+-far), because how the straps map to it is not known yet. The clock chip's frame is that of its data sheet (TI
++far); the straps are printed with the code they give (the stock `hdcode` driver packs GPIO12, GPIO11, GPIO8 and GPIO4,
++`hd_code3` to `hd_code0` in OOS's device tree, as bits 0 to 3; an MHO984 of code 3 read `0 0 1 1`), and only the
++`cycle` and `census` steps require them to read the code given. The clock chip's frame is that of its data sheet (TI
+ SNAS605AS: 24 bits, MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The
+ five ID registers, the `sysref_reset` pulse, register 0 sent without bit 4 and the lock read-back are those of the
+ stock start (protocols/mho-acquisition.md, section 1). **Verified on the unit** (an MHO984, hardware code 3): the
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 1568bd7e..7b5f8e4e 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -272,6 +272,25 @@ measured spread; with the ratio the count gives if the counter did not wrap); co
+ and their count is not known. mho-start reads the meter after its bring-up and stops there, before it sets or arms
+ anything, with a `RESULT` line naming it (section 10). `tools/mho-check.py` reads the count from version 7.
+ 
++**The supplies cycled as the stock low-power mode does.** On entering its low-power mode the stock system stops the
++acquisition and waits for the stop, waits 100 ms, switches the front ends' supply (gpio 2) off, then the ADCs' (gpio
++1), and waits 1 s; on leaving it, it switches the ADCs' supply on, then the front ends', waits 100 ms, writes the clock
++table again and waits 100 ms before its driver start runs again (the ADCs' set-up and training included). It touches
++neither the FPGA's supply (gpio 32) nor the FPGA, does not load the FPGA again or restart PCIe, and makes no write
++known to isolate the FPGA's pins towards the unpowered parts. It refuses the mode on hardware code 1. Known from the
++stock program's code; the rail levels, how fast they fall and whether the ADCs or the clock chip reset with them are not
++known. The bring-up's `cycle` step (docs/mho.md) does the same without the driver start, on hardware code 3 only
++(given and read from the straps), writing nothing to an ADC. In place of stock's Stop it checks that the acquisition
++reads stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear; the bring-up loads the image
++anew and writes no FPGA register but the ADC bridge, so nothing armed one). DONE high says the image is loaded, not
++that the FPGA's outputs are idle or that nothing back-powers the ADCs through them; stock rules out neither. While the
++supplies are off nothing is read or sent. Whether the cycle reached the ADCs is judged only from reads with the
++supplies on, before and after: reads that differ are evidence that it did, not proof that the supplies discharged, and
++none differing is inconclusive. A supply that does not switch after another has leaves the board partly powered, a
++state stock never makes: the step stops and says to power the whole unit off. The state the ADCs read in after the
++cycle is **the state after this supply cycle, not their power-on reset state**: the FPGA stays configured, and nothing
++joins the cycle to the ADCs' own reset. **Verified on the unit** (an MHO984, hardware code 3).
++
+ The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
+ (adc-spu-init.md). The masks and the words its start writes to the ADCs first are fixed tables of the stock software,
+ the same on every unit: they hold nothing of the unit's own. What they mean is not known yet.
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index ebc8a9ed..8c4a0056 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -8,7 +8,9 @@
+ //! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the FPGA's clock
+ //! meter and the ADCs through the FPGA's SPI bridge, read only. Each step says
+ //! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition.
+-//! **Verified on the unit** (an MHO984, hardware code 3).
++//! **Verified on the unit** (an MHO984, hardware code 3). Only when named with `--until`, a step beyond the stock start follows: `cycle` switches the
++//! ADCs' and front ends' supplies off and on again as the stock system's low-power mode does (hardware code 3 only),
++//! with nothing read while they are off, and compares reads before and after.
+ 
+ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, bringup as b};
+@@ -17,8 +19,10 @@ use std::time::{Duration, Instant};
+ /// A named step of the bring-up, for a list run in order.
+ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ 
+-/// The steps in order; `--until` ends after the named one.
+-const STEPS: [&str; 5] = ["power", "clock", "fpga", "pcie", "adc"];
++/// The steps in order; `--until` ends after the named one. Without it the run ends after `adc` (`DEFAULT_UNTIL`): the
++/// steps after it go beyond the stock start and run only when named.
++const STEPS: [&str; 6] = ["power", "clock", "fpga", "pcie", "adc", "cycle"];
++const DEFAULT_UNTIL: &str = "adc";
+ 
+ pub(super) fn run(args: &[String]) -> i32 {
+     let Some(code) = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()) else {
+@@ -28,7 +32,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         );
+         return 2;
+     };
+-    let until = super::opt(args, "--until").unwrap_or("adc");
++    let until = super::opt(args, "--until").unwrap_or(DEFAULT_UNTIL);
+     let Some(last) = STEPS.iter().position(|s| *s == until) else {
+         eprintln!("oos-fpgad bringup: --until takes one of {:?}", STEPS);
+         return 2;
+@@ -45,20 +49,33 @@ pub(super) fn run(args: &[String]) -> i32 {
+             return 1;
+         }
+     };
+-    straps();
++    let straps = straps();
++    if STEPS[..=last].contains(&"cycle") {
++        if let Err(e) = b::check_cycle_code(code, straps) {
++            println!("bringup: the supply cycle is refused: {}; nothing switched on or written", e);
++            return 2;
++        }
++    }
+     if !args.iter().any(|a| a == "--yes") {
+         println!(
+             "bringup: this switches on the acquisition board's supplies and writes its clock chip and FPGA (volatile: \
+-             all of it is gone at power-off). Run again with --yes to go on."
++             all of it is gone at power-off){}. Run again with --yes to go on.",
++            if STEPS[..=last].contains(&"cycle") {
++                ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode \
++                 does, and writes the clock chip again"
++            } else {
++                ""
++            }
+         );
+         return 0;
+     }
+-    let steps: [Stage; 5] = [
++    let steps: [Stage; 6] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+         ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+         ("adc", &|| adc(code)),
++        ("cycle", &|| cycle(&mut Hw::open(&words, &source)?, code).map(|_| ())),
+     ];
+     for (name, step) in steps.iter().take(last + 1) {
+         println!("---- {}", name);
+@@ -71,16 +88,20 @@ pub(super) fn run(args: &[String]) -> i32 {
+     0
+ }
+ 
+-/// The hardware code straps as they read (inputs only), for the report: how they map to the code is not known.
+-fn straps() {
+-    let v: Vec<String> = b::line::HD_CODE
++/// The hardware code straps as they read (inputs only), printed, and the code they give (`bringup::strap_code`); None
++/// when one of them could not be read.
++fn straps() -> Option<u32> {
++    let read: Vec<Result<bool, String>> = b::line::HD_CODE
+         .iter()
+-        .map(|n| match Line::input(n) {
+-            Ok(l) => level(&l),
+-            Err(e) => format!("? ({})", e),
+-        })
++        .map(|n| Line::input(n).and_then(|l| l.get()).map_err(|e| e.to_string()))
+         .collect();
+-    println!("bringup: straps hd_code0..3 = {}", v.join(" "));
++    let v: Vec<String> =
++        read.iter().map(|r| r.as_ref().map_or_else(|e| format!("? ({})", e), |l| (*l as u8).to_string())).collect();
++    let levels: Option<Vec<bool>> = read.into_iter().map(Result::ok).collect();
++    let code = levels.and_then(|l| <[bool; 4]>::try_from(l).ok()).map(b::strap_code);
++    let what = code.map_or("not known: a strap could not be read".to_string(), |c| format!("hardware code {}", c));
++    println!("bringup: straps hd_code0..3 = {} ({})", v.join(" "), what);
++    code
+ }
+ 
+ /// Switches the named supplies on, in order, 100 ms apart (the stock script writes them one after the other).
+@@ -347,39 +368,448 @@ pub(super) fn pcie() -> Result<(), String> {
+ /// The step fails when the meter never latched or reads a wrong ratio (`bringup::check_clock_meter`), after the reads,
+ /// which tell a silent bridge from a missing clock; or when no read came back valid.
+ fn adc(code: u32) -> Result<(), String> {
+-    use oos_hal::dho::bus::Bus;
+     let mut bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
++    let meter = clock_meter(&mut bar, code);
++    let reads = read_both(&mut bar, "raw")?;
++    meter?;
++    if valid(&reads) == 0 {
++        return Err("no read came back marked valid (bit 16 of 0x3004): the bridge or the ADCs did not answer".into());
++    }
++    Ok(())
++}
++
++/// The clock meter's word, printed with what it says for hardware code `code` (`bringup::check_clock_meter`).
++fn clock_meter(bar: &mut impl oos_hal::dho::bus::Bus, code: u32) -> Result<(), String> {
+     let count = bar.rd(b::ADC_CLOCK_COUNT);
+-    let meter = b::check_clock_meter(code, count);
+     println!("bringup: {:#06x} ADC clock count = {}", b::ADC_CLOCK_COUNT, count);
+-    match &meter {
+-        Ok(m) => println!("bringup: {}", m),
+-        Err(e) => println!("bringup: clock meter FAILED: {}", e),
++    match b::check_clock_meter(code, count) {
++        Ok(m) => {
++            println!("bringup: {}", m);
++            Ok(())
++        }
++        Err(e) => {
++            println!("bringup: clock meter FAILED: {}", e);
++            Err(e)
++        }
+     }
+-    let mut valid = 0;
++}
++
++/// Registers `ADC_READ_REGS` of both ADCs, printed as raw words under `label`: the reads, ADC 0's then ADC 1's.
++fn read_both(bar: &mut impl oos_hal::dho::bus::Bus, label: &str) -> Result<Vec<(u32, u32)>, String> {
++    let mut all = Vec::new();
+     for a in 0..2 {
+-        let mut seen = Vec::new();
+-        for r in b::ADC_READ_REGS {
+-            let words =
+-                acq::adc_read(a, r).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", a, r))?;
+-            for (off, v) in words {
+-                bar.wr(off, v);
+-                std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
++        let reads = read_regs(bar, a, b::ADC_READ_REGS)?;
++        let seen: Vec<String> = reads.iter().map(|&(r, w)| b::read_token(r, w)).collect();
++        println!("bringup: ADC {} {}: {}", a, label, seen.join(" "));
++        all.extend(reads);
++    }
++    println!("bringup: {} of {} reads valid", valid(&all), all.len());
++    Ok(all)
++}
++
++/// How many of `reads` came back valid.
++fn valid(reads: &[(u32, u32)]) -> usize {
++    reads.iter().filter(|(_, w)| b::bridge_value(*w).is_some()).count()
++}
++
++/// Read transfers through the FPGA's SPI bridge for registers `regs` of ADC `adc`, nothing written to an ADC register:
++/// each register with the bridge's whole answer word (`bringup::bridge_value` takes its data when valid).
++fn read_regs(
++    bar: &mut impl oos_hal::dho::bus::Bus,
++    adc: u32,
++    regs: impl IntoIterator<Item = u32>,
++) -> Result<Vec<(u32, u32)>, String> {
++    let mut v = Vec::new();
++    for r in regs {
++        let words = acq::adc_read(adc, r).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", adc, r))?;
++        for (off, w) in words {
++            bar.wr(off, w);
++            std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
++        }
++        v.push((r, bar.rd(acq::ADC_SPI_READ)));
++    }
++    Ok(v)
++}
++
++/// What the supply cycle drives besides the FPGA's registers, so that its order can be checked off the scope.
++trait CycleIo: oos_hal::dho::bus::Bus {
++    /// DONE as it reads.
++    fn done(&mut self) -> Result<bool, String>;
++    /// Takes both supply lines (`bringup::CYCLE_OFF`) at the level the `power` step left them, 1, before either is
++    /// switched, so that a line that cannot be taken stops the cycle with nothing switched; a line an earlier cycle of
++    /// the run took is kept, not requested again (`Supplies`).
++    fn take_supplies(&mut self) -> Result<(), String>;
++    /// Switches supply line `line` (one of those taken) to `on`.
++    fn supply(&mut self, line: &str, on: bool) -> Result<(), String>;
++    fn sleep_ms(&mut self, ms: u64);
++    /// The `clock` step again.
++    fn clock(&mut self) -> Result<(), String>;
++}
++
++/// A supply line as the cycle switches it.
++trait SupplyLine {
++    fn set(&self, on: bool) -> std::io::Result<()>;
++}
++
++impl SupplyLine for Line {
++    fn set(&self, on: bool) -> std::io::Result<()> {
++        Line::set(self, on)
++    }
++}
++
++/// The supply lines (`bringup::CYCLE_OFF`) as the cycles of one run hold them. The GPIO character device grants a line
++/// to one request at a time and refuses a second request while the first is held (EBUSY), so each line is requested
++/// once, by the first cycle, and held for the run: a later cycle switches the handles it holds, which a cycle that
++/// finished left at 1 (one that did not ends the run).
++struct Supplies<L> {
++    held: Vec<(&'static str, L)>,
++}
++
++impl<L: SupplyLine> Supplies<L> {
++    fn new() -> Supplies<L> {
++        Supplies { held: Vec::new() }
++    }
++    /// Requests each line not yet held with `request`, both before either is switched; a line that cannot be taken
++    /// stops with nothing switched.
++    fn take(&mut self, mut request: impl FnMut(&'static str) -> std::io::Result<L>) -> Result<(), String> {
++        for n in b::CYCLE_OFF {
++            if self.held.iter().all(|(h, _)| *h != n) {
++                let l = request(n).map_err(|e| format!("{}: {}; nothing switched", n, e))?;
++                self.held.push((n, l));
+             }
+-            let x = bar.rd(acq::ADC_SPI_READ);
+-            if x & acq::ADC_SPI_VALID != 0 {
+-                valid += 1;
+-                seen.push(format!("{:02x}={:04x}", r, x & 0xffff));
++        }
++        Ok(())
++    }
++    fn set(&self, line: &str, on: bool) -> Result<(), String> {
++        let (_, l) = self.held.iter().find(|(n, _)| *n == line).ok_or_else(|| format!("{}: not taken", line))?;
++        l.set(on).map_err(|e| format!("{}: {}", line, e))
++    }
++}
++
++/// The board as the cycle drives it: the register window, the supply lines once taken, the clock table.
++struct Hw<'a> {
++    bar: oos_hal::dho::bus::Bar1,
++    supplies: Supplies<Line>,
++    words: &'a [u32],
++    source: &'a str,
++}
++
++impl<'a> Hw<'a> {
++    fn open(words: &'a [u32], source: &'a str) -> Result<Hw<'a>, String> {
++        let bar = crate::pcie::pcie_up(false).map_err(|e| e.to_string())?;
++        Ok(Hw { bar, supplies: Supplies::new(), words, source })
++    }
++}
++
++impl oos_hal::dho::bus::Bus for Hw<'_> {
++    fn wr(&mut self, off: u32, v: u32) {
++        self.bar.wr(off, v)
++    }
++    fn rd(&mut self, off: u32) -> u32 {
++        self.bar.rd(off)
++    }
++}
++
++impl CycleIo for Hw<'_> {
++    fn done(&mut self) -> Result<bool, String> {
++        let l = Line::input(b::line::DONE).map_err(|e| format!("{}: {}", b::line::DONE, e))?;
++        l.get().map_err(|e| format!("{}: {}", b::line::DONE, e))
++    }
++    fn take_supplies(&mut self) -> Result<(), String> {
++        self.supplies.take(|n| Line::output(n, true))
++    }
++    fn supply(&mut self, line: &str, on: bool) -> Result<(), String> {
++        self.supplies.set(line, on)
++    }
++    fn sleep_ms(&mut self, ms: u64) {
++        std::thread::sleep(Duration::from_millis(ms));
++    }
++    fn clock(&mut self) -> Result<(), String> {
++        clock(self.words, self.source)
++    }
++}
++
++/// Switches `lines` to `on` one after the other without a wait (the stock low-power mode writes them so); `switched`
++/// counts the switches of the cycle so far. A failure before any switch leaves the supplies as they were; one after a
++/// switch leaves the board partly powered (`bringup::PARTIAL_POWER`), and the cycle stops there.
++fn switch(io: &mut impl CycleIo, lines: &[&str], on: bool, switched: &mut usize) -> Result<(), String> {
++    for n in lines {
++        if let Err(e) = io.supply(n, on) {
++            return Err(if *switched == 0 {
++                format!("{}; nothing switched, the supplies stay on", e)
+             } else {
+-                seen.push(format!("{:02x}=-({:#x})", r, x));
++                println!("bringup: {}", b::PARTIAL_POWER);
++                format!("{}: {}", e, b::PARTIAL_POWER)
++            });
++        }
++        *switched += 1;
++        println!("bringup: {} = {}", n, on as u8);
++    }
++    Ok(())
++}
++
++/// The ADCs' and front ends' supplies switched off and on again as the stock system's low-power mode does
++/// (`bringup::CYCLE_OFF` and the waits beside it), the FPGA's supply and the FPGA left as they are, then the clock
++/// table again and the clock meter for hardware code `code`. Before anything is switched: DONE must read high (which
++/// says the image is loaded, not that the FPGA's outputs are idle or that nothing back-powers the ADCs), every read of
++/// `ADC_READ_REGS` on both ADCs must be valid, and the acquisition must read stopped (`bringup::check_idle`: in this
++/// bring-up nothing armed one), as stock stops it before its low-power entry; both supply lines are taken, then the
++/// stock entry's `CYCLE_IDLE_MS`. Between the first switch off and the clock table nothing else is done: no register
++/// read, no bridge transfer. Afterwards every read must be valid again; the reads before and after are compared
++/// (`bringup::cycle_evidence`: differences are evidence that the cycle reached the ADCs, none is inconclusive), which
++/// is what the step returns. Nothing is written to an ADC register.
++fn cycle(io: &mut impl CycleIo, code: u32) -> Result<String, String> {
++    if !io.done()? {
++        return Err("DONE reads low: the FPGA is not configured, and its SPI bridge is needed".into());
++    }
++    let before = read_both(io, "before the cycle")?;
++    if valid(&before) != before.len() {
++        return Err("not every read came back valid before the cycle: nothing switched".into());
++    }
++    let (r4030, r4034) = (io.rd(acq::scu::STATUS2), io.rd(acq::scu::STATUS));
++    println!("bringup: {}", b::check_idle(r4030, r4034)?);
++    io.take_supplies()?;
++    io.sleep_ms(b::CYCLE_IDLE_MS);
++    let mut switched = 0;
++    switch(io, &b::CYCLE_OFF, false, &mut switched)?;
++    io.sleep_ms(b::CYCLE_OFF_MS);
++    switch(io, &b::CYCLE_ON, true, &mut switched)?;
++    io.sleep_ms(b::CYCLE_ON_MS);
++    io.clock()?;
++    io.sleep_ms(b::CYCLE_CLOCK_MS);
++    clock_meter(io, code)?;
++    let after = read_both(io, "after the cycle")?;
++    if valid(&after) != after.len() {
++        return Err("not every read came back valid after the cycle".into());
++    }
++    let evidence = b::cycle_evidence(&before, &after)?;
++    println!("bringup: {}", evidence);
++    Ok(evidence)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use oos_hal::dho::bus::Bus;
++    use std::cell::RefCell;
++    use std::collections::BTreeMap;
++    use std::rc::Rc;
++
++    #[derive(Debug, PartialEq)]
++    enum Ev {
++        Bus,
++        Take,
++        Supply(String, bool),
++        Sleep(u64),
++        Clock,
++    }
++
++    /// A GPIO chip as the character device behaves: a line is granted to one request at a time, a request of a line
++    /// that is held is refused with EBUSY, and dropping the handle releases the line. Holds the held lines' levels and
++    /// counts the requests granted.
++    #[derive(Clone, Default)]
++    struct Chip(Rc<RefCell<(BTreeMap<&'static str, bool>, usize)>>);
++
++    struct ChipLine {
++        name: &'static str,
++        chip: Chip,
++    }
++
++    impl Chip {
++        fn output(&self, name: &'static str, value: bool) -> std::io::Result<ChipLine> {
++            let mut c = self.0.borrow_mut();
++            if c.0.contains_key(name) {
++                return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+             }
++            c.0.insert(name, value);
++            c.1 += 1;
++            Ok(ChipLine { name, chip: self.clone() })
++        }
++        fn held(&self) -> Vec<(&'static str, bool)> {
++            self.0.borrow().0.iter().map(|(n, v)| (*n, *v)).collect()
++        }
++        fn requests(&self) -> usize {
++            self.0.borrow().1
+         }
+-        println!("bringup: ADC {} raw: {}", a, seen.join(" "));
+     }
+-    println!("bringup: {} of {} reads valid", valid, 2 * b::ADC_READ_REGS.len());
+-    meter?;
+-    if valid == 0 {
+-        return Err("no read came back marked valid (bit 16 of 0x3004): the bridge or the ADCs did not answer".into());
++
++    impl SupplyLine for ChipLine {
++        fn set(&self, on: bool) -> std::io::Result<()> {
++            self.chip.0.borrow_mut().0.insert(self.name, on);
++            Ok(())
++        }
++    }
++
++    impl Drop for ChipLine {
++        fn drop(&mut self) {
++            self.chip.0.borrow_mut().0.remove(self.name);
++        }
++    }
++
++    /// A board that answers every bridge read valid, with data that change once the supplies came back on
++    /// (`changes`), reads `status` at 0x4034 and 49999 at the clock meter; `fail_supply` makes the n-th switch fail. Its
++    /// supply lines are taken from `chip` as `Hw` takes them from the GPIO character device.
++    struct Recorder {
++        ev: Vec<Ev>,
++        chip: Chip,
++        lines: Supplies<ChipLine>,
++        status: u32,
++        changes: bool,
++        invalid: bool,
++        fail_supply: Option<usize>,
++        switches: usize,
++        cycled: bool,
++    }
++
++    impl Recorder {
++        fn new() -> Recorder {
++            Recorder {
++                ev: Vec::new(),
++                chip: Chip::default(),
++                lines: Supplies::new(),
++                status: 0,
++                changes: true,
++                invalid: false,
++                fail_supply: None,
++                switches: 0,
++                cycled: false,
++            }
++        }
++        fn supplies(&self) -> Vec<&Ev> {
++            self.ev.iter().filter(|e| !matches!(e, Ev::Bus)).collect()
++        }
++    }
++
++    impl Bus for Recorder {
++        fn wr(&mut self, _off: u32, _v: u32) {
++            self.ev.push(Ev::Bus);
++        }
++        fn rd(&mut self, off: u32) -> u32 {
++            self.ev.push(Ev::Bus);
++            match off {
++                acq::ADC_SPI_READ if self.invalid => 0x1234,
++                acq::ADC_SPI_READ => acq::ADC_SPI_VALID | (self.cycled && self.changes) as u32,
++                acq::scu::STATUS => self.status,
++                b::ADC_CLOCK_COUNT => b::CLOCK_METER_COUNT,
++                _ => 0,
++            }
++        }
++    }
++
++    impl CycleIo for Recorder {
++        fn done(&mut self) -> Result<bool, String> {
++            Ok(true)
++        }
++        fn take_supplies(&mut self) -> Result<(), String> {
++            self.ev.push(Ev::Take);
++            let chip = self.chip.clone();
++            self.lines.take(|n| chip.output(n, true))
++        }
++        fn supply(&mut self, line: &str, on: bool) -> Result<(), String> {
++            self.switches += 1;
++            if self.fail_supply == Some(self.switches) {
++                return Err(format!("{}: refused", line));
++            }
++            self.lines.set(line, on)?;
++            self.ev.push(Ev::Supply(line.into(), on));
++            self.cycled |= on;
++            Ok(())
++        }
++        fn sleep_ms(&mut self, ms: u64) {
++            self.ev.push(Ev::Sleep(ms));
++        }
++        fn clock(&mut self) -> Result<(), String> {
++            self.ev.push(Ev::Clock);
++            Ok(())
++        }
++    }
++
++    // Break it catches: a bridge transfer or a register read while the supplies are off, the stock order or waits
++    // changed, the lines taken after the first switch, no idle wait before the supplies go off, the clock table
++    // before the supplies are back.
++    #[test]
++    fn nothing_touches_the_bus_while_the_supplies_are_off() {
++        let mut r = Recorder::new();
++        let evidence = cycle(&mut r, 3).unwrap();
++        assert!(evidence.contains("evidence that it reached the ADCs"), "{}", evidence);
++        let (afe, adc) = (b::line::AFE_POWER.to_string(), b::line::ADC_POWER.to_string());
++        let want = [
++            Ev::Take,
++            Ev::Sleep(100),
++            Ev::Supply(afe.clone(), false),
++            Ev::Supply(adc.clone(), false),
++            Ev::Sleep(1000),
++            Ev::Supply(adc, true),
++            Ev::Supply(afe, true),
++            Ev::Sleep(100),
++            Ev::Clock,
++            Ev::Sleep(100),
++        ];
++        assert_eq!(r.supplies(), want.iter().collect::<Vec<_>>());
++        let first_off = r.ev.iter().position(|e| matches!(e, Ev::Supply(_, false))).unwrap();
++        let clock = r.ev.iter().position(|e| *e == Ev::Clock).unwrap();
++        assert!(r.ev[first_off..clock].iter().all(|e| *e != Ev::Bus), "the off window is free of bus accesses");
++        assert!(r.ev[..first_off].contains(&Ev::Bus) && r.ev[clock..].contains(&Ev::Bus));
++    }
++
++    // Break it catches: equal reads before and after reported as proof of the cycle.
++    #[test]
++    fn unchanged_reads_are_inconclusive() {
++        let mut r = Recorder::new();
++        r.changes = false;
++        assert!(cycle(&mut r, 3).unwrap().contains("inconclusive"));
++    }
++
++    // Break it catches: the supplies switched with the acquisition not reading stopped, or with a baseline read that
++    // was not valid.
++    #[test]
++    fn the_cycle_needs_valid_reads_and_a_stopped_acquisition_before_anything_is_switched() {
++        let mut r = Recorder::new();
++        r.status = b::STATUS_TOP;
++        assert!(cycle(&mut r, 3).unwrap_err().contains("not stopped"));
++        assert!(r.supplies().is_empty());
++        let mut r = Recorder::new();
++        r.invalid = true;
++        assert!(cycle(&mut r, 3).unwrap_err().contains("before the cycle"));
++        assert!(r.supplies().is_empty());
++    }
++
++    // Break it catches: a failed switch retried or passed over, the board left half powered without the power-off
++    // instruction, the instruction given when nothing had switched.
++    #[test]
++    fn a_partial_switch_stops_with_the_power_off_instruction() {
++        for n in [2, 3, 4] {
++            let mut r = Recorder::new();
++            r.fail_supply = Some(n);
++            let e = cycle(&mut r, 3).unwrap_err();
++            assert!(e.contains("power the whole unit off now"), "switch {}: {}", n, e);
++            assert_eq!(r.ev.iter().filter(|e| matches!(e, Ev::Supply(..))).count(), n - 1);
++            assert!(!r.ev.contains(&Ev::Clock));
++        }
++        let mut r = Recorder::new();
++        r.fail_supply = Some(1);
++        let e = cycle(&mut r, 3).unwrap_err();
++        assert!(e.contains("nothing switched") && !e.contains("power the whole unit off"), "{}", e);
++    }
++
++    // Break it catches: a later cycle of the run requesting the supply lines again while the first cycle's handles
++    // hold them (EBUSY, "nothing switched", as on unit 2's second cycle), a cycle that releases the lines and so
++    // leaves their level to the kernel between cycles.
++    #[test]
++    fn every_cycle_of_a_run_switches_the_lines_the_first_took() {
++        let mut r = Recorder::new();
++        let both_on = vec![(b::line::ADC_POWER, true), (b::line::AFE_POWER, true)];
++        for n in 1..=3 {
++            cycle(&mut r, 3).unwrap_or_else(|e| panic!("cycle {}: {}", n, e));
++            assert_eq!(r.chip.held(), both_on, "cycle {}", n);
++            assert_eq!(r.ev.iter().filter(|e| matches!(e, Ev::Supply(..))).count(), 4 * n);
++        }
++        assert_eq!(r.chip.requests(), 2, "each line requested once");
++        let mut fresh = Recorder::new();
++        let held = fresh.chip.output(b::line::AFE_POWER, true).unwrap();
++        let e = cycle(&mut fresh, 3).unwrap_err();
++        assert!(e.contains("nothing switched") && e.contains("os error 16"), "{}", e);
++        assert!(fresh.supplies().iter().all(|e| !matches!(e, Ev::Supply(..))));
++        drop(held);
+     }
+-    Ok(())
+ }
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index f218251e..cd5daf0f 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -4,12 +4,13 @@
+ //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+ //! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+-//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc] [--clock-table FILE] [--yes]
++//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle] [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+ //!       LMK04826 before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile:
+-//!       lost at power-off), PCIe, and a read of the first registers. Run on an MHO984 (hardware code 3).
++//!       lost at power-off), PCIe, and a read of the first registers; with `--until cycle` (hardware code 3) then the
++//!       ADCs' and front ends' supplies off and on again as the stock low-power mode switches them. Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -81,7 +82,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+     match cmd {
+         "help" | "--help" | "-h" => {
+             println!(
+-                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc] \
++                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle] \
+                  [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index f528104e..45029c74 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -34,7 +34,8 @@ pub mod line {
+     pub const PROGRAM_B: &str = "fpga_programb";
+     pub const INIT_B: &str = "fpga_initb";
+     pub const DONE: &str = "fpga_done";
+-    /// The hardware code straps (inputs), bit 0 first.
++    /// The hardware code straps (inputs), in GPIO order; `strap_code` packs them as the stock driver does (hd_code0 is
++    /// bit 3).
+     pub const HD_CODE: [&str; 4] = ["hd_code0", "hd_code1", "hd_code2", "hd_code3"];
+ }
+ 
+@@ -315,6 +316,128 @@ pub fn check_clock_meter(hw_code: u32, count: u32) -> Result<String, String> {
+ /// The ADC registers the `adc` step reads from each ADC, as raw words (the stock system XORs a mask on top).
+ pub const ADC_READ_REGS: std::ops::Range<u32> = 0x00..0x10;
+ 
++/// The 16 data bits of a word read from the bridge's answer register (`acq::ADC_SPI_READ`), None when its valid bit
++/// (`acq::ADC_SPI_VALID`) is clear.
++pub fn bridge_value(word: u32) -> Option<u16> {
++    (word & crate::mho::acq::ADC_SPI_VALID != 0).then_some(word as u16)
++}
++
++/// One read for the log: `rr=vvvv` (register and data, hex), or `rr=-(word)` with the whole answer word when it was
++/// not marked valid.
++pub fn read_token(reg: u32, word: u32) -> String {
++    match bridge_value(word) {
++        Some(v) => format!("{:02x}={:04x}", reg, v),
++        None => format!("{:02x}=-({:#x})", reg, word),
++    }
++}
++
++/// The supply cycle of the stock system's low-power mode (protocols/mho-acquisition.md, section 4): on entry the stock
++/// system stops the acquisition and waits for the stop, then `CYCLE_IDLE_MS`, then switches the front ends' supply,
++/// then the ADCs', off one after the other, then `CYCLE_OFF_MS`; on exit the ADCs' supply, then the front ends', on
++/// one after the other, `CYCLE_ON_MS`, the clock table again, `CYCLE_CLOCK_MS`. The FPGA's supply is not touched, nor
++/// the FPGA. In the stock system the board stays off for as long as the scope sleeps, at least `CYCLE_OFF_MS`.
++pub const CYCLE_OFF: [&str; 2] = [line::AFE_POWER, line::ADC_POWER];
++pub const CYCLE_ON: [&str; 2] = [line::ADC_POWER, line::AFE_POWER];
++pub const CYCLE_IDLE_MS: u64 = 100;
++pub const CYCLE_OFF_MS: u64 = 1000;
++pub const CYCLE_ON_MS: u64 = 100;
++pub const CYCLE_CLOCK_MS: u64 = 100;
++/// What the bring-up says when one supply switched and the next did not: the board is half powered, which the stock
++/// system never leaves it in, and nothing in OOS can tell what that does to it.
++pub const PARTIAL_POWER: &str = "a supply did not switch after another had switched: power the whole unit off now";
++
++/// The hardware code from the four strap inputs as they read, `hd_code0` first: the stock `hdcode` driver packs GPIO12,
++/// GPIO11, GPIO8 and GPIO4 as bits 0 to 3, which OOS's device tree names `hd_code3`, `hd_code2`, `hd_code1` and
++/// `hd_code0` (in GPIO order), with no inversion. An MHO984 reported as hardware code 3 under the stock system read
++/// `0 0 1 1` in the bring-up.
++pub fn strap_code(levels: [bool; 4]) -> u32 {
++    levels.iter().enumerate().map(|(i, &l)| (l as u32) << (3 - i)).sum()
++}
++
++/// The one hardware code on which the bring-up cycles the supplies: the only one the cycle's evidence is from (the
++/// stock low-power mode, read from the stock program, and the bring-up's runs on code-3 units).
++pub const CYCLE_HW_CODE: u32 = 3;
++
++/// Whether the supply cycle may run with hardware code `given` (`--hw-code`) and the straps' code `straps` (None when
++/// they could not be read): only when both are `CYCLE_HW_CODE`. The stock system refuses its low-power mode on code 1
++/// ("Old hardware version not support low power function!"); on the other codes nothing establishes it.
++pub fn check_cycle_code(given: u32, straps: Option<u32>) -> Result<(), String> {
++    let Some(s) = straps else {
++        return Err("the hardware-code straps could not be read".into());
++    };
++    if s != given {
++        return Err(format!("the straps read hardware code {}, not the code {} given", s, given));
++    }
++    match given {
++        CYCLE_HW_CODE => Ok(()),
++        1 => Err("hardware code 1: the stock system refuses its low-power mode on it".into()),
++        c => Err(format!("hardware code {}: the supply cycle is established on code {} only", c, CYCLE_HW_CODE)),
++    }
++}
++
++/// Bits of the acquisition status `acq::scu::STATUS` (0x4034) and its qualifier `acq::scu::STATUS2` (0x4030) that the
++/// stock status decoder tests; their meaning beyond that test is not known.
++pub const STATUS_TOP: u32 = 1 << 6;
++pub const STATUS_RUN_OPEN: u32 = 1 << 5;
++pub const STATUS2_QUALIFIER: u32 = 1 << 12;
++
++/// The stock status decoder (from the stock program): `run` is the run bit the software last wrote to
++/// `acq::scu::CTRL` (0x4004 is not read back), `auto` the AUTO indication. The first row that matches gives the
++/// status: 0x4034 bit 6 → 4; AUTO and run with bit 5 clear → 2; run with bit 5 clear → 3 with 0x4030 bit 12, else 1;
++/// otherwise 0, stopped.
++pub fn status_decoder(r4030: u32, r4034: u32, run: bool, auto: bool) -> u8 {
++    let open = r4034 & STATUS_RUN_OPEN == 0;
++    if r4034 & STATUS_TOP != 0 {
++        4
++    } else if auto && run && open {
++        2
++    } else if run && open {
++        if r4030 & STATUS2_QUALIFIER != 0 {
++            3
++        } else {
++            1
++        }
++    } else {
++        0
++    }
++}
++
++/// Whether the acquisition is stopped before the supplies go off, as the stock low-power entry has it after its Stop:
++/// the stock decoder on 0x4030 and 0x4034 with the run bit clear (the bring-up loads the FPGA's image anew and writes
++/// no register of the FPGA but the ADC bridge `acq::ADC_SPI`, so nothing wrote the run control or armed an acquisition)
++/// must give 0. Err otherwise (0x4034 bit 6 set gives 4 whatever was written).
++pub fn check_idle(r4030: u32, r4034: u32) -> Result<String, String> {
++    let what = format!("0x4030 = {:#010x}, 0x4034 = {:#010x}", r4030, r4034);
++    match status_decoder(r4030, r4034, false, false) {
++        0 => Ok(format!("acquisition stopped: the stock status decoder gives 0 with the run bit clear ({})", what)),
++        s => Err(format!("the stock status decoder gives {}, not stopped ({}): the supplies stay on", s, what)),
++    }
++}
++
++/// What reads of the same registers before and after the cycle, both with the supplies on, say: reads that differ (by
++/// the valid bit or the data) are evidence that the cycle reached the ADCs, not proof that their supplies discharged;
++/// none differing is inconclusive. Err when the two do not hold the same registers.
++pub fn cycle_evidence(before: &[(u32, u32)], after: &[(u32, u32)]) -> Result<String, String> {
++    if before.len() != after.len() || before.iter().zip(after).any(|(p, q)| p.0 != q.0) {
++        return Err("the reads before and after the cycle are not of the same registers".into());
++    }
++    let n = before.iter().zip(after).filter(|(p, q)| bridge_value(p.1) != bridge_value(q.1)).count();
++    Ok(if n == 0 {
++        format!(
++            "all {} reads the same before and after the cycle: inconclusive (the cycle may not have reached the ADCs, or \
++             they came back to the same values)",
++            before.len()
++        )
++    } else {
++        format!(
++            "{} of {} reads differ before and after the cycle: evidence that it reached the ADCs, not proof that their \
++             supplies discharged",
++            n,
++            before.len()
++        )
++    })
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -456,6 +579,76 @@ mod tests {
+         assert_eq!(CLOCK_METER_TOLERANCE * 10_000, CLOCK_METER_COUNT + 1, "one part in 10^4");
+     }
+ 
++    // Break it catches: the FPGA's supply cycled with the others, the stock order turned round (the ADCs' supply off
++    // first or on last), a wait other than the stock low-power mode's.
++    #[test]
++    fn the_supply_cycle_is_the_stock_low_power_modes() {
++        assert_eq!(CYCLE_OFF, [line::AFE_POWER, line::ADC_POWER]);
++        assert_eq!(CYCLE_ON, [line::ADC_POWER, line::AFE_POWER]);
++        assert!(!CYCLE_OFF.contains(&line::FPGA_POWER) && !CYCLE_ON.contains(&line::FPGA_POWER));
++        assert_eq!((CYCLE_IDLE_MS, CYCLE_OFF_MS, CYCLE_ON_MS, CYCLE_CLOCK_MS), (100, 1000, 100, 100));
++    }
++
++    // Break it catches: an answer without the valid bit taken as data, the bits above the 16 data bits kept.
++    #[test]
++    fn a_bridge_answer_counts_only_with_its_valid_bit() {
++        assert_eq!(bridge_value(0x1_abcd), Some(0xabcd));
++        assert_eq!(bridge_value(0x0_abcd), None);
++        assert_eq!(bridge_value(0x8001_0002), Some(2));
++        assert_eq!(read_token(0x0a, 0x1_0080), "0a=0080");
++        assert_eq!(read_token(0x7f, 0x1234), "7f=-(0x1234)");
++    }
++
++    // Break it catches: the straps packed in the device tree's name order (hd_code0 as bit 0), an inversion.
++    #[test]
++    fn the_straps_pack_as_the_stock_driver_does() {
++        assert_eq!(strap_code([false, false, true, true]), 3, "the code-3 MHO984's straps");
++        assert_eq!(strap_code([true, false, false, false]), 8);
++        assert_eq!(strap_code([false, false, false, true]), 1);
++        assert_eq!(strap_code([true; 4]), 15);
++    }
++
++    // Break it catches: the cycle on hardware code 1 (stock refuses it), on a code nothing establishes, on straps that
++    // could not be read or that read another code than the one given.
++    #[test]
++    fn the_cycle_runs_on_hardware_code_3_with_matching_straps_only() {
++        assert_eq!(check_cycle_code(3, Some(3)), Ok(()));
++        assert!(check_cycle_code(1, Some(1)).unwrap_err().contains("refuses its low-power mode"));
++        for c in [0, 2, 4, 11] {
++            assert!(check_cycle_code(c, Some(c)).unwrap_err().contains("code 3 only"), "{}", c);
++        }
++        assert!(check_cycle_code(3, Some(2)).unwrap_err().contains("not the code 3 given"));
++        assert!(check_cycle_code(3, None).unwrap_err().contains("could not be read"));
++    }
++
++    // Break it catches: a decoder row taken in another order (bit 6 below the run rows), the qualifier ignored, a
++    // status other than 0 taken as stopped, the run bit assumed set by the idle check.
++    #[test]
++    fn the_status_decoder_is_the_stock_ones_and_idle_needs_its_zero() {
++        assert_eq!(status_decoder(0, STATUS_TOP, true, true), 4);
++        assert_eq!(status_decoder(0, 0, true, true), 2);
++        assert_eq!(status_decoder(STATUS2_QUALIFIER, 0, true, false), 3);
++        assert_eq!(status_decoder(0, 0, true, false), 1);
++        assert_eq!(status_decoder(0, STATUS_RUN_OPEN, true, true), 0);
++        assert_eq!(status_decoder(STATUS2_QUALIFIER, 0, false, true), 0, "run clear: stopped");
++        assert!(check_idle(STATUS2_QUALIFIER, 0x2000).unwrap().contains("acquisition stopped"));
++        let e = check_idle(0, STATUS_TOP | 0x2000).unwrap_err();
++        assert!(e.contains("gives 4") && e.contains("the supplies stay on"), "{}", e);
++    }
++
++    // Break it catches: equal reads taken as proof of the cycle, a change of the valid bit only missed, bits above the
++    // data counted, reads of different registers compared.
++    #[test]
++    fn reads_before_and_after_the_cycle_are_evidence_or_inconclusive() {
++        let before = [(0, 0x1_0700), (1, 0x1_0000), (2, 0x1_8080)];
++        let same = cycle_evidence(&before, &[(0, 0x1_0700), (1, 0x8001_0000), (2, 0x1_8080)]).unwrap();
++        assert!(same.starts_with("all 3 reads the same") && same.contains("inconclusive"), "{}", same);
++        let moved = cycle_evidence(&before, &[(0, 0x1_0701), (1, 0x0_0000), (2, 0x1_8080)]).unwrap();
++        assert!(moved.starts_with("2 of 3 reads differ") && moved.contains("not proof"), "{}", moved);
++        assert!(cycle_evidence(&before, &before[..2]).is_err());
++        assert!(cycle_evidence(&before, &[(0, 0x1_0700), (2, 0x1_0000), (1, 0x1_8080)]).is_err());
++    }
++
+     #[test]
+     fn the_first_reads_stay_in_the_mapped_window() {
+         assert!(FIRST_READS.iter().all(|(o, _)| *o < 0x8000 && o % 4 == 0));

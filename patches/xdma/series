@@ -1,0 +1,3 @@
+0001-XDMA-pass-the-build-options-through-ccflags-y.patch
+0002-XDMA-report-a-C2H-stream-timeout-as-ETIMEDOUT-also-a.patch
+0003-XDMA-report-the-FPGA-s-temperature-through-hwmon-whe.patch

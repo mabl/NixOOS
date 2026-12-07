@@ -1,0 +1,15 @@
+[package]
+name = "oos-system-conf-check"
+version = "0.0.0"
+edition = "2021"
+description = "Checks an OOS system.conf with OOS's own parsers: every line OOS rejects or ignores"
+license = "GPL-2.0-or-later"
+publish = false
+
+# Built inside the patched OOS tree (copied to ui/system-conf-check by nix/pkgs/oos/system-conf-check.nix), a crate of
+# its own, not a member of ui's workspace.
+[workspace]
+
+[dependencies]
+oos-hal = { path = "../../hal" }
+oos-system = { path = "../system" }

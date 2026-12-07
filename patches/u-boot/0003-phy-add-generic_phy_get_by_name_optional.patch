@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:07:04 +0100
+Subject: [PATCH] phy: add generic_phy_get_by_name_optional()
+
+A driver whose PHY is optional has to tell "the device names no such
+PHY" apart from "the named PHY cannot be got", and the first case comes
+back with different codes depending on the tree: without a phy-names
+property dev_read_stringlist_search() returns -ENODATA on a flat tree
+but -ENOENT on a live tree (of_property_match_string()), while a name
+missing from the list is -ENODATA on both. Callers that accept only
+-ENODATA fail on a live tree; callers that accept -ENOENT as well also
+swallow the -ENOENT of a named PHY whose phys entry is missing.
+
+Add generic_phy_get_by_name_optional(), like Linux's phy_optional_get():
+a PHY the device does not name is no PHY and no error (the returned
+phy is not valid), a named PHY is got as by generic_phy_get_by_name()
+and its errors are returned.
+
+The test covers a listed name, a name not listed, a device without
+phy-names, and two named PHYs that cannot be got (a failing of_xlate
+and a phys entry that is not there); DM tests run on the live and the
+flat tree.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/sandbox/dts/test.dts |  7 +++++++
+ drivers/phy/phy-uclass.c  | 21 +++++++++++++++++++++
+ include/generic-phy.h     | 28 ++++++++++++++++++++++++++++
+ test/dm/phy.c             | 38 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 94 insertions(+)
+
+diff --git a/arch/sandbox/dts/test.dts b/arch/sandbox/dts/test.dts
+index d24feec5..970ebec8 100644
+--- a/arch/sandbox/dts/test.dts
++++ b/arch/sandbox/dts/test.dts
+@@ -503,6 +503,13 @@
+ 		phy-names = "phy1";
+ 	};
+ 
++	/* names a second PHY that phys does not give */
++	gen_phy_user3: gen_phy_user3 {
++		compatible = "simple-bus";
++		phys = <&phy_provider0 0>;
++		phy-names = "phy1", "phy2";
++	};
++
+ 	/* PHY common props test nodes */
+ 	phy_common_props_missing: phy-common-props-missing {
+ 		/* empty: no rx-polarity or tx-polarity properties */
+diff --git a/drivers/phy/phy-uclass.c b/drivers/phy/phy-uclass.c
+index f8d4fb3b..4531e0b4 100644
+--- a/drivers/phy/phy-uclass.c
++++ b/drivers/phy/phy-uclass.c
+@@ -224,6 +224,27 @@ int generic_phy_get_by_name(struct udevice *dev, const char *phy_name,
+ 	return generic_phy_get_by_index(dev, index, phy);
+ }
+ 
++int generic_phy_get_by_name_optional(struct udevice *dev, const char *phy_name,
++				     struct phy *phy)
++{
++	int index;
++
++	assert(phy);
++	phy->dev = NULL;
++
++	/*
++	 * No "phy-names" property is -ENOENT on a live tree and -ENODATA on
++	 * a flat one; a name that is not in it is -ENODATA on both.
++	 */
++	index = dev_read_stringlist_search(dev, "phy-names", phy_name);
++	if (index == -ENOENT || index == -ENODATA)
++		return 0;
++	if (index < 0)
++		return index;
++
++	return generic_phy_get_by_index(dev, index, phy);
++}
++
+ int generic_phy_init(struct phy *phy)
+ {
+ 	struct phy_counts *counts;
+diff --git a/include/generic-phy.h b/include/generic-phy.h
+index 567dd397..722b1721 100644
+--- a/include/generic-phy.h
++++ b/include/generic-phy.h
+@@ -360,6 +360,25 @@ int generic_phy_get_by_index_nodev(ofnode node, int index, struct phy *phy);
+ int generic_phy_get_by_name(struct udevice *user, const char *phy_name,
+ 			    struct phy *phy);
+ 
++/**
++ * generic_phy_get_by_name_optional() - Get an optional PHY device by its name.
++ *
++ * @user:	the client device
++ * @phy_name:	The name of the PHY in the list of possible PHYs
++ * @phy:	A pointer to the PHY port
++ *
++ * Like generic_phy_get_by_name(), but a client device that does not name
++ * the PHY, because it has no "phy-names" property or the name is not in
++ * it, gets no PHY rather than an error: @phy is then not valid (see
++ * generic_phy_valid()). A PHY that is named but cannot be got is still
++ * an error.
++ *
++ * Return: 0 if OK (also when the PHY is not named), or a negative error
++ * code
++ */
++int generic_phy_get_by_name_optional(struct udevice *user,
++				     const char *phy_name, struct phy *phy);
++
+ /**
+  * generic_phy_get_bulk - Get all phys of a device.
+  *
+@@ -486,6 +505,15 @@ static inline int generic_phy_get_by_name(struct udevice *user, const char *phy_
+ 	return 0;
+ }
+ 
++static inline int generic_phy_get_by_name_optional(struct udevice *user,
++						   const char *phy_name,
++						   struct phy *phy)
++{
++	phy->dev = NULL;
++
++	return 0;
++}
++
+ static inline int
+ generic_phy_get_bulk(struct udevice *dev, struct phy_bulk *bulk)
+ {
+diff --git a/test/dm/phy.c b/test/dm/phy.c
+index 194cad0b..44ee83fb 100644
+--- a/test/dm/phy.c
++++ b/test/dm/phy.c
+@@ -70,6 +70,44 @@ static int dm_test_phy_base(struct unit_test_state *uts)
+ }
+ DM_TEST(dm_test_phy_base, UTF_SCAN_PDATA | UTF_SCAN_FDT);
+ 
++/* Test of getting an optional PHY by its name */
++static int dm_test_phy_optional(struct unit_test_state *uts)
++{
++	struct udevice *dev;
++	struct phy phy;
++
++	/* A named PHY is got as by generic_phy_get_by_name() */
++	ut_assertok(uclass_get_device_by_name(UCLASS_SIMPLE_BUS,
++					      "gen_phy_user", &dev));
++	ut_assertok(generic_phy_get_by_name_optional(dev, "phy2", &phy));
++	ut_assert(generic_phy_valid(&phy));
++
++	/* A name the device does not list is no PHY, and no error */
++	ut_assertok(generic_phy_get_by_name_optional(dev, "phy_not_existing",
++						     &phy));
++	ut_assert(!generic_phy_valid(&phy));
++
++	/* Neither is a device without phy-names (-ENOENT on a live tree) */
++	ut_assertok(uclass_get_device_by_name(UCLASS_PHY, "gen_phy@0", &dev));
++	ut_assertok(generic_phy_get_by_name_optional(dev, "phy1", &phy));
++	ut_assert(!generic_phy_valid(&phy));
++
++	/* A named PHY that cannot be got is an error */
++	ut_assertok(uclass_get_device_by_name(UCLASS_SIMPLE_BUS,
++					      "gen_phy_user2", &dev));
++	ut_asserteq(-EINVAL, generic_phy_get_by_name_optional(dev, "phy1",
++							      &phy));
++	ut_assert(!generic_phy_valid(&phy));
++	ut_assertok(uclass_get_device_by_name(UCLASS_SIMPLE_BUS,
++					      "gen_phy_user3", &dev));
++	ut_asserteq(-ENOENT, generic_phy_get_by_name_optional(dev, "phy2",
++							      &phy));
++	ut_assert(!generic_phy_valid(&phy));
++
++	return 0;
++}
++DM_TEST(dm_test_phy_optional, UTF_SCAN_PDATA | UTF_SCAN_FDT);
++
+ /* Test of the phy uclass using the sandbox phy driver operations */
+ static int dm_test_phy_ops(struct unit_test_state *uts)
+ {

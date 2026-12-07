@@ -1,0 +1,383 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * U-Boot's control device tree of the Rigol MHO900 main board: only what the boot needs, the console (UART2), the
+ * SD card, the built-in panel (VOP-lit, DSI0, the panel, its PWM backlight), the PMIC's rails the stock loader sets
+ * (the RK808's LDOs and switches) and, when U-Boot reads a USB keyboard
+ * (CONFIG_USB_KEYBOARD, oos.uboot.usbKeyboard), the front ports' host controller, when its console goes over
+ * Ethernet (CONFIG_NETCONSOLE, oos.uboot.netconsole), the GMAC, and when it exports the card as a USB disk
+ * (CONFIG_USB_GADGET, oos.uboot.ramOnly = "ums"), the rear port as a peripheral. The kernel gets its own device tree
+ * from the OOS image.
+ *
+ * The display path is the one the stock loader lights (established from its code and an emulation of it, consistent
+ * with a live read): VOP-lit into DSI0 (GRF DSI0 source = VOP-lit), four lanes RGB888,
+ * the panel's reset on GPIO1_C4 active low, the backlight on PWM0 (GPIO4_C2) at 40 kHz. None of it has run with
+ * this U-Boot (docs/bringup.md, H2).
+ */
+
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3399.dtsi"
+
+/ {
+	model = "Rigol MHO900";
+	compatible = "rigol,mho900", "rockchip,rk3399";
+
+	chosen {
+		stdout-path = "serial2:1500000n8";
+	};
+
+	/*
+	 * PWM0 at 40 kHz (25 us), as the stock loader (PERIOD 1207 at 48.29 MHz; register sequence section 1, P3) and
+	 * the kernel's tree drive it. U-Boot reads the default level as the duty cycle itself (out of 255) when it is not
+	 * an index into brightness-levels, so this node is the kernel's: full duty, as the kernel sets it (stock U-Boot:
+	 * 255/256).
+	 */
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm0 0 25000 0>;
+		brightness-levels = <0 255>;
+		num-interpolated-steps = <255>;
+		default-brightness-level = <255>;
+	};
+};
+
+/*
+ * The RK808 on I2C0 at 0x1b, for what the stock loader's U-Boot does to it before the kernel (G-PMIC-1; established
+ * from its code): for each of LDO1-8 the voltage of the stock tree (regulator-init-microvolt where set, else min where
+ * min = max), then the enable bit; the enable bits of SWITCH1 and SWITCH2. U-Boot's regulator uclass does the same from these nodes when it binds them (regulator_autoset(): the
+ * voltage, then the enable, for each rail with regulator-always-on or regulator-boot-on), in this order, as
+ * read-modify-writes. The LDO voltages give the stock selectors (0x3b..0x49: 00 0c 0a 0c 0c 07 0a 0c, as the stock
+ * system reads them back live).
+ *
+ * No rail has regulator-state-mem, on purpose: the sleep registers (SLEEP_SET_OFF1/2, the sleep voltages) stay as
+ * the reset or the system before left them, as the stock loader leaves them. The RK808's SLEEP input selects them
+ * without any software request (datasheet rev. 1.6), and how that input is wired on this board, and its level across
+ * a warm reset, is not established (G-PMIC-1). Without the node U-Boot's autoset writes no suspend state (U-Boot 0023;
+ * before it, "on in suspend at the maximum voltage").
+ *
+ * Not here, on purpose:
+ * - DCDC1-4 (vdd_center, vdd_cpu_l, vcc_ddr, vcc_1v8): the SoC and the memory run from them, so they are on while
+ *   U-Boot runs (the stock loader ORs their enable bits in all the same); it sets no voltage on DCDC1-3 and ORs
+ *   DCDC4's selector 0 into the old one, which leaves its voltage as it was. U-Boot's RK808 driver would also raise
+ *   every enabled buck's peak current limit to its maximum (DCDC_ILMAX, 0x90), which neither the stock loader nor
+ *   Linux writes.
+ * - the SYR827/SYR828 (vdd_cpu_b, vdd_gpu) at 0x40/0x41 and their VSEL pins: the stock loader does not touch them.
+ * - the IO domains: the stock loader's IO-domain code writes nothing with the stock tree,
+ *   and these rails end at the stock voltages, so the GRF's IO voltage selects stay as they are under stock.
+ * - the interrupt line's pinctrl and system-power-controller: U-Boot uses neither (pinctrl would set GPIO1_C5's pull,
+ *   power-off control would bind a power-off this boot never uses); the interrupt is described for the binding only.
+ * Nothing of this is in SPL (no bootph property); U-Boot proper probes the rails right after it binds its devices,
+ * before it reads the SD card or lights the panel. I2C0 runs at 400 kHz, as the stock loader drives it for the RK808.
+ *
+ * Each rail is the kernel's node (boards/mho900/linux/rk3399-rigol-mho900.dts, the stock tree's constraints, which has
+ * no regulator-state-mem either, G-PMIC-2), with LDO4's start voltage from the stock tree.
+ */
+&i2c0 {
+	clock-frequency = <400000>;
+	i2c-scl-rising-time-ns = <160>;
+	i2c-scl-falling-time-ns = <30>;
+	status = "okay";
+
+	pmic@1b {
+		compatible = "rockchip,rk808";
+		reg = <0x1b>;
+		interrupt-parent = <&gpio1>;
+		interrupts = <RK_PC5 IRQ_TYPE_LEVEL_LOW>;
+		#clock-cells = <1>;
+
+		regulators {
+			/* stock: 0x3b <- 1.8 V (selector 0x00), 0x24 bit 0 */
+			LDO_REG1 {
+				regulator-name = "vcc1v8_dvp";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			/* stock: 0x3d <- 3.0 V (0x0c), 0x24 bit 1 */
+			LDO_REG2 {
+				regulator-name = "vcc3v0_tp";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
+			};
+
+			/* stock: 0x3f <- 1.8 V (0x0a), 0x24 bit 2 */
+			LDO_REG3 {
+				regulator-name = "vcc1v8_pmu";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			/*
+			 * stock: 0x41 <- 3.0 V (0x0c), 0x24 bit 3: the stock tree's regulator-init-microvolt, a U-Boot
+			 * property the kernel's tree cannot carry (the SD card's I/O supply; its range is the kernel's)
+			 */
+			LDO_REG4 {
+				regulator-name = "vccio_sd";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <3300000>;
+				regulator-init-microvolt = <3000000>;
+			};
+
+			/* stock: 0x43 <- 3.0 V (0x0c), 0x24 bit 4 */
+			LDO_REG5 {
+				regulator-name = "vcca3v0_codec";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
+			};
+
+			/* stock: 0x45 <- 1.5 V (0x07), 0x24 bit 5 */
+			LDO_REG6 {
+				regulator-name = "vcc_1v5";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1500000>;
+				regulator-max-microvolt = <1500000>;
+			};
+
+			/* stock: 0x47 <- 1.8 V (0x0a), 0x24 bit 6 */
+			LDO_REG7 {
+				regulator-name = "vcca1v8_codec";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <1800000>;
+				regulator-max-microvolt = <1800000>;
+			};
+
+			/* stock: 0x49 <- 3.0 V (0x0c), 0x24 bit 7 */
+			LDO_REG8 {
+				regulator-name = "vcc_3v0";
+				regulator-always-on;
+				regulator-boot-on;
+				regulator-min-microvolt = <3000000>;
+				regulator-max-microvolt = <3000000>;
+			};
+
+			/* stock: 0x23 bit 5 (a switch: no voltage) */
+			SWITCH_REG1 {
+				regulator-name = "vcc3v3_s3";
+				regulator-always-on;
+				regulator-boot-on;
+			};
+
+			/* stock: 0x23 bit 6 */
+			SWITCH_REG2 {
+				regulator-name = "vcc3v3_s0";
+				regulator-always-on;
+				regulator-boot-on;
+			};
+		};
+	};
+};
+
+/*
+ * The panel on the little VOP, HDMI on the big one, as in the kernel's tree: only those links exist on this board.
+ * Both ends of each unused link go; status on an endpoint is not part of the graph binding (G-DISP-6).
+ */
+/delete-node/ &mipi_in_vopb;
+/delete-node/ &vopb_out_mipi;
+/delete-node/ &hdmi_in_vopl;
+/delete-node/ &vopl_out_hdmi;
+
+/*
+ * DSI0, four lanes to the panel. The panel's supply (vcc_lcd) is a fixed 3.3 V rail from vcc5v0_sys, on from power-up
+ * without a switch, so nothing here describes it. U-Boot's panel driver sends what the stock loader sends; the mode is
+ * in the driver.
+ */
+&mipi_dsi {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "rigol,dho900-panel", "jadard,jd9365da-h3";
+		reg = <0>;
+		backlight = <&backlight>;
+		reset-gpios = <&gpio1 RK_PC4 GPIO_ACTIVE_LOW>;
+
+		port {
+			panel_in_dsi: endpoint {
+				remote-endpoint = <&dsi_out_panel>;
+			};
+		};
+	};
+};
+
+&mipi_out {
+	dsi_out_panel: endpoint {
+		remote-endpoint = <&panel_in_dsi>;
+	};
+};
+
+&pwm0 {
+	status = "okay";
+};
+
+&sdhci {
+	status = "disabled";
+};
+
+&sdmmc {
+	bus-width = <4>;
+	cap-sd-highspeed;
+	disable-wp;
+	max-frequency = <50000000>;
+	no-mmc;
+	no-sdio;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sdmmc_bus4 &sdmmc_clk &sdmmc_cmd &sdmmc_cd>;
+	status = "okay";
+};
+
+&uart2 {
+	status = "okay";
+};
+
+/*
+ * The panel's pixel clock, 68 MHz, as the stock loader sets it: U-Boot's RK3399 clock driver sets DCLK_VOP1 from VPLL
+ * at exactly that rate (VPLL = 24 MHz x 34 / 6 / 2, divider 1); the stock loader takes CPLL at 68 MHz instead,
+ * which U-Boot's driver does not offer. The kernel moves it to VPLL 408 MHz / 6 when it takes over.
+ */
+&vopl {
+	status = "okay";
+};
+
+/*
+ * The front USB-A ports, for a keyboard at U-Boot's prompt: DWC3 #1 as a host, through u2phy1's OTG port (its USB 2.0
+ * PHY) and tcphy1 (its USB 3.0 PHY), as the stock tree and the kernel's wire it; the port supply vcc5v0_host is a
+ * fixed 5 V rail on from power-up. The rear port, DWC3 #0 (usb@fe800000, the device port of OOS's network link), is
+ * the kernel's alone in the card's U-Boot: it stays disabled here and U-Boot never touches it; the one exception is
+ * the mass storage gadget below (CONFIG_USB_GADGET, the RAM-only U-Boot of nix run .#ram-boot -- --ums), where that
+ * port is the whole point. The EHCI/OHCI pairs stay disabled as in the stock and the kernel's trees. Nothing of this
+ * is in SPL (no bootph property); U-Boot proper starts USB from `preboot`.
+ */
+#ifdef CONFIG_USB_KEYBOARD
+/ {
+	vcc5v0_host: regulator-vcc5v0-host {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_host";
+		regulator-always-on;
+		regulator-boot-on;
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+	};
+};
+
+&tcphy1 {
+	status = "okay";
+};
+
+&u2phy1 {
+	status = "okay";
+};
+
+&u2phy1_otg {
+	phy-supply = <&vcc5v0_host>;
+	status = "okay";
+};
+
+&usbdrd3_1 {
+	status = "okay";
+};
+
+&usbdrd_dwc3_1 {
+	dr_mode = "host";
+	status = "okay";
+};
+#endif
+
+/*
+ * The rear USB device port as U-Boot's mass storage gadget (CONFIG_USB_GADGET, oos.uboot.ramOnly = "ums": the
+ * RAM-only U-Boot nix run .#ram-boot -- --ums uploads, never the card's U-Boot): DWC3 #0 as a peripheral at USB 2.0
+ * high speed through u2phy0's OTG port alone, the port's speed in the kernel's tree (maximum-speed "high-speed"; the
+ * kernel runs it as OTG with u2phy0 as extcon), so no Type-C PHY (tcphy0 stays disabled; dwc3-generic takes every PHY
+ * the node names), as U-Boot's own rk3399-generic.dts wires the same port. The host supplies VBUS: no supply here.
+ * `ums 0 mmc 1` then exports the SD card in the slot to the computer on that port. Nothing of this is in SPL.
+ */
+#ifdef CONFIG_USB_GADGET
+&u2phy0 {
+	status = "okay";
+};
+
+&u2phy0_otg {
+	status = "okay";
+};
+
+&usbdrd3_0 {
+	status = "okay";
+};
+
+&usbdrd_dwc3_0 {
+	dr_mode = "peripheral";
+	maximum-speed = "high-speed";
+	phys = <&u2phy0_otg>;
+	phy-names = "usb2-phy";
+	status = "okay";
+};
+#endif
+
+/*
+ * The GMAC, for U-Boot's console over Ethernet (CONFIG_NETCONSOLE, oos.uboot.netconsole: the RAM-only U-Boot of
+ * nix run .#ram-boot by default, never the card's unless asked): as the kernel's tree wires it. RMII to the board's
+ * Motorcomm YT8512 (a 100 Mbit/s PHY at MDIO address 0; the stock driver knows a YT8512, ID 0x118, and a YT8512B,
+ * 0x128, and the unit's ID is unread: U-Boot's generic PHY driver takes either), which supplies the 50 MHz reference
+ * clock: the MAC's RMII clock source is switched to that input (SCLK_RMII_SRC from clkin_gmac, clock_in_out "input"),
+ * the PHY's reset is GPIO3_B7, active low, with the kernel's delays, its supply vcc_phy a fixed rail on from power-up.
+ * The RGMII delays of the kernel's node (tx_delay, rx_delay) mean nothing in RMII and are left out. U-Boot's RK3399
+ * glue learns RMII from patch 0016 (patches/u-boot). Nothing of this is in SPL (no bootph property); U-Boot proper
+ * brings the MAC up on demand, for the first console write over the network.
+ */
+#ifdef CONFIG_NETCONSOLE
+/ {
+	clkin_gmac: external-gmac-clock {
+		compatible = "fixed-clock";
+		clock-frequency = <50000000>;
+		clock-output-names = "clkin_gmac";
+		#clock-cells = <0>;
+	};
+
+	vcc_phy: regulator-vcc-phy {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_phy";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&gmac {
+	assigned-clocks = <&cru SCLK_RMII_SRC>;
+	assigned-clock-parents = <&clkin_gmac>;
+	clock_in_out = "input";
+	phy-mode = "rmii";
+	phy-supply = <&vcc_phy>;
+	phy-handle = <&rmii_phy>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&rmii_pins>;
+	snps,reset-gpio = <&gpio3 RK_PB7 GPIO_ACTIVE_LOW>;
+	snps,reset-active-low;
+	snps,reset-delays-us = <0 10000 50000>;
+	status = "okay";
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		rmii_phy: ethernet-phy@0 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <0>;
+		};
+	};
+};
+#endif

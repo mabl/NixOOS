@@ -1,0 +1,441 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Thu, 3 Dec 2026 20:26:06 +0100
+Subject: [PATCH] Update: an image may carry an x86_64 kernel, for a virtual
+ machine
+
+A build of the MHO900's userland for an x86_64 virtual machine (QEMU
+with KVM, the whole system at the build computer's speed) lays its card
+out like a card of our own and installs updates the same way. The
+update code took only an arm64 Image as the kernel of an image, so such
+a machine could install nothing, and oos-bootimg.py did not pack it.
+
+check_image now tells the two kinds apart by the kernel's own header
+(KernelArch: `ARM\x64` at 0x38, or the x86 boot protocol's `HdrS` at
+0x202 with a 64-bit entry) and refuses anything else as before. An image
+is written to the card, kept as the rollback image or selected only when
+its kernel is of the kind the running image starts: OOS_KERNEL_ARCH in
+its board file, arm64 when the file names none, so every image for the
+scope refuses an x86_64 one before anything is written (check_image_for,
+which install, the staged kexec start and the first install from the
+stock system now use too). The host tools (pack, verify) take both.
+oos-bootimg.py packs and shows an x86_64 bzImage under the same size
+limits.
+
+hal update tests: both kinds are recognised, a 32-bit bzImage is not,
+the board file's key is read, and an install of an x86_64 image on an
+arm64 system is refused with both image regions unchanged, as is the
+first install of a stock-target package carrying one (card unchanged).
+tools/tests/test_card_tools.py: oos-bootimg.py packs a bzImage and
+refuses a 32-bit one or an unknown kernel.
+
+Behaviour: none on the scope (its images name no OOS_KERNEL_ARCH and
+keep refusing anything but an arm64 Image); an image whose board file
+says OOS_KERNEL_ARCH=x86_64 installs x86_64 images.
+---
+ boot/oos-bootimg.py                 | 20 +++++++-
+ changelog.d/update-x86-64-kernel.md |  5 ++
+ docs/update.md                      |  4 ++
+ hal/src/update/card.rs              | 78 ++++++++++++++++++++++++++---
+ hal/src/update/first.rs             |  7 ++-
+ hal/src/update/kexec/staged.rs      |  6 +--
+ hal/src/update/mod.rs               |  5 +-
+ hal/src/update/tests.rs             | 54 ++++++++++++++++++++
+ tools/tests/test_card_tools.py      | 23 +++++++++
+ 9 files changed, 183 insertions(+), 19 deletions(-)
+ create mode 100644 changelog.d/update-x86-64-kernel.md
+
+diff --git a/boot/oos-bootimg.py b/boot/oos-bootimg.py
+index 5fb666da..6b075653 100755
+--- a/boot/oos-bootimg.py
++++ b/boot/oos-bootimg.py
+@@ -8,7 +8,8 @@ Format (see docs/boot.md):
+   header page (2048):  "ANDROID!", kernel_size, kernel_addr 0x00280000, ramdisk_size, ramdisk_addr 0x04BF0000,
+                        second_size, second_addr 0, tags_addr 0, page_size 2048, header_version 0, os_version 0,
+                        name[16], cmdline[512], id[32], extra_cmdline[1024]
+-  kernel   uncompressed arm64 Image (text_offset 0), entered at 0x00280000
++  kernel   uncompressed arm64 Image (text_offset 0), entered at 0x00280000; or an x86_64 bzImage, for a virtual
++           machine laid out like a card of our own (it loads the parts itself; the addresses do not apply)
+   ramdisk  gzip newc cpio, at 0x04BF0000
+   second   Rockchip RSCE container with "rk-kernel.dtb"
+   id       SHA-1(kernel, le32 len, ramdisk, le32 len, second, le32 len, header[32:576]), zero-padded to 32 bytes
+@@ -118,8 +119,22 @@ def image_id(header, kernel, ramdisk, second):
+     return h.digest().ljust(32, b"\0")
+ 
+ 
++def is_bzimage(img):
++    """An x86_64 bzImage: the boot protocol's "HdrS" at 0x202 and a 64-bit entry (xloadflags bit 0 at 0x236)."""
++    return img[0x202:0x206] == b"HdrS" and len(img) > 0x236 and img[0x236] & 1 == 1
++
++
+ def check_kernel(img, strict=True):
+     problems = []
++    if is_bzimage(img):
++        # the same limits as an Image: oos-update checks every image against them
++        if KERNEL_ADDR + len(img) > KERNEL_LIMIT:
++            problems.append(f"bzImage ends at {KERNEL_ADDR + len(img):#x}, past {KERNEL_LIMIT:#x}")
++        if len(img) % 4:
++            problems.append("length not a multiple of 4")
++        if problems and strict:
++            raise SystemExit("kernel: " + "; ".join(problems))
++        return problems
+     if img[:2] == b"\x1f\x8b":
+         problems.append("gzip-compressed; the loader needs the raw Image")
+     if img[0x38:0x3c] != b"ARM\x64":
+@@ -206,7 +221,8 @@ def info(path):
+     f, k, r, s = parts(blob)
+     idok = blob[ID_OFFSET:ID_OFFSET + 32] == image_id(blob[:PAGE], k, r, s)
+     print(f"{path}: {len(blob)} bytes (recovery holds {RECOVERY_BYTES})")
+-    print(f"  kernel  {f[0]:9d} bytes @ {f[1]:#010x}  {'; '.join(check_kernel(k, strict=False)) or 'arm64 Image ok'}")
++    kind = "x86_64 bzImage" if is_bzimage(k) else "arm64 Image"
++    print(f"  kernel  {f[0]:9d} bytes @ {f[1]:#010x}  {'; '.join(check_kernel(k, strict=False)) or kind + ' ok'}")
+     kind = "gzip" if r[:2] == b"\x1f\x8b" else repr(r[:4])
+     name = blob[48:64].split(b"\0")[0].decode()
+     cmdline = blob[64:576].split(b"\0")[0].decode()
+diff --git a/changelog.d/update-x86-64-kernel.md b/changelog.d/update-x86-64-kernel.md
+new file mode 100644
+index 00000000..b6a59e9a
+--- /dev/null
++++ b/changelog.d/update-x86-64-kernel.md
+@@ -0,0 +1,5 @@
++Added:
++
++- Update: an image may carry an x86_64 `bzImage` as its kernel, for a virtual machine laid out like a card of our own
++  (`OOS_KERNEL_ARCH=x86_64` in its board file); a running image writes and keeps only images with a kernel of its own
++  kind ([Update](docs/update.md)).
+diff --git a/docs/update.md b/docs/update.md
+index 4edff5d0..83617bde 100644
+--- a/docs/update.md
++++ b/docs/update.md
+@@ -196,6 +196,10 @@ mode, and the first install from the stock system counts one in `recovery` or th
+ checks the image's kind before it loads the kernel, as does every install: a full-card package packed before targets
+ named the way of starting carries `mho900-recovery` with a raw device tree.
+ 
++The kernel of an image is an arm64 `Image`, or an x86_64 `bzImage` for a virtual machine laid out like a card of our
++own (its board file says `OOS_KERNEL_ARCH=x86_64`). A running image writes, keeps and selects only images whose
++kernel is of its own kind (arm64 when its board file names none), by the same rule as the way of starting.
++
+ ## Keys
+ 
+ - Community key: `keys/community-signing.key` is in the repository **on purpose**, and every build trusts it, so that
+diff --git a/hal/src/update/card.rs b/hal/src/update/card.rs
+index 20757fdb..7d260e96 100644
+--- a/hal/src/update/card.rs
++++ b/hal/src/update/card.rs
+@@ -21,6 +21,10 @@
+ //! partitions `oos-image` and `oos-rollback` lie where `recovery` and the rollback slot lie on the stock card, so the
+ //! regions above stay; there is no boot magic: U-Boot always starts `oos-image` and falls back to `oos-rollback` by
+ //! itself.
++//!
++//! An image's kernel is an arm64 `Image`, or an x86_64 `bzImage` for a virtual machine laid out like such a card
++//! (`KernelArch`). Only one of the kind the running image names (`OOS_KERNEL_ARCH` in its board file, arm64 when it
++//! names none) is written to the card or kept there.
+ 
+ mod identity;
+ 
+@@ -98,6 +102,62 @@ pub fn card_controller_of(board_file: &str) -> String {
+         .to_string()
+ }
+ 
++/// The CPU an image's kernel is for, from the kernel's own header.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum KernelArch {
++    /// an arm64 `Image`: magic `ARM\x64` at 0x38 (the scope)
++    Arm64,
++    /// an x86_64 `bzImage`: the boot protocol's `HdrS` at 0x202 and a 64-bit entry (`XLF_KERNEL_64`, bit 0 of
++    /// `xloadflags` at 0x236): a virtual machine
++    X86_64,
++}
++
++impl KernelArch {
++    pub fn of(kernel: &[u8]) -> Option<KernelArch> {
++        if kernel.get(0x38..0x3c) == Some(b"ARM\x64") {
++            Some(KernelArch::Arm64)
++        } else if kernel.get(0x202..0x206) == Some(b"HdrS") && kernel.get(0x236).is_some_and(|f| f & 1 != 0) {
++            Some(KernelArch::X86_64)
++        } else {
++            None
++        }
++    }
++
++    /// As the board file names it (`OOS_KERNEL_ARCH`).
++    pub fn name(self) -> &'static str {
++        match self {
++            KernelArch::Arm64 => "arm64",
++            KernelArch::X86_64 => "x86_64",
++        }
++    }
++
++    /// The kernels the running image starts: its board file's `OOS_KERNEL_ARCH`; arm64 when the file or the key is
++    /// missing (every image for the scope).
++    pub fn of_board_file() -> KernelArch {
++        KernelArch::parse(&board_file())
++    }
++
++    pub fn parse(board_file: &str) -> KernelArch {
++        if board_value(board_file, "OOS_KERNEL_ARCH") == Some("x86_64") {
++            KernelArch::X86_64
++        } else {
++            KernelArch::Arm64
++        }
++    }
++
++    /// The image's kernel is of this kind.
++    pub fn check(self, info: &ImageInfo) -> Result<(), String> {
++        if info.arch != self {
++            return Err(format!(
++                "the image's kernel is for {}, this system starts {} kernels",
++                info.arch.name(),
++                self.name()
++            ));
++        }
++        Ok(())
++    }
++}
++
+ impl Backend {
+     /// From the board file of the running image (`OOS_BOOT_BACKEND`; $OOS_BOARD_FILE or /etc/oos-board); the stock
+     /// loader when the file or the key is missing.
+@@ -215,6 +275,8 @@ pub struct ImageInfo {
+     pub name: String,
+     /// The loader's id (SHA-1, first 20 bytes of the id field).
+     pub id: [u8; 20],
++    /// What the kernel is for (`check_image`; arm64 from the header alone).
++    pub arch: KernelArch,
+ }
+ 
+ /// Header fields only (first 2 KiB): length and name, no id check.
+@@ -234,7 +296,7 @@ pub fn image_header(b: &[u8]) -> Result<ImageInfo, String> {
+     let name = String::from_utf8_lossy(&b[48..64]).trim_end_matches('\0').to_string();
+     let mut id = [0u8; 20];
+     id.copy_from_slice(&b[576..596]);
+-    Ok(ImageInfo { len, name, id })
++    Ok(ImageInfo { len, name, id, arch: KernelArch::Arm64 })
+ }
+ 
+ /// The whole image: header, section lengths and the loader's SHA-1 id (an image the loader would refuse is
+@@ -270,9 +332,9 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
+             hex(&id)
+         ));
+     }
+-    if ks == 0 || &b[k0 + 0x38..k0 + 0x3c] != b"ARM\x64" {
+-        return Err("kernel is not an arm64 Image".into());
+-    }
++    let Some(arch) = KernelArch::of(&b[k0..k0 + ks]) else {
++        return Err("kernel is neither an arm64 Image nor an x86_64 bzImage".into());
++    };
+     // where the loader puts the parts (docs/boot.md): the kernel at 0x280000 below 0x3a00000, ramdisk and second at
+     // 0x4bf0000 together below 0x3000000 bytes
+     let [kaddr, raddr] = [12, 20].map(|o| u32::from_le_bytes(crate::bytes_at(b, o)));
+@@ -288,14 +350,16 @@ pub fn check_image(b: &[u8]) -> Result<ImageInfo, String> {
+     if rs + ss >= 0x0300_0000 {
+         return Err(format!("ramdisk and second of {} bytes reach past 0x3000000", rs + ss));
+     }
+-    Ok(info)
++    Ok(ImageInfo { arch, ..info })
+ }
+ 
+-/// `check_image`, and the image is one `backend` starts (`Backend::check_startable`): what an image on the card must
+-/// pass before it is kept as the rollback image, written back or selected.
++/// `check_image`, the image is one `backend` starts (`Backend::check_startable`) and its kernel is of the kind the
++/// running image starts (`KernelArch::of_board_file`): what an image must pass before it is written to the card, kept
++/// as the rollback image, written back or selected.
+ pub fn check_image_for(b: &[u8], backend: Backend) -> Result<ImageInfo, String> {
+     let info = check_image(b)?;
+     backend.check_startable(b)?;
++    KernelArch::of_board_file().check(&info)?;
+     Ok(info)
+ }
+ 
+diff --git a/hal/src/update/first.rs b/hal/src/update/first.rs
+index 65c1ab88..dd2c1aa5 100644
+--- a/hal/src/update/first.rs
++++ b/hal/src/update/first.rs
+@@ -22,7 +22,7 @@
+ //! the stock loader does not start (one for a card of our own, `card::Backend::check_startable`) counts as damaged, in
+ //! `recovery` and in the slot alike.
+ 
+-use super::card::{check_image, check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
++use super::card::{check_image_for, Backend, Card, Region, BOOT_LBA, RECOVERY_LBA, SECTOR};
+ use super::hash::{hex, Sha256};
+ use super::pkg;
+ use std::borrow::Cow;
+@@ -207,7 +207,7 @@ const BAD_RECOVERY_STICK: &str =
+ 
+ /// The package and its image for the stock card, before anything is written: the stock system starts from the stock
+ /// card, so a card opened for U-Boot and a package for a card of our own are refused, and the image must be one the
+-/// stock loader starts.
++/// stock loader starts (its kind and its kernel's: an x86_64 one never goes to a scope).
+ fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Result<(pkg::Header, &'a [u8]), String> {
+     if card.backend != Backend::StockRecovery {
+         return Err(format!(
+@@ -225,8 +225,7 @@ fn verify_for_stock<'a>(card: &Card, package: &'a [u8], keys: &[[u8; 32]]) -> Re
+             _ => e,
+         }
+     })?;
+-    check_image(img)?;
+-    Backend::StockRecovery.check_startable(img)?;
++    check_image_for(img, Backend::StockRecovery)?;
+     Ok((h, img))
+ }
+ 
+diff --git a/hal/src/update/kexec/staged.rs b/hal/src/update/kexec/staged.rs
+index 5713f7e9..ceca9ff9 100644
+--- a/hal/src/update/kexec/staged.rs
++++ b/hal/src/update/kexec/staged.rs
+@@ -4,7 +4,7 @@
+ //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
+ 
+ use crate::update::card::{check_image_for, Region};
+-use crate::update::{check_image, hash, install_locked, io, lock, pkg, rollback_locked};
++use crate::update::{hash, install_locked, io, lock, pkg, rollback_locked};
+ use crate::update::{Card, Entry, InstallOpt, Report, State};
+ use std::path::Path;
+ 
+@@ -115,7 +115,7 @@ fn package(card: &mut Card, header: &[u8], running: &str, keys: &[[u8; 32]]) ->
+     if sha != m.sha256 {
+         return Err("staged image SHA-256 mismatch".into());
+     }
+-    check_image(&image)?;
++    check_image_for(&image, card.backend)?;
+     let mut package = header.to_vec();
+     package.extend_from_slice(&image);
+     Ok(package)
+@@ -191,5 +191,5 @@ fn pending_complete(card: &mut Card, cur: &Entry) -> Result<bool, String> {
+         .filter(|n| (1..=Region::Recovery.max()).contains(n))
+         .ok_or("pending recovery image length is invalid")?;
+     let (image, sha) = card.read_image(Region::Recovery, len).map_err(io("reading pending recovery"))?;
+-    Ok(sha == cur.sha256 && check_image(&image).is_ok())
++    Ok(sha == cur.sha256 && check_image_for(&image, card.backend).is_ok())
+ }
+diff --git a/hal/src/update/mod.rs b/hal/src/update/mod.rs
+index b3f65e67..6c0e9883 100644
+--- a/hal/src/update/mod.rs
++++ b/hal/src/update/mod.rs
+@@ -33,7 +33,7 @@ pub mod output;
+ pub mod pkg;
+ 
+ pub use card::Card;
+-use card::{check_image, check_image_for, Region};
++use card::{check_image_for, Region};
+ use hash::{hex, unhex};
+ use std::path::Path;
+ 
+@@ -288,11 +288,10 @@ fn install_locked(
+         m.size,
+         hex(&m.key)
+     ));
+-    let info = check_image(img)?;
++    let info = check_image_for(img, card.backend)?;
+     if info.len != img.len() {
+         return Err(format!("image is {} bytes, its sections end at {}", img.len(), info.len));
+     }
+-    card.backend.check_startable(img)?;
+     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
+     card.check_layout()?;
+     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
+diff --git a/hal/src/update/tests.rs b/hal/src/update/tests.rs
+index b0cc5eab..06db8369 100644
+--- a/hal/src/update/tests.rs
++++ b/hal/src/update/tests.rs
+@@ -713,6 +713,9 @@ fn first_install_refuses_and_writes_nothing() {
+     let n = bad.len();
+     bad[n - 100] ^= 1;
+     check("first-pkg", &|_| {}, &bad, "");
++    // a stock-target package whose image carries an x86_64 kernel (a virtual machine's): no board file, so arm64
++    let x86 = pkg::build(&SEED, "20260101-000000 kernel x", "6.12.115+", &bootimg_x86(1, 1)).unwrap();
++    check("first-x86", &|_| {}, &x86, "for x86_64, this system starts arm64");
+ }
+ 
+ #[test]
+@@ -911,6 +914,57 @@ fn build_ids_compare_without_surrounding_space() {
+     assert_eq!(boot_started(&f.state(), Some("20261105-170000 kernel x\n")).unwrap(), Boot::Trial(1));
+ }
+ 
++/// `bootimg(tag)` with an x86_64 bzImage as its kernel (the boot protocol's header, a 64-bit entry).
++fn bootimg_x86(tag: u8, xloadflags: u8) -> Vec<u8> {
++    let mut b = bootimg(tag);
++    let k = &mut b[2048..2048 + 4096 + 512];
++    k[0x38..0x3c].copy_from_slice(&[tag; 4]);
++    k[0x202..0x206].copy_from_slice(b"HdrS");
++    k[0x236] = xloadflags;
++    // the id covers the kernel
++    let id = hash::sha1(&[
++        &b[2048..2048 + 4608],
++        &4608u32.to_le_bytes(),
++        &b[2048 + 6144..2048 + 6144 + 1000],
++        &1000u32.to_le_bytes(),
++        &b[2048 + 6144 + 2048..2048 + 6144 + 2048 + 300],
++        &300u32.to_le_bytes(),
++        &b[32..576],
++    ]);
++    b[576..596].copy_from_slice(&id);
++    b
++}
++
++#[test]
++fn kernels_for_arm64_and_x86_64_are_told_apart() {
++    assert_eq!(check_image(&bootimg(5)).unwrap().arch, KernelArch::Arm64);
++    assert_eq!(check_image(&bootimg_x86(5, 1)).unwrap().arch, KernelArch::X86_64);
++    // a 32-bit bzImage (no 64-bit entry) is neither
++    let e = check_image(&bootimg_x86(5, 0)).unwrap_err();
++    assert!(e.contains("neither an arm64 Image nor an x86_64 bzImage"), "{}", e);
++    assert_eq!(KernelArch::parse(""), KernelArch::Arm64);
++    assert_eq!(KernelArch::parse("OOS_BOARD=mho\nOOS_KERNEL_ARCH=x86_64\n"), KernelArch::X86_64);
++    assert_eq!(KernelArch::parse("OOS_KERNEL_ARCH=x86_64\nOOS_KERNEL_ARCH=arm64\n"), KernelArch::Arm64);
++}
++
++#[test]
++fn an_image_for_another_cpu_is_refused() {
++    let x86 = check_image(&bootimg_x86(5, 1)).unwrap();
++    let arm = check_image(&bootimg(5)).unwrap();
++    assert!(KernelArch::X86_64.check(&x86).is_ok());
++    assert!(KernelArch::Arm64.check(&arm).is_ok());
++    let e = KernelArch::Arm64.check(&x86).unwrap_err();
++    assert!(e.contains("for x86_64, this system starts arm64"), "{}", e);
++    assert!(KernelArch::X86_64.check(&arm).is_err());
++    // without OOS_KERNEL_ARCH in the board file (the scope) an install of an x86_64 image writes nothing
++    let f = Fake::new("x86", Some(1));
++    let before = (f.region(Region::Recovery), f.region(Region::Slot));
++    let p = pkg::build(&SEED, "20261105-170000 kernel x", "6.12.115+", &bootimg_x86(2, 1)).unwrap();
++    let e = install(&mut f.card(), &f.state(), &p, &[pk()], &RUN).unwrap_err();
++    assert!(e.contains("for x86_64"), "{}", e);
++    assert_eq!((f.region(Region::Recovery), f.region(Region::Slot)), before);
++}
++
+ #[test]
+ fn images_outside_the_loader_limits_are_refused() {
+     let mut b = bootimg(5);
+diff --git a/tools/tests/test_card_tools.py b/tools/tests/test_card_tools.py
+index 823050e1..452536b3 100644
+--- a/tools/tests/test_card_tools.py
++++ b/tools/tests/test_card_tools.py
+@@ -157,5 +157,28 @@ class Tools(unittest.TestCase):
+         self.assertEqual(self.peek(RECOVERY_LBA, 8), b"ANDROID!")
+ 
+ 
++class BootImageKernels(unittest.TestCase):
++    """oos-bootimg.py packs an arm64 Image or, for a virtual machine, an x86_64 bzImage; nothing else."""
++
++    def setUp(self):
++        self.bi = load_script("oosbootimg", os.path.join(ROOT, "boot", "oos-bootimg.py"))
++
++    def bzimage(self, xloadflags):
++        k = bytearray(8192)
++        k[0x202:0x206] = b"HdrS"
++        k[0x236] = xloadflags
++        return bytes(k)
++
++    def test_an_x86_64_bzimage_is_packed(self):
++        with contextlib.redirect_stderr(io.StringIO()):
++            blob = self.bi.build(self.bzimage(1), tiny_dtb(), self.bi.mini_ramdisk(), raw_dtb=True)
++        self.assertEqual(self.bi.parts(blob)[1], self.bzimage(1))
++
++    def test_a_32_bit_bzimage_or_other_kernel_is_refused(self):
++        for k in (self.bzimage(0), bytes(8192)):
++            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
++                self.bi.build(k, tiny_dtb(), self.bi.mini_ramdisk(), raw_dtb=True)
++
++
+ if __name__ == "__main__":
+     unittest.main()

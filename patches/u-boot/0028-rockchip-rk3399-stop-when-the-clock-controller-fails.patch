@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 12:08:11 +0100
+Subject: [PATCH] rockchip: rk3399: stop when the clock controller fails to
+ probe early
+
+The CRU's probe sets up the PLLs in TPL and, with an external TPL, in
+SPL (rkclk_init()), and since the PLLs are changed with a bounded lock
+wait it can fail: a PLL that does not lock is left in slow mode and the
+probe returns -ETIMEDOUT. Two callers drop that error:
+
+ - TPL's rk3399_force_power_on_reset() dereferences the pointer that
+   rockchip_get_cru() returns (cru->glb_rst_st), which is an ERR_PTR
+   when the probe failed;
+ - SPL's spl_board_init() probes the CRU with an external TPL only for
+   the side effect and ignores the result, so SPL goes on to load and
+   start U-Boot proper on a half-initialised clock tree.
+
+Check the pointer in both, print the probe error and hang(): nothing
+after this point can be trusted to work with the clocks in an unknown
+state, and a stage that stops says why where one that carries on fails
+later without a word.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/rk3399/rk3399.c | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/rk3399/rk3399.c b/arch/arm/mach-rockchip/rk3399/rk3399.c
+index 2a02d7d1..f8fbe58c 100644
+--- a/arch/arm/mach-rockchip/rk3399/rk3399.c
++++ b/arch/arm/mach-rockchip/rk3399/rk3399.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <fdt_support.h>
++#include <hang.h>
+ #include <init.h>
+ #include <log.h>
+ #include <spl.h>
+@@ -18,6 +19,7 @@
+ #include <asm/arch-rockchip/hardware.h>
+ #include <asm/gpio.h>
+ #include <linux/bitops.h>
++#include <linux/err.h>
+ #include <linux/printk.h>
+ #include <power/regulator.h>
+ 
+@@ -178,6 +180,12 @@ static void rk3399_force_power_on_reset(void)
+ 	ofnode node;
+ 	struct gpio_desc sysreset_gpio;
+ 
++	/* the probe sets up the PLLs (rkclk_init()): without it, stop */
++	if (IS_ERR(cru)) {
++		printf("clock controller probe failed: %ld\n", PTR_ERR(cru));
++		hang();
++	}
++
+ 	/*
+ 	 * The RK3399 resets only 'almost all logic' (see also in the
+ 	 * TRM "3.9.4 Global software reset"), when issuing a software
+@@ -241,8 +249,15 @@ void spl_board_init(void)
+ 	 * here, so the clocks do not depend on which drivers SPL happens to
+ 	 * use for the boot source.
+ 	 */
+-	if (IS_ENABLED(CONFIG_ROCKCHIP_EXTERNAL_TPL))
+-		rockchip_get_cru();
++	if (IS_ENABLED(CONFIG_ROCKCHIP_EXTERNAL_TPL)) {
++		void *cru = rockchip_get_cru();
++
++		if (IS_ERR(cru)) {
++			printf("clock controller probe failed: %ld\n",
++			       PTR_ERR(cru));
++			hang();
++		}
++	}
+ }
+ #endif
+ #endif

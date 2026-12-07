@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 05:23:27 +0100
+Subject: [PATCH] video: add the Rigol DHO900 panel
+
+Add a driver for the 1024x600 four-lane MIPI DSI video mode panel of
+the Rigol DHO800, DHO900 and MHO900 oscilloscopes (compatible
+"rigol,dho900-panel", added to the jadard,jd9365da-h3 binding in
+Linux), so that U-Boot can show a picture on the instrument's screen.
+
+The driver does what the stock boot loader of the MHO900 does to light
+the panel, as read from its code: with reset asserted since probe, wait
+10 ms, hold reset 20 ms, release it and wait 10 ms, then send seven DCS
+short writes with one parameter in low-power mode (80 40, 81 cf, 82 87,
+83 5d, 84 40, 85 11, 86 82) and no exit-sleep or display-on command. A
+reset line that cannot be driven stops it before the commands.
+The backlight is a separate PWM backlight, switched on 120 ms after the
+host starts video, so the panel keeps the split of enable_backlight()
+(reset and commands) and set_backlight() (backlight). The timing is the
+one of the stock device tree: 68 MHz, 1024 + 20/20/20, 600 + 30/4/10,
+both syncs active low.
+
+Linux's driver for this panel sends the long JD9365 initialisation
+instead, with sleep-out and display-on; it resets the panel first, so
+the two do not depend on each other. The stock loader's sequence is the
+one shown to light the panel from the boot loader alone, which is all
+U-Boot needs.
+
+When the devices are removed for the operating system
+(DM_FLAG_OS_PREPARE, right before the kernel is entered) the driver
+switches the backlight off and asserts reset, as the stock kernel does
+at shutdown, and leaves the panel for the operating system's driver to
+initialise; it tries both and reports either failure. The display
+controller stops its scanout then too if it is built with VIDEO_REMOVE.
+
+The panel's supply is a fixed rail without a switch on these boards, so
+the driver does not handle supplies.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/Kconfig              |   9 ++
+ drivers/video/Makefile             |   1 +
+ drivers/video/rigol-dho900-panel.c | 189 +++++++++++++++++++++++++++++
+ 3 files changed, 199 insertions(+)
+ create mode 100644 drivers/video/rigol-dho900-panel.c
+
+diff --git a/drivers/video/Kconfig b/drivers/video/Kconfig
+index 15000e21..3f40d42d 100644
+--- a/drivers/video/Kconfig
++++ b/drivers/video/Kconfig
+@@ -633,6 +633,15 @@ config VIDEO_LCD_RENESAS_R69328
+ 	  IPS-LCD module with Renesas R69328 IC. The panel has a 720x1280
+ 	  resolution and uses 24 bit RGB per pixel.
+ 
++config VIDEO_LCD_RIGOL_DHO900
++	bool "Rigol DHO900 1024x600 DSI video mode panel"
++	depends on PANEL && BACKLIGHT && DM_GPIO
++	select VIDEO_MIPI_DSI
++	help
++	  Say Y here if you want to enable support for the 1024x600 four-lane
++	  DSI video mode panel of the Rigol DHO800, DHO900 and MHO900
++	  oscilloscopes. It needs a reset GPIO and a separate backlight.
++
+ config VIDEO_LCD_SAMSUNG_LTL106HL02
+ 	bool "Samsung LTL106HL02 1920x1080 DSI video mode panel"
+ 	depends on PANEL && BACKLIGHT
+diff --git a/drivers/video/Makefile b/drivers/video/Makefile
+index 082b8967..10c82b51 100644
+--- a/drivers/video/Makefile
++++ b/drivers/video/Makefile
+@@ -70,6 +70,7 @@ obj-$(CONFIG_VIDEO_LCD_ORISETECH_OTM8009A) += orisetech_otm8009a.o
+ obj-$(CONFIG_VIDEO_LCD_RAYDIUM_RM68200) += raydium-rm68200.o
+ obj-$(CONFIG_VIDEO_LCD_RENESAS_R61307) += renesas-r61307.o
+ obj-$(CONFIG_VIDEO_LCD_RENESAS_R69328) += renesas-r69328.o
++obj-$(CONFIG_VIDEO_LCD_RIGOL_DHO900) += rigol-dho900-panel.o
+ obj-$(CONFIG_VIDEO_LCD_SAMSUNG_LTL106HL02) += samsung-ltl106hl02.o
+ obj-$(CONFIG_VIDEO_LCD_SHARP_LQ079L1SX01) += sharp-lq079l1sx01.o
+ obj-$(CONFIG_VIDEO_LCD_SHARP_LQ101R1SX01) += sharp-lq101r1sx01.o
+diff --git a/drivers/video/rigol-dho900-panel.c b/drivers/video/rigol-dho900-panel.c
+new file mode 100644
+index 00000000..16566ef8
+--- /dev/null
++++ b/drivers/video/rigol-dho900-panel.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Panel of the Rigol DHO800, DHO900 and MHO900 oscilloscopes: 1024x600,
++ * four-lane MIPI DSI video mode, with a separate backlight.
++ *
++ * The reset timing, the seven commands and the 120 ms between the start
++ * of video and the backlight are those the stock boot loader of the
++ * MHO900 sends; the timing is the one of its device tree.
++ */
++
++#include <backlight.h>
++#include <dm.h>
++#include <mipi_dsi.h>
++#include <panel.h>
++#include <asm/gpio.h>
++#include <dm/device_compat.h>
++#include <linux/delay.h>
++
++struct rigol_dho900_panel_priv {
++	struct udevice *backlight;
++	struct gpio_desc reset;
++};
++
++static const struct display_timing rigol_dho900_timing = {
++	.pixelclock.typ		= 68000000,
++	.hactive.typ		= 1024,
++	.hfront_porch.typ	= 20,
++	.hsync_len.typ		= 20,
++	.hback_porch.typ	= 20,
++	.vactive.typ		= 600,
++	.vfront_porch.typ	= 30,
++	.vsync_len.typ		= 4,
++	.vback_porch.typ	= 10,
++	.flags			= DISPLAY_FLAGS_HSYNC_LOW |
++				  DISPLAY_FLAGS_VSYNC_LOW,
++};
++
++/* DCS short writes with one parameter: register, value */
++static const u8 rigol_dho900_init[][2] = {
++	{ 0x80, 0x40 },
++	{ 0x81, 0xcf },
++	{ 0x82, 0x87 },
++	{ 0x83, 0x5d },
++	{ 0x84, 0x40 },
++	{ 0x85, 0x11 },
++	{ 0x86, 0x82 },
++};
++
++static int rigol_dho900_panel_enable_backlight(struct udevice *dev)
++{
++	struct rigol_dho900_panel_priv *priv = dev_get_priv(dev);
++	struct mipi_dsi_panel_plat *plat = dev_get_plat(dev);
++	struct mipi_dsi_device *dsi = plat->device;
++	int i, ret;
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0)
++		return ret;
++
++	/* reset has been asserted since probe */
++	mdelay(10);
++	ret = dm_gpio_set_value(&priv->reset, 1);
++	if (ret)
++		goto err_reset;
++	mdelay(20);
++	ret = dm_gpio_set_value(&priv->reset, 0);
++	if (ret)
++		goto err_reset;
++	mdelay(10);
++
++	for (i = 0; i < ARRAY_SIZE(rigol_dho900_init); i++) {
++		ret = mipi_dsi_dcs_write(dsi, rigol_dho900_init[i][0],
++					 &rigol_dho900_init[i][1], 1);
++		if (ret < 0) {
++			dev_err(dev, "failed to write register 0x%02x: %d\n",
++				rigol_dho900_init[i][0], ret);
++			return ret;
++		}
++	}
++
++	return 0;
++
++err_reset:
++	dev_err(dev, "cannot drive the reset GPIO: %d\n", ret);
++
++	return ret;
++}
++
++static int rigol_dho900_panel_set_backlight(struct udevice *dev, int percent)
++{
++	struct rigol_dho900_panel_priv *priv = dev_get_priv(dev);
++	int ret;
++
++	/* the host sends video since the caller enabled it */
++	mdelay(120);
++
++	ret = backlight_enable(priv->backlight);
++	if (ret)
++		return ret;
++
++	return backlight_set_brightness(priv->backlight, percent);
++}
++
++static int rigol_dho900_panel_get_display_timing(struct udevice *dev,
++						 struct display_timing *timing)
++{
++	memcpy(timing, &rigol_dho900_timing, sizeof(*timing));
++
++	return 0;
++}
++
++static int rigol_dho900_panel_of_to_plat(struct udevice *dev)
++{
++	struct rigol_dho900_panel_priv *priv = dev_get_priv(dev);
++	int ret;
++
++	ret = gpio_request_by_name(dev, "reset-gpios", 0, &priv->reset,
++				   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
++	if (ret) {
++		dev_err(dev, "cannot get reset GPIO: %d\n", ret);
++		return ret;
++	}
++
++	ret = uclass_get_device_by_phandle(UCLASS_PANEL_BACKLIGHT, dev,
++					   "backlight", &priv->backlight);
++	if (ret) {
++		dev_err(dev, "cannot get backlight: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int rigol_dho900_panel_probe(struct udevice *dev)
++{
++	struct mipi_dsi_panel_plat *plat = dev_get_plat(dev);
++
++	plat->lanes = 4;
++	plat->format = MIPI_DSI_FMT_RGB888;
++	plat->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++			   MIPI_DSI_MODE_VIDEO_HBP | MIPI_DSI_MODE_EOT_PACKET |
++			   MIPI_DSI_MODE_LPM;
++
++	return 0;
++}
++
++/*
++ * Leave the panel dark and in reset for the operating system, whose
++ * driver initialises it again.
++ */
++static int rigol_dho900_panel_remove(struct udevice *dev)
++{
++	struct rigol_dho900_panel_priv *priv = dev_get_priv(dev);
++	int ret, ret_reset;
++
++	ret = backlight_set_brightness(priv->backlight, BACKLIGHT_OFF);
++	if (ret)
++		dev_err(dev, "cannot switch the backlight off: %d\n", ret);
++
++	ret_reset = dm_gpio_set_value(&priv->reset, 1);
++	if (ret_reset)
++		dev_err(dev, "cannot assert reset: %d\n", ret_reset);
++
++	return ret ? ret : ret_reset;
++}
++
++static const struct panel_ops rigol_dho900_panel_ops = {
++	.enable_backlight	= rigol_dho900_panel_enable_backlight,
++	.set_backlight		= rigol_dho900_panel_set_backlight,
++	.get_display_timing	= rigol_dho900_panel_get_display_timing,
++};
++
++static const struct udevice_id rigol_dho900_panel_ids[] = {
++	{ .compatible = "rigol,dho900-panel" },
++	{ }
++};
++
++U_BOOT_DRIVER(rigol_dho900_panel) = {
++	.name		= "rigol_dho900_panel",
++	.id		= UCLASS_PANEL,
++	.of_match	= rigol_dho900_panel_ids,
++	.ops		= &rigol_dho900_panel_ops,
++	.of_to_plat	= rigol_dho900_panel_of_to_plat,
++	.probe		= rigol_dho900_panel_probe,
++	.remove		= rigol_dho900_panel_remove,
++	.plat_auto	= sizeof(struct mipi_dsi_panel_plat),
++	.priv_auto	= sizeof(struct rigol_dho900_panel_priv),
++	.flags		= DM_FLAG_OS_PREPARE,
++};

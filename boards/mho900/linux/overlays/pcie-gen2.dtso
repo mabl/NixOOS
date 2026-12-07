@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Opt-in (oos.hardware.pcie.allowGen2): ask for the 5.0 GT/s link the stock firmware uses. Takes effect only with
+ * the local kernel patch patches/linux/optional/pcie-gen2-mho900.patch; against Rockchip's advice,
+ * see docs/background/pcie-link-speed.md.
+ */
+
+/dts-v1/;
+/plugin/;
+
+&pcie0 {
+	max-link-speed = <2>;
+};

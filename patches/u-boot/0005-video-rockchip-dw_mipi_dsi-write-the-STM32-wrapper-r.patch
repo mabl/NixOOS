@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:07:50 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: write the STM32 wrapper
+ register only on the RK3568
+
+dsi_phy_post_set_mode() sets and clears bit 3 of the register at 0x404,
+the enable of the DSI wrapper of the STM32MP1 (DSI_WCR), on every switch
+between command and video mode. It was carried over from the STM32
+driver, and the comment says it is unknown whether Rockchip hosts need
+it. The Designware host has no register there, and neither Linux's
+Rockchip glue nor the RK3399's vendor boot loader touch that offset, so
+on an RK3399 the driver read-modify-writes an address it should leave
+alone.
+
+Make the write a chip-data flag and set it for the RK3568's hosts only,
+where the driver has been in use with it; the RK3399's hosts no longer
+get it.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index c82cbd40..524cb8b5 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -133,6 +133,7 @@
+ 
+ #define DW_MIPI_NEEDS_PHY_CFG_CLK	BIT(0)
+ #define DW_MIPI_NEEDS_GRF_CLK		BIT(1)
++#define DW_MIPI_WRAPPER_DSIEN		BIT(2)
+ 
+ #define RK3399_GRF_SOC_CON20		0x6250
+ #define RK3399_DSI0_LCDC_SEL		BIT(0)
+@@ -502,14 +503,16 @@ static void dsi_phy_post_set_mode(void *priv_data, unsigned long mode_flags)
+ 	dev_dbg(dev, "Set mode %p enable %ld\n", dsi,
+ 		mode_flags & MIPI_DSI_MODE_VIDEO);
+ 
+-	if (!dsi)
++	if (!dsi || !(dsi->cdata->flags & DW_MIPI_WRAPPER_DSIEN))
+ 		return;
+ 
+ 	/*
+ 	 * DSI wrapper must be enabled in video mode & disabled in command mode.
+ 	 * If wrapper is enabled in command mode, the display controller
+ 	 * register access will hang. Note that this was carried over from the
+-	 * stm32 dsi driver and is unknown if necessary for Rockchip.
++	 * stm32 dsi driver and is unknown if necessary for Rockchip. It is
++	 * kept where it has been in use (RK3568); the RK3399 does without,
++	 * as under Linux.
+ 	 */
+ 
+ 	if (mode_flags & MIPI_DSI_MODE_VIDEO)
+@@ -965,6 +968,7 @@ static const struct rockchip_dw_dsi_chip_data rk3568_chip_data[] = {
+ 					  RK3568_DSI0_FORCETXSTOPMODE |
+ 					  RK3568_DSI0_TURNDISABLE |
+ 					  RK3568_DSI0_FORCERXMODE),
++		.flags = DW_MIPI_WRAPPER_DSIEN,
+ 		.max_data_lanes = 4,
+ 	},
+ 	{
+@@ -974,6 +978,7 @@ static const struct rockchip_dw_dsi_chip_data rk3568_chip_data[] = {
+ 					  RK3568_DSI1_FORCETXSTOPMODE |
+ 					  RK3568_DSI1_TURNDISABLE |
+ 					  RK3568_DSI1_FORCERXMODE),
++		.flags = DW_MIPI_WRAPPER_DSIEN,
+ 		.max_data_lanes = 4,
+ 	},
+ 	{ /* sentinel */ }

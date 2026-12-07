@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 07:49:22 +0100
+Subject: [PATCH] clk: rockchip: pll: print the registers of a pll that did not
+ lock
+
+When a pll does not lock, the log says so ("timeout waiting for pll to
+lock") but not which pll it is nor the state it is in, which is what
+one needs to find out why. On an RK3399 board VPLL, left running by the
+boot loader, did not lock when the kernel changed its rate, neither with
+the new nor with the old parameters, and the log gave nothing to tell a
+powered-down pll from a slow lock.
+
+Report each failure of set_params in one line with the pll's name, its
+control registers and its mode register: once after the new parameters
+did not lock, before the old ones are restored, and again if the old
+ones do not lock either. The line replaces the warning and the error
+set_params printed there.
+
+  pll_vpll: no lock with the new params, restoring the old ones; con0-3: 0x... 0x... 0x... 0x..., mode 0x...
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/clk/rockchip/clk-pll.c | 55 ++++++++++++++++++++++++----------
+ 1 file changed, 39 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/clk/rockchip/clk-pll.c b/drivers/clk/rockchip/clk-pll.c
+index 80d8140..a2e75bd 100644
+--- a/drivers/clk/rockchip/clk-pll.c
++++ b/drivers/clk/rockchip/clk-pll.c
+@@ -103,6 +103,29 @@ static int rockchip_pll_wait_lock(struct rockchip_clk_pll *pll)
+ 	return ret;
+ }
+ 
++#define ROCKCHIP_PLL_MAX_CON	7
++
++/*
++ * Report a pll that did not lock in one line, with its control registers
++ * and its mode register, so that the state it was left in is in the log.
++ */
++static void rockchip_pll_report_unlocked(struct rockchip_clk_pll *pll,
++					 unsigned int num_con,
++					 const char *what)
++{
++	char con[ROCKCHIP_PLL_MAX_CON * 11 + 1] = "";
++	unsigned int i;
++	int len = 0;
++
++	for (i = 0; i < num_con && i < ROCKCHIP_PLL_MAX_CON; i++)
++		len += scnprintf(con + len, sizeof(con) - len, " 0x%08x",
++				 readl_relaxed(pll->reg_base + i * 0x4));
++
++	pr_err("%s: %s; con0-%u:%s, mode 0x%08x\n",
++	       clk_hw_get_name(&pll->hw), what, i - 1, con,
++	       readl_relaxed(pll->pll_mux.reg));
++}
++
+ /*
+  * Run the pll from the slow-mode input of its mode mux while its parameters
+  * change. Returns whether to switch to normal mode once the pll locked: the
+@@ -263,15 +286,15 @@ static int rockchip_rk3036_pll_set_params(struct rockchip_clk_pll *pll,
+ 
+ 	ret = rockchip_rk3036_pll_apply_params(pll, rate);
+ 	if (ret) {
+-		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+-			__func__);
++		rockchip_pll_report_unlocked(pll, 3,
++			"no lock with the new params, restoring the old ones");
+ 		if (rockchip_rk3036_pll_apply_params(pll, &cur)) {
+ 			/*
+ 			 * Do not switch an unlocked pll to normal mode; the
+ 			 * next rate change that locks does.
+ 			 */
+-			pr_err("%s: %s did not lock with the old params either\n",
+-			       __func__, clk_hw_get_name(&pll->hw));
++			rockchip_pll_report_unlocked(pll, 3,
++				"no lock with the old params either");
+ 			return ret;
+ 		}
+ 	}
+@@ -507,15 +530,15 @@ static int rockchip_rk3066_pll_set_params(struct rockchip_clk_pll *pll,
+ 
+ 	ret = rockchip_rk3066_pll_apply_params(pll, rate);
+ 	if (ret) {
+-		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+-			__func__);
++		rockchip_pll_report_unlocked(pll, 4,
++			"no lock with the new params, restoring the old ones");
+ 		if (rockchip_rk3066_pll_apply_params(pll, &cur)) {
+ 			/*
+ 			 * Do not switch an unlocked pll to normal mode; the
+ 			 * next rate change that locks does.
+ 			 */
+-			pr_err("%s: %s did not lock with the old params either\n",
+-			       __func__, clk_hw_get_name(&pll->hw));
++			rockchip_pll_report_unlocked(pll, 4,
++				"no lock with the old params either");
+ 			return ret;
+ 		}
+ 	}
+@@ -766,15 +789,15 @@ static int rockchip_rk3399_pll_set_params(struct rockchip_clk_pll *pll,
+ 
+ 	ret = rockchip_rk3399_pll_apply_params(pll, rate);
+ 	if (ret) {
+-		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+-			__func__);
++		rockchip_pll_report_unlocked(pll, 4,
++			"no lock with the new params, restoring the old ones");
+ 		if (rockchip_rk3399_pll_apply_params(pll, &cur)) {
+ 			/*
+ 			 * Do not switch an unlocked pll to normal mode; the
+ 			 * next rate change that locks does.
+ 			 */
+-			pr_err("%s: %s did not lock with the old params either\n",
+-			       __func__, clk_hw_get_name(&pll->hw));
++			rockchip_pll_report_unlocked(pll, 4,
++				"no lock with the old params either");
+ 			return ret;
+ 		}
+ 	}
+@@ -1030,15 +1053,15 @@ static int rockchip_rk3588_pll_set_params(struct rockchip_clk_pll *pll,
+ 
+ 	ret = rockchip_rk3588_pll_apply_params(pll, rate);
+ 	if (ret) {
+-		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+-			__func__);
++		rockchip_pll_report_unlocked(pll, 7,
++			"no lock with the new params, restoring the old ones");
+ 		if (rockchip_rk3588_pll_apply_params(pll, &cur)) {
+ 			/*
+ 			 * Do not switch an unlocked pll to normal mode; the
+ 			 * next rate change that locks does.
+ 			 */
+-			pr_err("%s: %s did not lock with the old params either\n",
+-			       __func__, clk_hw_get_name(&pll->hw));
++			rockchip_pll_report_unlocked(pll, 7,
++				"no lock with the old params either");
+ 			return ret;
+ 		}
+ 	}

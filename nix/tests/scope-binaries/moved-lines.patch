@@ -1,0 +1,40 @@
+A line added at the top of six files, in the code of all three programs: every line below it moves, and with it every
+panic place in those files. Used only by checks.scope-binaries; OOS's ADR 0068 made this case (one comment line) the
+reason to leave the panic places out of the comparison.
+
+--- a/hal/src/update/mod.rs
++++ b/hal/src/update/mod.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+--- a/ui/src/main.rs
++++ b/ui/src/main.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+--- a/fpgad/src/main.rs
++++ b/fpgad/src/main.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+--- a/fpgad/src/bin/oos-update.rs
++++ b/fpgad/src/bin/oos-update.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+--- a/fpgad/src/pcie.rs
++++ b/fpgad/src/pcie.rs
+@@ -1,2 +1,3 @@
++// checks.scope-binaries: a line that moves every line below it
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later

@@ -1,0 +1,146 @@
+{
+  "nodes": {
+    "flake-parts": {
+      "inputs": {
+        "nixpkgs-lib": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hercules-ci",
+        "repo": "flake-parts",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796087880,
+        "narHash": "sha256-P2MPChVGraSc3Lt8RCUpTwu07reSinLxqmVV/rzq2io=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "c555305170f8bdcc9d420912c04cdf3d6d61d08c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "oos": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796495464,
+        "narHash": "sha256-NNM8aP0LAg3B3tLRWEWPFewcgN3MpOxDnQVCjKqALvw=",
+        "owner": "dekajoule",
+        "repo": "oos",
+        "rev": "481e2696b9a7d5b5e1df9bc8648ab43595b5410a",
+        "type": "github"
+      },
+      "original": {
+        "owner": "dekajoule",
+        "ref": "oos-mho",
+        "repo": "oos",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "flake-parts": "flake-parts",
+        "nixpkgs": "nixpkgs",
+        "oos": "oos",
+        "rust-overlay": "rust-overlay",
+        "tf-a": "tf-a",
+        "treefmt-nix": "treefmt-nix",
+        "xdma": "xdma"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796256626,
+        "narHash": "sha256-/L4uvDrichl8boKZs0QaqdlSAeOezITK6Mhj8bAicAE=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "65e6dc6424233dc80372f78d01e284978058c139",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "tf-a": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795719836,
+        "narHash": "sha256-f4jZSiCLxklMMGaTMVnmcrxM284Lsnaj67KOfCgSpvI=",
+        "ref": "refs/tags/v2.16.0",
+        "rev": "87cc230066271910096e025cf07376dba6c361d8",
+        "revCount": 20957,
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/ARM-software/arm-trusted-firmware"
+      },
+      "original": {
+        "ref": "refs/tags/v2.16.0",
+        "submodules": true,
+        "type": "git",
+        "url": "https://github.com/ARM-software/arm-trusted-firmware"
+      }
+    },
+    "treefmt-nix": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796276933,
+        "narHash": "sha256-E2C564piKu5af5zZVZh2xQjz/eH45Dj8o8xRGfzT5L0=",
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "rev": "6a8b297e5511e51b6da5b6c72de8ff85aba1dcaf",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "treefmt-nix",
+        "type": "github"
+      }
+    },
+    "xdma": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790343245,
+        "narHash": "sha256-2Nk4s86XR1S3akEuZR6nkJPTEXFg8rmAhQLCaA8bWPc=",
+        "owner": "Prandr",
+        "repo": "dma_ip_drivers",
+        "rev": "ce359c81db97f682c3e5498f5daa0af21a1cf516",
+        "type": "github"
+      },
+      "original": {
+        "owner": "Prandr",
+        "ref": "reworked_xdma_main",
+        "repo": "dma_ip_drivers",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

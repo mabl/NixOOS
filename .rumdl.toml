@@ -1,0 +1,10 @@
+# rumdl (`nix fmt`, checks.treefmt): a Markdown lint, markdownlint's rules, set to the style of the docs.
+# A lint, not a formatter: mdformat and prettier both pad every table column to its widest cell (rows of
+# several hundred columns in docs/patches.md) and refill every paragraph.
+[global]
+line-length = 120
+
+[MD013]
+line-length = 120
+# Table rows are one line each, however long.
+tables = false

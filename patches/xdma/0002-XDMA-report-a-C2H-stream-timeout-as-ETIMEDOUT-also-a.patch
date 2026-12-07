@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 29 Nov 2026 07:40:17 +0100
+Subject: [PATCH] XDMA: report a C2H stream timeout as -ETIMEDOUT, also after
+ partial data
+
+When a transfer times out after some data has arrived,
+xdma_finalise_transfer() stops the engine and returns the data count of
+the engine's performance counter, sampled before the stop, as the
+result, so read() returns a positive, short count. On a C2H AXI stream
+the engine was stopped in the middle of the transfer and the stream has
+lost its place: a reader that treats a short read as "the rest follows"
+(the usual loop around read()) asks for the remainder, and that retry
+can mix frames, with no sign that anything went wrong.
+
+For a C2H streaming engine, return -ETIMEDOUT for every timeout.
+Memory-mapped transfers keep the partial count (the character device
+advances the file position, the card address, by it), and H2C is
+unchanged, as are completed transfers and those interrupted by a signal.
+The timeout warning is rate-limited, since a source that has stopped
+would otherwise log once per read, and gives the partial byte count
+derived from the engine's counter.
+
+The user pages of a C2H transfer were marked dirty only when it
+returned a positive count; with the error above, pages the DMA wrote
+before the timeout would no longer be. Mark them dirty for every C2H
+transfer that was launched, whatever its result: the engine may have
+written to them also when it failed or was interrupted.
+---
+ XDMA/linux-kernel/xdma/libxdma.c | 23 ++++++++++++++++-------
+ 1 file changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/XDMA/linux-kernel/xdma/libxdma.c b/XDMA/linux-kernel/xdma/libxdma.c
+index 356085b..eff6e7d 100644
+--- a/XDMA/linux-kernel/xdma/libxdma.c
++++ b/XDMA/linux-kernel/xdma/libxdma.c
+@@ -2038,8 +2038,13 @@ static ssize_t xdma_finalise_transfer(struct xdma_engine *engine, ssize_t transf
+ 		dbg_tfr("data count is %llu on engine %s\n", data_count, engine->name);
+ 		if(transfer_result==0)
+ 		{
+-			pr_warn("Transfer on engine %s has timed out.\n", engine->name);
+-			if(data_count==0)
++			pr_warn_ratelimited("Transfer on engine %s has timed out after %llu bytes.\n",
++					engine->name, data_count * engine->xdev->datapath_width);
++			/*A C2H stream stopped in the middle of a transfer has lost its place:
++			a partial count would make the reader ask for the rest, and that retry
++			can mix frames. Report the timeout instead. A memory-mapped transfer
++			keeps the partial count (the file position advances by it)*/
++			if(data_count==0 || (engine->streaming && engine->dir==DMA_FROM_DEVICE))
+ 			{
+ 				transfer_result=-ETIMEDOUT;
+ 				goto exit;
+@@ -2065,7 +2070,7 @@ static ssize_t xdma_finalise_transfer(struct xdma_engine *engine, ssize_t transf
+ #endif	
+ 	return transfer_result;
+ }
+-static void xdma_cleanup_transfer(struct xdma_engine *engine, bool transfer_ok)
++static void xdma_cleanup_transfer(struct xdma_engine *engine, bool dma_launched)
+ {
+ 	struct xdma_transfer *transfer=&(engine->transfer);
+ 	dbg_tfr("Cleanup flags: %x\n", transfer->cleanup_flags);
+@@ -2087,17 +2092,19 @@ static void xdma_cleanup_transfer(struct xdma_engine *engine, bool transfer_ok)
+ 	if(transfer->cleanup_flags & XFER_FLAG_SGTABLE_ALLOC)
+ 		sg_free_table(&(transfer->sgt));
+ 	
++	/*Mark pages dirty for every C2H transfer that was launched: the engine
++	may have written to them also when the transfer failed or timed out*/
+ 	if(transfer->cleanup_flags & XFER_FLAG_PAGES_PINNED)
+-	#if LINUX_VERSION_CHECK(5,6,0)/*Mark pages dirty for successful C2H transfers*/
++	#if LINUX_VERSION_CHECK(5,6,0)
+ 		unpin_user_pages_dirty_lock(transfer->pages, transfer->num_pages,
+-					 (engine->dir==DMA_FROM_DEVICE) && transfer_ok);
++					 (engine->dir==DMA_FROM_DEVICE) && dma_launched);
+ 	#else
+ 	{
+ 		struct page **page_iter=transfer->pages;
+ 		struct page **pages_end=transfer->pages+transfer->num_pages;
+ 		for(page_iter; page_iter!=pages_end; ++page_iter)
+ 		{
+-			if((engine->dir==DMA_FROM_DEVICE) && transfer_ok)
++			if((engine->dir==DMA_FROM_DEVICE) && dma_launched)
+ 				set_page_dirty_lock(*page_iter);
+ 			
+ 			put_page(*page_iter);
+@@ -2117,6 +2124,7 @@ ssize_t xdma_xfer_submit(struct xdma_engine *engine)
+ {
+ 
+ 	ssize_t rv=0;
++	bool dma_launched=false;
+ 	rv=xdma_validate_transfer(engine);
+ 	if (rv<0)
+ 		return rv; 
+@@ -2125,11 +2133,12 @@ ssize_t xdma_xfer_submit(struct xdma_engine *engine)
+ 	if(rv<0)
+ 		goto cleanup;
+ 	xdma_launch_transfer(engine);
++	dma_launched=true;
+ 	rv=xdma_wait_for_transfer(engine);
+ 	rv=xdma_finalise_transfer(engine, rv);
+ 	
+ 	cleanup:
+-	xdma_cleanup_transfer(engine, rv>0);
++	xdma_cleanup_transfer(engine, dma_launched);
+ 	
+ 	return rv;
+ }

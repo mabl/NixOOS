@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 19:18:44 +0100
+Subject: [PATCH] MHO900: the acquisition starts at boot only in an image that
+ starts it
+
+/etc/oos-autoacq is the image's switch for starting the acquisition at
+boot: on the DHO800/DHO900 oos-board brings the hardware up only when
+it is there, and OOS_NO_AUTOACQ=1 boot/build-dev-image.sh leaves it out.
+The MHO900's oos-board ignored it and started oos-mho-live whenever
+/oos/mho-snapshot.txt was there, so an image built without automatic
+acquisition (for a first bring-up by hand, say) still set the board up
+from a snapshot left on the card.
+
+oos-board live-at-boot now says whether the acquisition starts at boot
+(/etc/oos-autoacq and the snapshot there, /oos/mho-manual not), and
+early starts oos-mho-live only then. OOS_ETC and OOS_DATA stand for
+/etc and /oos in tools/tests/test_mho_board.py, which runs it on
+folders in a temporary directory.
+
+Behaviour: an MHO900 image without /etc/oos-autoacq starts no
+acquisition at boot; images with it (the default) as before.
+---
+ boot/build-dev-image.sh           |  3 +-
+ changelog.d/mho-autoacq-switch.md |  5 ++++
+ docs/mho.md                       |  4 ++-
+ rootfs/board/mho/bin/oos-board    | 18 ++++++++----
+ tools/tests/test_mho_board.py     | 47 +++++++++++++++++++++++++++++++
+ 5 files changed, 70 insertions(+), 7 deletions(-)
+ create mode 100644 changelog.d/mho-autoacq-switch.md
+ create mode 100644 tools/tests/test_mho_board.py
+
+diff --git a/boot/build-dev-image.sh b/boot/build-dev-image.sh
+index 717d37e4..bdde6449 100755
+--- a/boot/build-dev-image.sh
++++ b/boot/build-dev-image.sh
+@@ -132,7 +132,8 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
+ 	. /wlan/unit-hook/image.sh
+ 	ln -sf busybox $r/bin/sh
+ 	echo "$BUILD_ID" > $r/etc/oos-build
+-	# rcS brings the acquisition hardware up at boot (cold boot + oos-ui --hw --afe); OOS_NO_AUTOACQ=1 leaves it out
++	# rcS brings the acquisition hardware up at boot (cold boot + oos-ui --hw --afe; the MHO900: oos-mho-live from
++	# /oos/mho-snapshot.txt); OOS_NO_AUTOACQ=1 leaves it out
+ 	[ -n "$OOS_NO_AUTOACQ" ] || touch $r/etc/oos-autoacq
+ 	mkdir -p /tmp/m && tar -C /tmp/m -xzf /k/modules.tar.gz
+ 	rel=$(cat /k/kernel.release); M=/tmp/m/lib/modules/$rel
+diff --git a/changelog.d/mho-autoacq-switch.md b/changelog.d/mho-autoacq-switch.md
+new file mode 100644
+index 00000000..47c02f6d
+--- /dev/null
++++ b/changelog.d/mho-autoacq-switch.md
+@@ -0,0 +1,5 @@
++Fixed:
++
++- MHO900: an image built without automatic acquisition (`OOS_NO_AUTOACQ=1`, no `/etc/oos-autoacq`) no longer starts
++  `oos-mho-live` at boot from `/oos/mho-snapshot.txt`; it is started by hand, as the DHO800/DHO900 image leaves its
++  acquisition hardware alone ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 91d1a257..da02f208 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -288,7 +288,9 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
+    to `/oos/mho-start.txt`, its last line says `RESULT: IT MEASURES` when the square wave came back), then restarts
+    oos-ui on the board's frames. `oos-mho-live off` goes back to the demo signal; a power-off undoes all of it.
+    From mho-dev-31 on the scope runs `oos-mho-live` by itself at every start when `/oos/mho-snapshot.txt` is there
+-   (its output in `/tmp/oos-mho-live.log`); a file `/oos/mho-manual` leaves it to the owner again. With a recording
++   (its output in `/tmp/oos-mho-live.log`); a file `/oos/mho-manual` leaves it to the owner again, and so does an
++   image built without `/etc/oos-autoacq` (`OOS_NO_AUTOACQ=1 boot/build-dev-image.sh`, as on the DHO800/DHO900;
++   `oos-board live-at-boot` says which applies). With a recording
+    of `mho-settings.py --extended` the screen's channels on (several at once), their offset, AC and GND coupling and
+    bandwidth limit set the board too. From mho-dev-34 on also peak detect, a fixed memory depth and 50 ohm (at
+    the recorded scale only; from mho-dev-68 at every scale `--extended` or `--fifty-only` recorded), from mho-dev-35 on the counter, generator 1 (square, noise, DC), roll and the logic
+diff --git a/rootfs/board/mho/bin/oos-board b/rootfs/board/mho/bin/oos-board
+index c095f40e..04629180 100755
+--- a/rootfs/board/mho/bin/oos-board
++++ b/rootfs/board/mho/bin/oos-board
+@@ -2,14 +2,18 @@
+ # Copyright (C) 2026 dekajoule
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ # What rcS asks of the board, the MHO900 here (docs/mho.md): a port of the platform. rcS takes the demo signal; touch,
+-# screen and network are the board's. The acquisition board starts from the unit's own snapshot when its owner copied
+-# one to /oos (oos-mho-live, after oos-ui runs); a file /oos/mho-manual leaves that to the owner.
++# screen and network are the board's. The acquisition board starts from the unit's own snapshot when the image starts
++# acquisition at boot (/etc/oos-autoacq, as on the DHO800/DHO900) and the owner copied a snapshot to /oos (oos-mho-live,
++# after oos-ui runs); a file /oos/mho-manual leaves that to the owner. OOS_ETC and OOS_DATA stand for /etc and /oos
++# (tests).
+ #
+ #   oos-board has-hardware       exit 1: rcS starts no acquisition hardware (oos-mho-live does, in the background)
++#   oos-board live-at-boot       exit 0 when `early` starts oos-mho-live: /etc/oos-autoacq and /oos/mho-snapshot.txt
++#                                are there, /oos/mho-manual is not
+ #   oos-board early STATUS       binds the FPGA's configuration port to spidev; gives the CPU's thermal zone the step_wise governor, which drives the fan from the
+ #                                zone's active trips (the device tree); mounts /rigol read only (oos-mount-rigol), so
+ #                                vendor.bin gives the model and the MAC; starts oos-mho-live 8 s later when
+-#                                /oos/mho-snapshot.txt is there
++#                                live-at-boot says so
+ #   oos-board ethernet [MAC]     eth0 with MAC: through the driver's module as on the DHO when the kernel has it as a
+ #                                module, else (the driver built in, as in the MHO900 builds' kernel) with ip link;
+ #                                exit 0 when eth0 is there with that address
+@@ -17,8 +21,12 @@
+ #   oos-board ui-args STATUS     prints nothing (demo signal)
+ #   oos-board bring-up STATUS    exit 1: no acquisition hardware comes up
+ #   oos-board mac                prints the unit's own LAN MAC (vendor.bin, read only), nothing if it cannot be read
++etc=${OOS_ETC:-/etc}
++data=${OOS_DATA:-/oos}
++live_at_boot() { [ -e "$etc/oos-autoacq" ] && [ -r "$data/mho-snapshot.txt" ] && [ ! -e "$data/mho-manual" ]; }
+ case "$1" in
+ has-hardware) exit 1;;
++live-at-boot) live_at_boot;;
+ early)
+ 	# the FPGA's configuration port: a mainline device tree describes it as what it is (Xilinx slave serial), and
+ 	# no kernel driver takes it; spidev gives the bring-up /dev/spidev5.0
+@@ -31,7 +39,7 @@ early)
+ 		[ "$(cat "$z/type" 2>/dev/null)" = cpu-thermal ] && echo step_wise > "$z/policy" 2>/dev/null
+ 	done
+ 	/bin/oos-mount-rigol >/dev/null 2>&1
+-	if [ -r /oos/mho-snapshot.txt ] && [ ! -e /oos/mho-manual ]; then
++	if live_at_boot; then
+ 		(setsid sh -c 'sleep 8; /bin/oos-mho-live > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+ 	fi
+ 	exit 0;;
+@@ -45,5 +53,5 @@ drivers)
+ ui-args) exit 0;;
+ bring-up) exit 1;;
+ mac) /bin/oos-fpgad model 2>/dev/null | sed -n 's/^mac  *//p';;
+-*) echo "usage: oos-board has-hardware | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;
++*) echo "usage: oos-board has-hardware | live-at-boot | early STATUS | ethernet [MAC] | drivers | ui-args STATUS | bring-up STATUS | mac" >&2; exit 2;;
+ esac
+diff --git a/tools/tests/test_mho_board.py b/tools/tests/test_mho_board.py
+new file mode 100644
+index 00000000..470d0435
+--- /dev/null
++++ b/tools/tests/test_mho_board.py
+@@ -0,0 +1,47 @@
++# Copyright (C) 2026 dekajoule
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""The MHO900's board script (rootfs/board/mho/bin/oos-board) starts the acquisition at boot only when the image takes
++it (/etc/oos-autoacq, as on the DHO800/DHO900), the owner copied a snapshot to /oos and did not leave the start to
++themselves (/oos/mho-manual). Offline, on folders in a temporary directory that stand for /etc and /oos."""
++import os
++import subprocess
++import tempfile
++import unittest
++
++ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
++BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
++
++
++class LiveAtBoot(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.etc, self.data = (os.path.join(self.tmp.name, d) for d in ("etc", "oos"))
++        os.makedirs(self.etc)
++        os.makedirs(self.data)
++
++    def touch(self, *path):
++        with open(os.path.join(*path), "w"):
++            pass
++
++    def live(self):
++        env = dict(os.environ, OOS_ETC=self.etc, OOS_DATA=self.data)
++        r = subprocess.run(["sh", BOARD, "live-at-boot"], env=env, capture_output=True, text=True)
++        self.assertIn(r.returncode, (0, 1), r.stderr)
++        return r.returncode == 0
++
++    def test_only_an_image_that_starts_acquisition_starts_it(self):
++        self.touch(self.data, "mho-snapshot.txt")
++        self.assertFalse(self.live(), "no /etc/oos-autoacq: the snapshot alone does not start the board")
++        self.touch(self.etc, "oos-autoacq")
++        self.assertTrue(self.live())
++        self.touch(self.data, "mho-manual")
++        self.assertFalse(self.live(), "/oos/mho-manual leaves the start to the owner")
++
++    def test_no_snapshot_no_start(self):
++        self.touch(self.etc, "oos-autoacq")
++        self.assertFalse(self.live())
++
++
++if __name__ == "__main__":
++    unittest.main()

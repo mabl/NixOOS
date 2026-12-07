@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:07:26 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: build the external D-PHY path
+ only with PHY
+
+dw_mipi_dsi_rockchip calls phy_mipi_dphy_get_default_config() for hosts
+with an external D-PHY. It is built only with MIPI_DPHY_HELPERS, which
+only the external D-PHY drivers select, so a configuration that enables
+the driver for a host with its own D-PHY (an RK3399) fails to link.
+
+Select MIPI_DPHY_HELPERS when PHY is enabled; the helpers live under
+drivers/phy/, which is built only then. Without PHY there can be no
+external D-PHY, so compile that branch out.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/Kconfig                | 1 +
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 2 +-
+ 2 files changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/video/rockchip/Kconfig b/drivers/video/rockchip/Kconfig
+index 41d249cb..d673cecc 100644
+--- a/drivers/video/rockchip/Kconfig
++++ b/drivers/video/rockchip/Kconfig
+@@ -73,6 +73,7 @@ config DISPLAY_ROCKCHIP_MIPI
+ config DISPLAY_ROCKCHIP_DW_MIPI
+ 	bool "Rockchip Designware MIPI"
+ 	depends on VIDEO_ROCKCHIP
++	select MIPI_DPHY_HELPERS if PHY
+ 	select VIDEO_DW_MIPI_DSI
+ 	help
+ 	  Select the Designware MIPI DSI controller in use on some Rockchip
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index fa512173..6b3e6568 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -556,7 +556,7 @@ dw_mipi_dsi_get_lane_mbps(void *priv_data, struct display_timing *timings,
+ 	}
+ 
+ 	/* for external phy only the mipi_dphy_config is necessary */
+-	if (generic_phy_valid(&dsi->phy)) {
++	if (CONFIG_IS_ENABLED(PHY) && generic_phy_valid(&dsi->phy)) {
+ 		phy_mipi_dphy_get_default_config(timings->pixelclock.typ  * 10 / 8,
+ 						 bpp, lanes,
+ 						 &dsi->phy_opts);

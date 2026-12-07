@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 05:21:00 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: set the panel backlight once
+ video runs
+
+set_backlight() calls the panel's enable_backlight() while the host is
+still in command mode, so the panel can send its initialisation
+commands, and then switches the host to video mode. A panel that
+switches its backlight on in enable_backlight() therefore lights up
+before it receives a picture, and the requested brightness is ignored.
+
+Call panel_set_backlight() with the requested brightness after the host
+sends video. This gives panels the split the tegra DSI bridge already
+offers: commands in enable_backlight(), backlight in set_backlight(),
+for example after the delay a panel needs between the start of video
+and the backlight. Panels without set_backlight() behave as before.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index eae2737e..f457100f 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -859,6 +859,18 @@ static int dw_mipi_dsi_rockchip_set_bl(struct udevice *dev, int percent)
+ 		return ret;
+ 	}
+ 
++	/*
++	 * A panel with a set_backlight() operation sends its commands in
++	 * enable_backlight() and switches the backlight on here, once the
++	 * host sends video.
++	 */
++	ret = panel_set_backlight(priv->panel, percent);
++	if (ret && ret != -ENOSYS) {
++		dev_err(dev, "panel %s set backlight error %d\n",
++			priv->panel->name, ret);
++		return ret;
++	}
++
+ 	return 0;
+ }
+ 

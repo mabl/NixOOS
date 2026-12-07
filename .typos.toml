@@ -1,0 +1,20 @@
+# typos (`nix fmt`, checks.treefmt): spelling. Only words that are right here but look like typos.
+[files]
+extend-exclude = ["patches/**/*.patch", "patches/*/series", "*.dts", "*.dtso", "flake.lock"]
+
+[default]
+extend-ignore-re = [
+  "\\b[0-9a-f]{7,64}\\b", # commit hashes, digests
+  "\\(ba\\|da\\)\\?sh",   # a shebang's shell, in OOS's check.sh as in nix/scripts/oos-{syntax,text}.sh
+  "acq\\.compres\\b",      # nix/tests/unit-conf.nix: a misspelt key, refused on purpose
+]
+
+[default.extend-identifiers]
+mke2fs = "mke2fs" # e2fsprogs' program
+oos_pn = "oos_pn" # oos-boot.env: a GPT entry's number
+
+[default.extend-words]
+PARM = "PARM" # the stock Rockchip loader's partition table
+parm = "parm"
+FRAM = "FRAM" # ferroelectric RAM on the MHO900's board
+afe = "afe" # analog front end, in the stock calibration files' names (cal_afe_zero.hex)

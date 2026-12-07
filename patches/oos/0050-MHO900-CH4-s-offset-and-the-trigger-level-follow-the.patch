@@ -1,0 +1,840 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 10:05:43 +0100
+Subject: [PATCH] MHO900: CH4's offset and the trigger level follow the screen
+ after the own start
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+oos-ui's own acquisition holds every setting at the first target but
+RUN, STOP and the sweep: a known signal that needs another offset or
+trigger level (the probe compensation square, whose top is off the
+screen at offset 0 and whose base the trigger sits on at 0 V) cannot be
+shown or triggered on from the screen.
+
+The thread now takes CH4's offset and the trigger level from the
+screen (in nanovolts, rounded to whole microvolts: the screen's values
+are binary32) and applies a change with nothing armed or playing back,
+the stop sequence first when a capture or its playback ran: an offset
+as Scope::set_offset writes it, with the offset DAC's inputs and the
+effective gain the start handed over, a level alone as Scope::set_level;
+the volts' ground follows the offset. A value outside the first
+target's limits that reaches the thread is not applied, the last one
+stays and the status line says so once, until the screen asks for the
+setting on the board again. A change while a capture waits stops it and
+arms anew, as a sweep change does. The status line names the offset and
+level set; a status line of a change replaces a NORMAL capture's waiting
+note, which the next capture says again.
+
+RUN releases STOP before the screen publishes what changed in STOP, so
+the thread empties the screen's request (Shared::want) when it enters
+STOP and arms nothing until the screen has published again: no capture
+runs on the settings from before STOP. Its front-end access writes CH4's offset DAC
+alone (screen_afe) on the front ends' bus, opened with the register
+window; it still sets no gear line.
+
+The screen starts from the start's offset and level: the thread puts
+them in own::START before it marks itself active, and Mho::hold_to
+takes them into the model once (own::seed); Want::own_seeded tells the
+thread that the screen holds them, and only then does it take the
+screen's, so the board is never moved to the screen's default for a
+pass. hold_to no longer puts the offset and level back at 0: it keeps
+them within the limits (first_frame::check_settings), an offset beyond
+±1 V or a level beyond 4.5 divisions of the screen's centre set to the
+limit and named in the toast.
+
+Tests: a change on the board before the next capture, as the start
+composes it (the DAC code in its bracket, then the pairs; a level alone
+its pairs, after the stop), nothing written again while unchanged, the
+volts at the new ground; nothing taken before the screen holds the
+start's setting; a setting outside the limits not written, said once,
+the last one kept, its note gone when the screen asks for the setting
+on the board, the waiting note said again after a change; nothing armed
+after STOP until the screen publishes; the front-end guard; the seed
+taken once and back as the same nanovolts; hold_to's limits at and
+beyond each boundary, the level's moving with the offset. docs/mho.md
+and the module say what ran on a unit (the start at boot and the
+acquisition at the first target in AUTO, once) and what has not.
+
+Behaviour: after the own start the screen's offset and trigger level
+reach the board within the first target's limits; the replay and the
+DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-own-offset-level.md |   5 +
+ docs/mho.md                         |  12 +-
+ docs/protocols/mho-acquisition.md   |   3 +-
+ ui/src/board/mho/mod.rs             | 108 ++++++++--
+ ui/src/board/mho/own.rs             | 298 +++++++++++++++++++++++++---
+ 5 files changed, 373 insertions(+), 53 deletions(-)
+ create mode 100644 changelog.d/mho-own-offset-level.md
+
+diff --git a/changelog.d/mho-own-offset-level.md b/changelog.d/mho-own-offset-level.md
+new file mode 100644
+index 00000000..1c0a13fa
+--- /dev/null
++++ b/changelog.d/mho-own-offset-level.md
+@@ -0,0 +1,5 @@
++Added:
++
++- MHO900: after OOS's own start of the acquisition board, CH4's offset and the edge trigger's level follow the screen
++  within the first target's limits (±1 V offset, the level within 4.5 divisions of the screen's centre), starting from
++  the start's own ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 75af8740..d58f6fac 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -321,7 +321,9 @@ the unit's own recordings of the stock system.
+ 
+ ## Acquisition at boot (OOS's own start)
+ 
+-**Not yet verified on hardware.** `oos-mho-live` without arguments runs OOS's own start of the acquisition board,
++**Ran on an MHO984 (hardware code 3) once**: the start at boot and the screen acquiring at the first target with the
++sweep AUTO. The offset and level from the screen and for the start, NORMAL, SINGLE, STOP and the failure paths are
++not yet verified on hardware. `oos-mho-live` without arguments runs OOS's own start of the acquisition board,
+ `oos-fpgad mho-start --own --yes`, which needs no recording of the stock system: the steps of `bringup --until
+ first-frame` ("Bring-up, step 1"), from the straps' hardware code (3 only), OOS's clock table compared with the unit's
+ and the unit's calibration files, with a check after PCIe that the FPGA's thermal zone (`fpga-thermal`) is there with a
+@@ -337,8 +339,12 @@ whole millivolts, and runs `mho-start --own --check` with them before it takes t
+ it, which a refusal leaves acquiring. It then hands the board's state over in RAM (`/run/oos-mho/start.state`, root's alone: it
+ holds unit data) and prints `RESULT: acquiring CH4 ... (own start <serial>)`; `oos-mho-live` restarts oos-ui with
+ `--hw`, whose thread (`ui/src/board/mho/own.rs`) takes the state once, in the same boot and only from that start, and
+-acquires at the first target with the stock capture cycle. RUN, STOP and the sweep (AUTO, NORMAL, SINGLE) follow the
+-screen; every other setting stays the first target's, and the screen says which it did not apply. The report in
++acquires at the first target with the stock capture cycle. RUN, STOP, the sweep (AUTO, NORMAL, SINGLE), CH4's offset
++and the trigger level follow the screen, which starts from the start's offset and level; the offset and level go to
++the board with no capture armed, as the start composes them (the offset DAC's code from the calibration the start read,
++the level words with its gain), and the screen keeps them within the first target's limits (an offset beyond ±1 V or a
++level beyond 4.5 divisions of the screen's centre is set to the limit). Every other setting stays the first target's,
++and the screen says which it did not apply. The report in
+ `/oos/mho-start.txt` holds counts and verdicts, no word read from the ADCs, tap or code (`bringup` prints those by
+ hand).
+ 
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index a943a79d..b8135b9f 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -416,7 +416,8 @@ anything else is refused before a write. An offset is CH4's 0x28 alone in a brac
+ code of step 2, from the same record zero and coefficient), then CH4's two level pairs again, because their codes
+ hold the offset; a level is the two pairs alone (step 3's formula). Both are made with no capture armed: the bracket's
+ 0x1000 is also the acquisition's word, and the stock offset path's bracket is not serialised with its acquisition's
+-own writes to it.
++own writes to it. The screen's acquisition after the own start follows its offset and level with these, after the
++stop sequence when a capture or its playback ran (docs/mho.md).
+ 
+ **Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
+ after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index e903c8cc..45cbf435 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -3,8 +3,8 @@
+ 
+ //! The MHO900 behind `Board` (docs/mho.md, a preview, ADR 0082). Its acquisition threads run only when `oos-mho-live`
+ //! started the board and oos-ui with `--hw`: after OOS's own start (`oos-fpgad mho-start --own`, which hands the
+-//! board's state over in RAM) the thread `own` acquires at the start's first target and holds the screen's settings
+-//! there (`hold_to`); after a start from the unit's own recordings of the stock system (`oos-mho-live --snapshot`) the
++//! board's state over in RAM) the thread `own` acquires at the start's first target, with CH4's offset, the trigger
++//! level, the sweep, RUN and STOP from the screen, and holds the screen's other settings there (`hold_to`); after a start from the unit's own recordings of the stock system (`oos-mho-live --snapshot`) the
+ //! thread `hw` sets the board from the screen's keys and drives the counter and both generators (`units`). Otherwise
+ //! the screen shows the demo signal (`Platform::drives_hardware` is false for this build). Of the front panel it reads the
+ //! keys and sets the LEDs. Here are the UI's terms of the board: channels, scales, couplings, depths, generators, and
+@@ -51,6 +51,9 @@ pub struct Want {
+     /// the horizontal position: the screen's centre relative to the trigger in s (`Model::delay`), as the DHO800/DHO900
+     /// take it (`hz::prep`): positive shows more after the trigger
+     pub delay: f64,
++    /// the screen holds the own start's offset and trigger level (`own::seed`): only then does the own start's thread
++    /// take the screen's
++    pub own_seeded: bool,
+ }
+ 
+ /// One channel on: its number (1 to 4), its scale at the BNC in V/div, the probe's ratio (the frames are volts at the
+@@ -140,6 +143,7 @@ impl Board for Mho {
+             single: m.trig_mode == TrigMode::Single,
+             holdoff: m.holdoff as f64,
+             delay: m.delay as f64,
++            own_seeded: own_seeded(),
+             depth: (m.mdepth != 0).then(|| {
+                 let (rate, depth) = m.srate_depth();
+                 (rate, depth.min(u32::MAX as u64) as u32)
+@@ -183,8 +187,9 @@ impl Board for Mho {
+         }
+     }
+ 
+-    /// While the own start's thread acquires (`own::ACTIVE`): every setting the first target fixes back at its value,
+-    /// and which were put back, for the screen to say (`first_target`).
++    /// While the own start's thread acquires (`own::ACTIVE`): first the start's offset and trigger level into the
++    /// screen, once (`own::seed`); then every setting the first target fixes back at its value, the offset and level
++    /// into its limits, and which were put back, for the screen to say (`first_target`).
+     fn hold_to(&self, m: &mut Model) -> Option<String> {
+         #[cfg(target_os = "linux")]
+         let active = own::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+@@ -193,10 +198,15 @@ impl Board for Mho {
+         if !active {
+             return None;
+         }
++        #[cfg(target_os = "linux")]
++        if own::seed(&own::START, m) {
++            own::SEEDED.store(true, std::sync::atomic::Ordering::Relaxed);
++        }
+         let back = first_target(m);
+         (!back.is_empty()).then(|| {
+             format!(
+-                "MHO900: OOS's own start acquires CH4 at 50 mV/div, 200 us/div, 10k points only for now; not applied: {}",
++                "MHO900: OOS's own start acquires CH4 at 50 mV/div, 200 us/div, 10k points only for now, with its offset \
++                 and trigger level; not applied: {}",
+                 back.join(", ")
+             )
+         })
+@@ -369,6 +379,21 @@ impl Board for Mho {
+     }
+ }
+ 
++/// Whether the screen holds the own start's offset and trigger level (`own::SEEDED`), for `Want::own_seeded`.
++fn own_seeded() -> bool {
++    #[cfg(target_os = "linux")]
++    return own::SEEDED.load(std::sync::atomic::Ordering::Relaxed);
++    #[cfg(not(target_os = "linux"))]
++    false
++}
++
++/// The screen's volts (binary32 values) in nanovolts, rounded to whole microvolts: below the offset DAC's step and the
++/// trigger comparator's (50 mV/div over 7500 codes), and above binary32's resolution up to a few volts, so that a value
++/// the screen took from nanovolts comes back as it was.
++pub(super) fn screen_nv(v: f64) -> i64 {
++    ((v * 1e6).round() as i64).saturating_mul(1000)
++}
++
+ /// The board's lock for an acquisition thread (`oos_hal::mho::lock`: one driver of the board at a time), held for the
+ /// thread's life; None after the refusal went to its status line.
+ #[cfg(target_os = "linux")]
+@@ -380,12 +405,15 @@ fn board_lock(status: &dyn Fn(String)) -> Option<oos_hal::mho::lock::Lock> {
+ }
+ 
+ /// The first target of OOS's own start in the screen's terms (`oos_hal::mho::first_frame`): CH4 alone at 1 MOhm, DC,
+-/// 50 mV/div at the input with probe 1, offset 0, full bandwidth; 200 us/div at position 0, 10k points, Normal
+-/// acquisition; an edge trigger on CH4, rising, DC, at 0 V, noise rejection off, the shortest holdoff; the logic
+-/// analyser off. Sets every setting of `m` that differs back and names it; the sweep (AUTO, NORMAL, SINGLE), RUN and
+-/// STOP and what only the screen does (display, measurements, cursors) stay the screen's.
++/// 50 mV/div at the input with probe 1, its offset within ±1 V, full bandwidth; 200 us/div at position 0, 10k points,
++/// Normal acquisition; an edge trigger on CH4, rising, DC, its level within 4.5 divisions of the screen's centre
++/// (`first_frame::check_settings`), noise rejection off, the shortest holdoff; the logic analyser off. Sets every
++/// setting of `m` that differs back, an offset or level beyond its limit to the limit, and names it; the sweep (AUTO,
++/// NORMAL, SINGLE), RUN and STOP, the offset and level within their limits and what only the screen does (display,
++/// measurements, cursors) stay the screen's.
+ fn first_target(m: &mut Model) -> Vec<&'static str> {
+     use crate::model::{nearest_step, tscales, Slope, TrigCoup, TrigType, VSCALES};
++    use oos_hal::mho::first_frame as ff;
+     let mut back = Vec::new();
+     let mut pin = |differs: bool, what: &'static str| {
+         if differs {
+@@ -409,9 +437,12 @@ fn first_target(m: &mut Model) -> Vec<&'static str> {
+     if pin(k.probe != 1.0, "the probe ratio") {
+         k.probe = 1.0;
+     }
+-    if pin(k.offset != 0.0, "the offset") {
+-        k.offset = 0.0;
++    let offset = screen_nv(k.offset as f64);
++    if pin(offset.unsigned_abs() > ff::OFFSET_LIMIT_NV as u64, "the offset beyond ±1 V") {
++        let lim = (ff::OFFSET_LIMIT_NV as f64 / 1e9) as f32;
++        k.offset = k.offset.clamp(-lim, lim);
+     }
++    let offset = screen_nv(k.offset as f64);
+     if pin(k.coupling != Coupling::Dc, "the coupling") {
+         k.coupling = Coupling::Dc;
+     }
+@@ -441,8 +472,10 @@ fn first_target(m: &mut Model) -> Vec<&'static str> {
+     if pin(m.slope != Slope::Rise, "the slope") {
+         m.slope = Slope::Rise;
+     }
+-    if pin(m.trig_level != 0.0, "the trigger level") {
+-        m.trig_level = 0.0;
++    let (lo, hi) = ff::level_limits(offset);
++    let level = screen_nv(m.trig_level as f64);
++    if pin(!(lo..=hi).contains(&level), "the trigger level beyond 4.5 divisions of the screen's centre") {
++        m.trig_level = (level.clamp(lo, hi) as f64 / 1e9) as f32;
+     }
+     if pin(m.trig_coup != TrigCoup::Dc, "the trigger coupling") {
+         m.trig_coup = TrigCoup::Dc;
+@@ -501,25 +534,32 @@ mod tests {
+     use crate::model::{Slope, TrigCoup, TrigType};
+ 
+     // Break it catches: a setting of the first target left at the screen's value, one put back but not named, the
+-    // sweep or RUN/STOP taken from the screen, a model at the first target changed or named.
++    // sweep, RUN/STOP or an offset and level within their limits taken from the screen, a model at the first target
++    // changed or named.
+     #[test]
+     fn the_first_target_holds_the_screens_settings_and_names_them() {
+         let mut m = Model::default();
+         let back = first_target(&mut m);
+-        let default = ["CH1", "CH4 off", "the scale", "the memory depth", "the trigger source", "the trigger level"];
++        let default = [
++            "CH1",
++            "CH4 off",
++            "the scale",
++            "the memory depth",
++            "the trigger source",
++            "the trigger level beyond 4.5 divisions of the screen's centre",
++        ];
+         assert_eq!(back, default, "the default set-up");
++        assert_eq!(m.trig_level, 0.225, "the default's 1.5 V to the limit");
+         let fixed = m.clone();
+         assert!(first_target(&mut m).is_empty());
+         assert_eq!(m, fixed);
+         m.ch[1].on = true;
+-        m.ch[3].offset = 0.1;
+         m.ch[3].coupling = Coupling::Ac;
+         m.ch[3].probe = 10.0;
+         m.tscale += 1;
+         m.trig_type = TrigType::Pulse;
+         m.trig_src = 0;
+         m.slope = Slope::Fall;
+-        m.trig_level = 0.2;
+         m.trig_coup = TrigCoup::HfReject;
+         m.acq = AcqMode::Peak;
+         m.trig_mode = TrigMode::Single;
+@@ -527,14 +567,12 @@ mod tests {
+         let back = first_target(&mut m);
+         for what in [
+             "CH2",
+-            "the offset",
+             "the coupling",
+             "the probe ratio",
+             "the time base",
+             "the trigger type",
+             "the trigger source",
+             "the slope",
+-            "the trigger level",
+             "the trigger coupling",
+             "the acquisition mode",
+             "the logic analyser",
+@@ -549,6 +587,38 @@ mod tests {
+         assert_eq!(crate::model::mdepths()[m.mdepth].1, 10_000);
+     }
+ 
++    // Break it catches: an offset or level within the limits put back, one beyond them left or set elsewhere than at
++    // the limit, the level's limits not following the offset, a screen value not coming back as the same nanovolts.
++    #[test]
++    fn the_offset_and_level_are_the_screens_within_the_first_targets_limits() {
++        let mut m = Model::default();
++        first_target(&mut m);
++        (m.ch[3].offset, m.trig_level) = (-0.15, 0.15);
++        assert!(first_target(&mut m).is_empty(), "the bench's setting");
++        (m.ch[3].offset, m.trig_level) = (-1.0, 1.225);
++        assert!(first_target(&mut m).is_empty(), "both at their limits");
++        m.ch[3].offset = -1.5;
++        assert_eq!(first_target(&mut m), ["the offset beyond ±1 V"]);
++        assert_eq!((m.ch[3].offset, m.trig_level), (-1.0, 1.225));
++        m.ch[3].offset = 1.2;
++        assert_eq!(
++            first_target(&mut m),
++            ["the offset beyond ±1 V", "the trigger level beyond 4.5 divisions of the screen's centre"]
++        );
++        assert_eq!((m.ch[3].offset, m.trig_level), (1.0, -0.775));
++        (m.ch[3].offset, m.trig_level) = (-0.15, -0.08);
++        assert_eq!(first_target(&mut m).len(), 1);
++        assert_eq!(m.trig_level, -0.075, "the level's limits move with the offset");
++        let s = oos_hal::mho::first_frame::Settings {
++            offset_nv: screen_nv(m.ch[3].offset as f64),
++            level_nv: screen_nv(m.trig_level as f64),
++            sweep: oos_hal::mho::first_frame::Sweep::Auto,
++        };
++        assert_eq!((s.offset_nv, s.level_nv), (-150_000_000, -75_000_000));
++        assert!(oos_hal::mho::first_frame::check_settings(&s).is_ok(), "what the screen keeps, the thread takes");
++        assert_eq!(screen_nv(0.123_456_7), 123_457_000);
++    }
++
+     // Break it catches: the settings held while no own start acquires (the demo, the replay).
+     #[test]
+     fn nothing_is_held_without_the_own_start() {
+diff --git a/ui/src/board/mho/own.rs b/ui/src/board/mho/own.rs
+index cbdc4af3..8124d7d9 100644
+--- a/ui/src/board/mho/own.rs
++++ b/ui/src/board/mho/own.rs
+@@ -3,51 +3,79 @@
+ 
+ //! The MHO900's acquisition behind the screen from OOS's own start (docs/mho.md, "Acquisition at boot"):
+ //! `oos-fpgad mho-start --own` started the board, configured the first target (CH4 at 1 MOhm, DC, 50 mV/div,
+-//! 200 us/div, 10k points, an edge trigger on CH4 at 0 V) and handed its state over (`oos_hal::mho::handover`); this
++//! 200 us/div, 10k points, an edge trigger on CH4, at the offset and level it was given) and handed its state over
++//! (`oos_hal::mho::handover`); this
+ //! thread takes it, with the board's lock for its life (`oos_hal::mho::lock`), and goes on with the stock capture
+ //! cycle from those shadows (`first_frame::Scope`): a capture of `View::run_frames` frames, the banks alternating at the
+ //! frame cap, the gate looked at every 10 ms, the frames read in one read of the card-to-host stream and handed to the
+ //! screen in volts at CH4's input. No recording of the stock system is read.
+ //!
+-//! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), and the
+-//! sweep, AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, as the stock system takes it, the board stopped after
+-//! it), each applied before the next capture as the stock configuration writes it (0x226c and AUTO's interval and
+-//! timeout). Every other setting stays the first target's: `Mho::hold_to` puts the screen's back and says so. The FPGA's
++//! What the screen may change at this stage: RUN and STOP (STOP stops the board once and arms nothing), the sweep,
++//! AUTO, NORMAL or SINGLE (SINGLE is NORMAL and one frame, as the stock system takes it, the board stopped after it),
++//! CH4's offset and the trigger level, each applied with no capture armed, before the next one: the sweep as the stock
++//! configuration writes it (0x226c and AUTO's interval and timeout), the offset and the level as the start composes them
++//! (`Scope::set_offset`, `set_level`, from the hand-over's offset-DAC inputs and effective gain) within the first
++//! target's limits, which `Mho::hold_to` keeps the screen in (a value outside them reaching the thread is not applied,
++//! the last one stays and the status line says so). The screen starts from the start's offset and level (`seed`), and
++//! the thread takes the screen's only once the screen holds them (`Want::own_seeded`). Every other setting stays the
++//! first target's: `Mho::hold_to` puts the screen's back and says so. The FPGA's
+ //! thermal zone is looked at once a second (`board::check_fpga_zone`: there, enabled, the fan bound, below its hot
+ //! trip). Where the stock system goes on, this thread stops: a read of another size, a gate outside the armed range,
+ //! no frame within 2 s with the sweep AUTO (which triggers by itself), the FPGA's zone failing its check, or a
+ //! hand-over that cannot be taken (another boot or start, or taken before: an oos-ui started again after a crash)
+ //! end with the acquisition stopped and the ADCs' and front ends' supplies switched off, as after a failed start, the
+ //! reason in the status line and in System info. oos-ui runs this thread only when started with `--mho-own`
+-//! (`oos-mho-live` after the own start). Not yet verified on hardware.
++//! (`oos-mho-live` after the own start). The capture cycle at the first target ran on an MHO984 (hardware code 3)
++//! once with the sweep AUTO; the offset and level, the other sweeps and the failure paths are not yet verified on
++//! hardware.
+ 
+ use super::frames::publish_as;
+ use crate::board::{lock, BasicStats, Frame, HwShared};
++use crate::model::Model;
+ use oos_hal::mho::first_frame::{self as ff, Sweep};
+ use oos_hal::mho::handover;
+ use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::Mutex;
+ 
+ /// Whether this thread drives the board: the screen's settings are then held at the first target (`Mho::hold_to`).
+ pub(super) static ACTIVE: AtomicBool = AtomicBool::new(false);
++/// The start's offset and trigger level (nV at CH4's input), for the screen to start from (`seed`), and whether it
++/// has: from then on `Want::own_seeded` lets the thread take the screen's.
++pub(super) static START: Mutex<Option<(i64, i64)>> = Mutex::new(None);
++pub(super) static SEEDED: AtomicBool = AtomicBool::new(false);
+ /// The pause of the loop while the screen holds it (STOP, or the frame of a SINGLE taken).
+ const PERIOD_US: u64 = 20_000;
+ 
+-/// The status line while the thread acquires.
+-pub(super) const STATUS: &str = "MHO900 (OOS's own start): CH4, 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge \
+-                                 trigger on CH4 at 0 V; the sweep, RUN and STOP follow the screen, other settings not yet";
++/// The screen at the start's offset and trigger level (`start`, taken once): CH4's offset and the level in volts, the
++/// probe ratio 1 being the first target's (`first_target` pins it). Whether it was seeded now.
++pub(super) fn seed(start: &Mutex<Option<(i64, i64)>>, m: &mut Model) -> bool {
++    let Some((offset_nv, level_nv)) = lock(start).take() else { return false };
++    m.ch[ff::CHANNEL].offset = (offset_nv as f64 / 1e9) as f32;
++    m.trig_level = (level_nv as f64 / 1e9) as f32;
++    true
++}
+ 
+-/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE.
++/// What the screen asks of the thread now: STOP, the sweep AUTO, SINGLE, and CH4's offset and the trigger level (nV at
++/// its input; None while the screen does not hold the start's yet, or CH4 is not on). `asked` gives None while the
++/// screen has published no settings since the thread entered STOP (`Shared::want` emptied there): RUN releases STOP
++/// before the screen publishes what changed in STOP, and nothing is armed on the settings from before it.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ struct Asked {
+     hold: bool,
+     auto: bool,
+     single: bool,
++    vertical: Option<(i64, i64)>,
+ }
+ 
+-fn asked(out: &HwShared) -> Asked {
++fn asked(out: &HwShared) -> Option<Asked> {
+     let g = lock(out);
+-    let (auto, single) = g.want.as_ref().map_or((true, false), |w| (w.auto, w.single));
+-    Asked { hold: g.hold, auto, single }
++    if g.hold {
++        return Some(Asked { hold: true, auto: false, single: false, vertical: None });
++    }
++    let w = g.want.as_ref()?;
++    let vertical = w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == ff::CHANNEL + 1)).flatten();
++    let vertical = vertical.map(|ch4| (super::screen_nv(ch4.vertical.offset), super::screen_nv(w.trig.level)));
++    Some(Asked { hold: false, auto: w.auto, single: w.single, vertical })
+ }
+ 
+ /// What one pass of the loop did.
+@@ -61,12 +89,19 @@ enum Pass {
+     Rearm,
+ }
+ 
+-/// The loop's state: the first target's shadows and view, the sweep set, the bank of the next capture, the frames
+-/// handed over so far, whether a SINGLE's frame was taken, the volts' ground and increment.
++/// The loop's state: the first target's shadows and view, the sweep, offset and level set, the offset DAC's inputs and
++/// the effective gain the start handed over, the bank of the next capture, the frames handed over so far, whether a
++/// SINGLE's frame was taken, the volts' ground and increment.
+ struct Own {
+     scope: ff::Scope,
+     view: ff::View,
+     sweep: Sweep,
++    offset_nv: i64,
++    level_nv: i64,
++    dac: ff::OffsetDac,
++    gain: f64,
++    /// the screen's offset and level last refused (outside the limits), said once in the status line
++    refused: Option<(i64, i64)>,
+     bank: u32,
+     seq: u64,
+     single_done: bool,
+@@ -83,6 +118,11 @@ impl Own {
+             scope: s.scope,
+             view: ff::view()?,
+             sweep: s.settings.sweep,
++            offset_nv: s.settings.offset_nv,
++            level_nv: s.settings.level_nv,
++            dac: s.dac,
++            gain: s.gain,
++            refused: None,
+             bank: 0,
+             seq: 0,
+             single_done: false,
+@@ -93,6 +133,58 @@ impl Own {
+         })
+     }
+ 
++    /// The status line while the thread acquires.
++    fn status(&self) -> String {
++        format!(
++            "MHO900 (OOS's own start): CH4, 1 MOhm, DC, 50 mV/div, offset {} mV, 200 us/div, 10k points, edge trigger on \
++             CH4 at {} mV; the offset, the trigger level, the sweep, RUN and STOP follow the screen, other settings not yet",
++            self.offset_nv as f64 / 1e6,
++            self.level_nv as f64 / 1e6
++        )
++    }
++
++    /// The screen's offset and level `(offset_nv, level_nv)` on the board when they differ from those set, with nothing
++    /// armed or playing back (the stop sequence first when a capture or its playback ran since the last): an offset as
++    /// `Scope::set_offset` writes it (its DAC code, then the level pairs), a level alone as `set_level`; the volts'
++    /// ground follows the offset. A setting outside the first target's limits is not applied and the status line says
++    /// so, once, until the screen asks for the setting on the board again. A status line it writes replaces a NORMAL
++    /// capture's waiting note, which the next capture says again. Err (a front-end write that failed) stops the
++    /// thread.
++    fn follow(
++        &mut self,
++        io: &mut impl ff::Io,
++        out: &HwShared,
++        (offset_nv, level_nv): (i64, i64),
++    ) -> Result<(), String> {
++        if (offset_nv, level_nv) == (self.offset_nv, self.level_nv) {
++            if self.refused.take().is_some() {
++                self.waiting = false;
++                lock(out).status = self.status();
++            }
++            return Ok(());
++        }
++        let s = ff::Settings { offset_nv, level_nv, sweep: self.sweep };
++        if let Err(e) = ff::check_settings(&s) {
++            if self.refused.replace((offset_nv, level_nv)) != Some((offset_nv, level_nv)) {
++                self.waiting = false;
++                lock(out).status = format!("{}; not applied: {}", self.status(), e);
++            }
++            return Ok(());
++        }
++        self.refused = None;
++        self.idle(io);
++        if offset_nv != self.offset_nv {
++            self.scope.set_offset(io, &self.dac, self.gain, &s)?;
++            self.ground = ff::ground(offset_nv, ff::SCALE_NV);
++        } else {
++            self.scope.set_level(io, self.gain, &s)?;
++        }
++        (self.offset_nv, self.level_nv) = (offset_nv, level_nv);
++        self.waiting = false;
++        lock(out).status = self.status();
++        Ok(())
++    }
++
+     /// The stop sequence, once, when a capture or its playback was started since the last.
+     fn idle(&mut self, io: &mut impl ff::Io) {
+         if std::mem::take(&mut self.busy) {
+@@ -100,8 +192,8 @@ impl Own {
+         }
+     }
+ 
+-    /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep the screen asks for,
+-    /// a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then every
++    /// One pass: nothing armed while held (the board stopped once on entering it); else the sweep, offset and level the
++    /// screen asks for, a capture (one frame from frame 0 for a SINGLE, else `run_frames` from the bank's base), then every
+     /// `POLL_WAIT_US` the FPGA's zone (`watch`), what the screen asks (another request stops the capture and arms
+     /// anew), AUTO's limit and the gate, until frames are readable; the read and the frames handed to the screen with
+     /// the screen's stamp of the arm; after a SINGLE's frame the stop. Err stops the thread.
+@@ -112,11 +204,12 @@ impl Own {
+         watch: &mut impl FnMut() -> Result<(), String>,
+     ) -> Result<Pass, String> {
+         watch()?;
+-        let now = asked(out);
++        let Some(now) = asked(out) else { return Ok(Pass::Held) };
+         if now.hold {
+             self.idle(io);
+             let mut g = lock(out);
+             g.final_ack = g.final_req;
++            g.want = None;
+             self.single_done = false;
+             return Ok(Pass::Held);
+         }
+@@ -129,6 +222,9 @@ impl Own {
+             self.scope.sweep(io, sweep);
+             self.sweep = sweep;
+         }
++        if let Some(v) = now.vertical {
++            self.follow(io, out, v)?;
++        }
+         let v = self.view;
+         let (base, frames) = match (now.single, self.bank) {
+             (true, _) => (0, 1),
+@@ -141,7 +237,7 @@ impl Own {
+         let t0 = io.now_us();
+         let n = loop {
+             watch()?;
+-            if asked(out) != now {
++            if asked(out) != Some(now) {
+                 self.idle(io);
+                 return Ok(Pass::Rearm);
+             }
+@@ -157,12 +253,12 @@ impl Own {
+             }
+             if sweep == Sweep::Normal && !self.waiting {
+                 self.waiting = true;
+-                lock(out).status = format!("{}; waiting for the trigger (NORMAL)", STATUS);
++                lock(out).status = format!("{}; waiting for the trigger (NORMAL)", self.status());
+             }
+             io.sleep_us(ff::POLL_WAIT_US);
+         };
+         if std::mem::take(&mut self.waiting) {
+-            lock(out).status = STATUS.into();
++            lock(out).status = self.status();
+         }
+         let got = self.scope.read(io, base, n, v.points)?;
+         for f in &got {
+@@ -251,11 +347,26 @@ pub(super) fn spawn() -> crate::board::HwShared {
+     out
+ }
+ 
+-/// The board's access for the loop: the register window, a monotonic clock, the card-to-host stream (one read per
+-/// capture, as the start reads it). It writes no front end and sets no gear line at the first target.
++/// The board's access for the loop: the register window, a monotonic clock, the front ends' bus for CH4's offset DAC
++/// alone (`screen_afe`), the card-to-host stream (one read per capture, as the start reads it). It sets no gear line at
++/// the first target.
+ struct OwnIo {
+     bar: oos_hal::mho::bus::Bar1,
+     t0: std::time::Instant,
++    afe: oos_hal::mho::afe_init::GpioBus,
++}
++
++/// The front-end writes the screen makes at the first target: CH4's offset DAC, nothing else.
++fn screen_afe(chip: usize, reg: u8) -> Result<(), String> {
++    if (chip, reg) == (ff::CHANNEL, ff::OFFSET_DAC) {
++        Ok(())
++    } else {
++        Err(format!(
++            "the screen writes CH4's offset DAC alone at the first target, not register {:#04x} of CH{}",
++            reg,
++            chip + 1
++        ))
++    }
+ }
+ 
+ impl oos_hal::mho::bus::Bus for OwnIo {
+@@ -277,8 +388,9 @@ impl oos_hal::mho::adc_start::Io for OwnIo {
+ }
+ 
+ impl ff::Io for OwnIo {
+-    fn afe_write(&mut self, _: usize, _: u8, _: u16) -> Result<(), String> {
+-        Err("the screen writes no front end at the first target".into())
++    fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
++        screen_afe(chip, reg)?;
++        oos_hal::mho::afe_init::Bus::write(&mut self.afe, chip, reg, value)
+     }
+     fn gear(&mut self, _: usize, _: u8) -> Result<(), String> {
+         Err("the screen sets no gear line at the first target".into())
+@@ -291,7 +403,8 @@ impl ff::Io for OwnIo {
+ }
+ 
+ /// The thread: the lock, the hand-over (`handover::take`: this boot, the last start's serial, not taken before), the
+-/// register window, then the loop until a failure. Every failure after the lock is taken ends with the supplies off
++/// register window and the front ends' bus, the start's offset and level for the screen (`START`), then the loop until
++/// a failure. Every failure after the lock is taken ends with the supplies off
+ /// (`fail`): an oos-ui started again after a crash finds the hand-over taken and so switches them off too.
+ fn run(out: &HwShared) {
+     use oos_hal::mho::acq;
+@@ -314,13 +427,18 @@ fn run(out: &HwShared) {
+         Ok(b) => b,
+         Err(e) => return fail(none, out, &format!("{}: {}", acq::BAR_DEVICE, e), result, supplies_off),
+     };
+-    let mut io = OwnIo { bar, t0: std::time::Instant::now() };
++    let afe = match oos_hal::mho::afe_init::GpioBus::open() {
++        Ok(a) => a,
++        Err(e) => return fail(none, out, &format!("the front ends' bus: {}", e), result, supplies_off),
++    };
++    let mut io = OwnIo { bar, t0: std::time::Instant::now(), afe };
+     let mut own = match Own::new(&state) {
+         Ok(o) => o,
+         Err(e) => return fail(none, out, &e, result, supplies_off),
+     };
++    *lock(&START) = Some((own.offset_nv, own.level_nv));
+     ACTIVE.store(true, Ordering::Relaxed);
+-    status(STATUS.into());
++    status(own.status());
+     let mut watch = zone_watch();
+     loop {
+         match own.pass(&mut io, out, &mut watch) {
+@@ -356,6 +474,7 @@ mod tests {
+         short: usize,
+         now: u64,
+         reads: Vec<usize>,
++        afe: Vec<(usize, u8, u16)>,
+     }
+ 
+     impl Bus for Board {
+@@ -397,8 +516,11 @@ mod tests {
+     }
+ 
+     impl ff::Io for Board {
+-        fn afe_write(&mut self, _: usize, _: u8, _: u16) -> Result<(), String> {
+-            panic!("no front-end write")
++        fn afe_write(&mut self, chip: usize, reg: u8, value: u16) -> Result<(), String> {
++            screen_afe(chip, reg)?;
++            self.afe.push((chip, reg, value));
++            self.log.push(('a', reg as u32, value as u32));
++            Ok(())
+         }
+         fn gear(&mut self, _: usize, _: u8) -> Result<(), String> {
+             panic!("no gear")
+@@ -426,9 +548,26 @@ mod tests {
+             single,
+             holdoff: 0.0,
+             delay: 0.0,
++            own_seeded: false,
+         }
+     }
+ 
++    /// `want` with CH4 on at `offset` and the trigger at `level` (volts), the screen holding the start's (seeded).
++    fn want_at(auto: bool, offset: f64, level: f64) -> super::super::Want {
++        let mut w = want(auto, false);
++        w.chans = vec![super::super::Chan {
++            ch: 4,
++            scale: 0.05,
++            probe: 1.0,
++            vertical: oos_hal::mho::vertical::Vertical { offset, ac: false, bw_mhz: 0 },
++            gnd: false,
++            fifty: false,
++        }];
++        w.trig.level = level;
++        w.own_seeded = true;
++        w
++    }
++
+     fn shared(w: super::super::Want) -> HwShared {
+         let out: HwShared = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
+         lock(&out).want = Some(w);
+@@ -441,6 +580,11 @@ mod tests {
+             scope,
+             view: ff::view().unwrap(),
+             sweep: Sweep::Auto,
++            offset_nv: 0,
++            level_nv: 0,
++            dac: ff::OffsetDac { key: ff::SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0 },
++            gain: 1.0,
++            refused: None,
+             bank: 0,
+             seq: 0,
+             single_done: false,
+@@ -489,6 +633,95 @@ mod tests {
+         assert!(f.basic[3].valid);
+     }
+ 
++    // Break it catches: the screen's offset or level not on the board before the next capture, written with another
++    // code or words than the start composes for them, in another order (the DAC in its bracket, then the pairs), again
++    // when unchanged, a level change writing the DAC, the volts not following the offset.
++    #[test]
++    fn the_screens_offset_and_level_go_to_the_board_before_the_next_capture() {
++        let out = shared(want_at(true, -0.15, 0.15));
++        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
++        let mut o = own();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        let s = ff::Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let (a, bb) = ff::levels(&s, 1.0);
++        let dac = o.dac.code(s.offset_nv);
++        assert_eq!(dac, 32_768 + 2457, "0.15 V over 2^-14 V a count, truncated");
++        let first: Vec<(char, u32, u32)> = b.log[..5].to_vec();
++        assert_eq!(
++            first,
++            [('w', 0x1000, 0x100), ('a', 0x28, dac as u32), ('w', 0x1000, 0), ('w', 0x20c0, a), ('w', 0x20c4, bb)]
++        );
++        let arm = b.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4014).unwrap();
++        assert!(arm > 5, "applied before the capture");
++        assert_eq!(b.afe, [(ff::CHANNEL, 0x28, dac)]);
++        // the volts with the new ground: the first code 32768 is 0.15 V above the ground 32768 - 22500
++        let f = lock(&out).frame.clone();
++        assert!((f.ch[3][0] - 0.15).abs() < 1e-6, "{}", f.ch[3][0]);
++        assert!(lock(&out).status.contains("offset -150 mV") && lock(&out).status.contains("CH4 at 150 mV"));
++        // unchanged: nothing written again
++        let n = b.log.len();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert!(!b.log[n..].iter().any(|x| x.0 == 'a' || x.1 == 0x20c0 || x.1 == 0x1000 && x.2 == 0x100));
++        // the level alone, after the stop of the last read's playback: its two pairs, no DAC
++        lock(&out).want = Some(want_at(true, -0.15, 0.1));
++        let n = b.log.len();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        let (a, bb) = ff::levels(&ff::Settings { level_nv: 100_000_000, ..s }, 1.0);
++        let at = n + b.log[n..].iter().position(|x| x.1 == 0x20c0).unwrap();
++        assert_eq!(b.log[at..at + 2], [('w', 0x20c0, a), ('w', 0x20c4, bb)]);
++        let stop = &b.log[n..at];
++        let last = stop.iter().rev().find(|x| x.0 == 'w').map(|x| x.1);
++        assert!(stop.iter().any(|x| x.1 == 0x4080) && last == Some(0x4004), "stopped first");
++        assert!(!b.log[n..].iter().any(|x| x.0 == 'a'));
++        assert_eq!(b.afe.len(), 1);
++    }
++
++    // Break it catches: the screen's values taken before it holds the start's (the board moved to the screen's
++    // default for a pass), a setting outside the limits written, its refusal not said or said at every pass, the
++    // last good setting lost, a front-end write the screen does not make let through.
++    #[test]
++    fn the_screen_is_followed_only_within_the_limits_and_once_it_holds_the_starts_setting() {
++        let mut early = want_at(true, -0.15, 0.15);
++        early.own_seeded = false;
++        let out = shared(early);
++        let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
++        let mut o = own();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty(), "not seeded: the start's setting stays");
++        lock(&out).want = Some(want_at(true, 1.5, 0.0));
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert!(b.afe.is_empty() && writes(&b, 0x20c0).is_empty());
++        assert!(lock(&out).status.contains("not applied: the offset is beyond ±1000 mV"), "{}", lock(&out).status);
++        lock(&out).status.clear();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert!(lock(&out).status.is_empty(), "said once");
++        lock(&out).want = Some(want_at(true, 0.0, 0.3));
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
++        assert!(lock(&out).status.contains("not applied: the trigger level is outside -225 to 225 mV"));
++        assert_eq!((o.offset_nv, o.level_nv), (0, 0), "the last good setting");
++        // back at the setting on the board: the refusal no longer said; a NORMAL capture's waiting note said again
++        // after the status line of a change
++        assert!(o.follow(&mut b, &out, (0, 0)).is_ok());
++        assert!(!lock(&out).status.contains("not applied"), "{}", lock(&out).status);
++        o.waiting = true;
++        o.follow(&mut b, &out, (0, 100_000_000)).unwrap();
++        assert!(!o.waiting && lock(&out).status == o.status());
++        assert!(screen_afe(ff::CHANNEL, 0x28).is_ok());
++        assert!(screen_afe(ff::CHANNEL, 0x2e).unwrap_err().contains("register 0x2e of CH4"));
++        assert!(screen_afe(0, 0x28).unwrap_err().contains("of CH1"));
++        // the screen starts from the start's setting, once
++        let start = Mutex::new(Some((-150_000_000, 150_000_000)));
++        let mut m = Model::default();
++        assert!(seed(&start, &mut m));
++        assert_eq!((m.ch[3].offset, m.trig_level), (-0.15, 0.15));
++        assert_eq!(
++            (super::super::screen_nv(m.ch[3].offset as f64), super::super::screen_nv(m.trig_level as f64)),
++            (-150_000_000, 150_000_000)
++        );
++        m.trig_level = 0.0;
++        assert!(!seed(&start, &mut m) && m.trig_level == 0.0);
++    }
++
+     // Break it catches: STOP arming or writing anything, the STOP's final request left unanswered, a SINGLE taking
+     // more than one frame or arming again before the screen stops, SINGLE in AUTO.
+     #[test]
+@@ -513,7 +746,12 @@ mod tests {
+         assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
+         lock(&out).hold = true;
+         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
++        assert!(lock(&out).want.is_none(), "STOP empties what the screen asked");
+         lock(&out).hold = false;
++        let n = b.log.len();
++        assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "released, nothing published yet");
++        assert_eq!(b.log.len(), n, "nothing armed on the settings from before STOP");
++        lock(&out).want = Some(want(false, true));
+         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
+         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
+     }

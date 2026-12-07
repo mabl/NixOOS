@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:08:38 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: use the bridge's own panel and
+ DSI host
+
+attach() takes the first panel of the whole system and DSI host number
+0, so with two DSI hosts (the RK3399 has two) a bridge can attach the
+other host's panel and set up the other host's registers.
+
+The DSI host is the "dsihost" child the bridge binds to its own node,
+and the panel is a child too: bound from the bridge's node by
+dm_scan_fdt_dev(), or by board code from the bridge (the Anbernic
+RGxx3 binds its panel that way once it has read the panel's ID). Take
+the first child of each uclass.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 26 +++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index c9ebbb10..d5cac505 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -749,6 +749,27 @@ static int dw_mipi_dsi_rockchip_set_lcdsel(struct udevice *dev)
+ 	return 0;
+ }
+ 
++/* Get the bridge's own panel or DSI host, a child of the bridge */
++static int dw_mipi_dsi_rockchip_get_child(struct udevice *dev,
++					  enum uclass_id id,
++					  struct udevice **childp)
++{
++	struct udevice *child;
++	int ret;
++
++	ret = device_find_first_child_by_uclass(dev, id, &child);
++	if (ret)
++		return ret;
++
++	ret = device_probe(child);
++	if (ret)
++		return ret;
++
++	*childp = child;
++
++	return 0;
++}
++
+ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ {
+ 	struct dw_rockchip_dsi_priv *priv = dev_get_priv(dev);
+@@ -761,7 +782,7 @@ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = uclass_first_device_err(UCLASS_PANEL, &priv->panel);
++	ret = dw_mipi_dsi_rockchip_get_child(dev, UCLASS_PANEL, &priv->panel);
+ 	if (ret) {
+ 		dev_err(dev, "panel device error %d\n", ret);
+ 		return ret;
+@@ -783,7 +804,8 @@ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ 		}
+ 	}
+ 
+-	ret = uclass_get_device(UCLASS_DSI_HOST, 0, &priv->dsi_host);
++	ret = dw_mipi_dsi_rockchip_get_child(dev, UCLASS_DSI_HOST,
++					     &priv->dsi_host);
+ 	if (ret) {
+ 		dev_err(dev, "No video dsi host detected %d\n", ret);
+ 		return ret;

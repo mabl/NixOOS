@@ -1,0 +1,162 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 18:42:27 +0100
+Subject: [PATCH] Measure: the value of the record before is the analysis whose
+ settings were checked
+
+While the scope runs with more than 262144 points in a channel's gate,
+a measurement whose record the worker has not answered yet shows the
+value of the record before, if the last finished analysis has the
+same settings (computing_like_last). The value itself was read from
+measured.ch, not from that analysis. On the scope the frame loop
+measures each record in the background (Ui::measure_in_background),
+and meas_set puts its result into measured.ch: an analysis over its
+own window (the screen's samples, meas_slice) at 10 and 90 %. So with
+other reference levels, or the gate Full record, a row and a query
+read the values of another analysis than the one whose settings were
+checked: Rise at 20 and 80 % read the 10-90 % time.
+
+The value now comes from the channel's cache entry that
+computing_like_last checks (Ui::last_finished_reading), with its
+readings for the key's idle, outside and N settings; an entry of the
+frame's statistics alone answers only the values without edges, one
+of min/max pairs not the mean-type values (before, the background
+measurement's pair flag said so for measured.ch).
+
+Tests: the_value_of_the_record_before_is_the_analysis_whose_settings_were_checked
+(Rise at 20 and 80 % of a trapezoid, the frame loop's 10/90 % analysis
+put into measured as meas_set does) fails without the change with the
+10-90 % time. ui tests for both board families. Not run on a unit.
+
+Behaviour: while a running record of more than 262144 points in a
+channel's gate is measured, the value of the record before that a row
+shows and a query answers is the one made at the set reference levels
+and over the set gate, one worker run old; on the scope it was the
+frame loop's own (10 and 90 %, the screen's samples) of the newest
+record it had measured.
+---
+ changelog.d/measure-running-levels.md  |  6 +++++
+ ui/src/ui/analysis/measure.rs          | 16 ++++++++++++
+ ui/src/ui/channel_measurement_tests.rs | 35 +++++++++++++++++++++++++-
+ ui/src/ui/tools.rs                     | 10 +++-----
+ 4 files changed, 59 insertions(+), 8 deletions(-)
+ create mode 100644 changelog.d/measure-running-levels.md
+
+diff --git a/changelog.d/measure-running-levels.md b/changelog.d/measure-running-levels.md
+new file mode 100644
+index 00000000..372fdb7a
+--- /dev/null
++++ b/changelog.d/measure-running-levels.md
+@@ -0,0 +1,6 @@
++Fixed:
++
++- While the scope runs with more than 262144 points in a channel's gate, the value a row shows and a query answers
++  until the record's own is measured is the one made at the set reference levels and over the set gate; on the scope
++  it was the frame loop's own, at 10 and 90 % over the screen, so Rise at 20 and 80 % read the 10–90 % time
++  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+diff --git a/ui/src/ui/analysis/measure.rs b/ui/src/ui/analysis/measure.rs
+index 09d51611..5cafdbb7 100644
+--- a/ui/src/ui/analysis/measure.rs
++++ b/ui/src/ui/analysis/measure.rs
+@@ -666,6 +666,22 @@ impl Ui {
+         cache.as_ref().is_some_and(|c| c.key.same_settings(pending))
+     }
+ 
++    /// Reading `kind` of the analysis whose settings `computing_like_last` checked: the channel's last finished one.
++    /// Not `measured.ch`, which the frame loop's background measurement (`meas_set`) replaces with its own of each
++    /// record, over its own window and at 10 and 90 %: a query at other reference levels or over another gate read
++    /// that one's value while the settings were checked on this one.
++    pub(in crate::ui) fn last_finished_reading(&self, channel: usize, kind: Meas) -> f64 {
++        let cache = self.azr.ch_measure[channel].borrow();
++        let Some(cache) = cache.as_ref() else { return f64::NAN };
++        if (cache.key.basic && !Self::channel_basic_kind(kind))
++            || (cache.key.pairs && crate::framestats::needs_samples(kind))
++        {
++            return f64::NAN;
++        }
++        let index = ALL_MEAS.iter().position(|&entry| entry == kind);
++        index.and_then(|i| cache.readings.get(i).copied()).unwrap_or_else(|| self.meas_of(&cache.analysis, kind))
++    }
++
+     /// The scope runs and each record of the hardware replaces the one before; not in roll and scan.
+     fn running_acquisition(&self) -> bool {
+         let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+diff --git a/ui/src/ui/channel_measurement_tests.rs b/ui/src/ui/channel_measurement_tests.rs
+index 68f45930..38927424 100644
+--- a/ui/src/ui/channel_measurement_tests.rs
++++ b/ui/src/ui/channel_measurement_tests.rs
+@@ -345,8 +345,13 @@ fn bench(full: bool) -> Ui {
+ /// The next record of `bench`: a square of `half` samples high and low on each channel that is on. `measure`: measured at once, as on the host;
+ /// the unit's frame loop measures records in the background and does not measure the shown one again on this side.
+ fn next_square(u: &mut Ui, half: usize, measure: bool) {
++    next_record_of(u, |k| if k % (2 * half) < half { -0.25 } else { 0.25 }, measure);
++}
++
++/// The next record of `bench`, its samples `value(k)` on each channel that is on.
++fn next_record_of(u: &mut Ui, value: impl Fn(usize) -> f32, measure: bool) {
+     let seq = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map_or(1, |r| r.frame.seq + 1);
+-    let values: Vec<f32> = (0..BENCH_POINTS).map(|k| if k % (2 * half) < half { -0.25 } else { 0.25 }).collect();
++    let values: Vec<f32> = (0..BENCH_POINTS).map(value).collect();
+     let ch: [Vec<f32>; NCH] = std::array::from_fn(|c| if u.m.ch[c].on { values.clone() } else { Vec::new() });
+     let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&ch[c]));
+     let frame = crate::board::Frame { seq, dt: 2e-9, pre: BENCH_POINTS / 2, ch, basic, ..Default::default() };
+@@ -531,6 +536,34 @@ fn a_reference_is_measured_while_a_queried_channel_runs() {
+     assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{}", query_freq(&u));
+ }
+ 
++/// The value that stands in is the analysis whose settings were checked (`computing_like_last`), not the frame loop's
++/// own measurement of the shown record, which `Ui::meas_set` puts into `measured` at 10 and 90 %: Rise at 20 and 80 %
++/// of a trapezoid whose edges take 1000 samples (2 us) reads 1.2 us, not the 1.6 us between 10 and 90 %.
++#[test]
++fn the_value_of_the_record_before_is_the_analysis_whose_settings_were_checked() {
++    let mut u = bench(true);
++    u.m.meas.clear();
++    (u.m.meas_lpct, u.m.meas_hpct) = (0.2, 0.8);
++    let trapezoid = |k: usize| match k % 500_000 {
++        p @ 0..1000 => -0.25 + p as f32 / 2000.0,
++        1000..250_000 => 0.25,
++        p @ 250_000..251_000 => 0.25 - (p - 250_000) as f32 / 2000.0,
++        _ => -0.25,
++    };
++    let rise = |u: &Ui| u.fact_meas(Meas::Rise, WaveId::Ch(0));
++    next_record_of(&mut u, trapezoid, false);
++    assert!(rise(&u).is_nan());
++    next_record_of(&mut u, trapezoid, false);
++    settle(&mut u);
++    assert!((rise(&u) - 1.2e-6).abs() < 5e-9, "{}", rise(&u));
++    // the frame loop's measurement of the shown record arrives
++    let shown = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| Arc::clone(&r.frame)).unwrap();
++    let theirs = analyze_samples(&shown.ch[0], shown.dt, 0.4 * u.m.ch[0].volts_per_div() as f64, 0.1, 0.9, false);
++    assert!((theirs.rise_time - 1.6e-6).abs() < 5e-9, "{}", theirs.rise_time);
++    u.measured.ch[0] = Arc::new(theirs);
++    assert!((rise(&u) - 1.2e-6).abs() < 5e-9, "{}", rise(&u));
++}
++
+ /// A record that reached the end of its range (`Frame::range`) leaves out what the clipping spoils, as the stock does
+ /// (`oos_dsp::measure::Clip::spoils`); one that stays inside, or has no range (demo), keeps every value.
+ #[test]
+diff --git a/ui/src/ui/tools.rs b/ui/src/ui/tools.rs
+index 61f3f33d..158a17a6 100644
+--- a/ui/src/ui/tools.rs
++++ b/ui/src/ui/tools.rs
+@@ -184,17 +184,13 @@ impl Ui {
+     }
+ 
+     /// While a large record of channel `c` is measured in the background with the settings of the last one: the value
+-    /// of that one (`measure_channel_sources` keeps it), so a deep record measured raw once a second does not show "not
+-    /// available" for the time the worker takes (unit 2026-11-15). NaN when nothing is computing or the settings
+-    /// changed (`computing_like_last`).
++    /// of that one, so a deep record measured raw once a second does not show "not available" for the time the worker
++    /// takes (unit 2026-11-15). NaN when nothing is computing or the settings changed (`computing_like_last`).
+     fn meas_while_computing(&self, c: usize, k: Meas) -> f64 {
+         if !self.m.ch[c].on || !self.computing_like_last(c) || matches!(k, Meas::TVmax | Meas::TVmin) {
+             return f64::NAN;
+         }
+-        if self.meas_bg.env[c] && crate::framestats::needs_samples(k) {
+-            return f64::NAN;
+-        }
+-        self.meas_of(&self.measured.ch[c], k)
++        self.last_finished_reading(c, k)
+     }
+ 
+     /// Measurement `k` of a channel or a reference. A channel that is off, or a ref with no samples, is NaN, and so is

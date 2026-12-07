@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 07:32:17 +0100
+Subject: [PATCH] rockchip: share the boot-source decoder between the bootrom
+ helper and SPL
+
+read_brom_bootsource_id() lives in spl.c, so only SPL can ask which device
+the boot ROM loaded the running code from. The bootrom helper, which runs in
+TPL as well as SPL, is about to need the answer.
+
+Move the weak default into bootsource.c, built for TPL and SPL on the SoCs
+that select the new ROCKCHIP_BROM_BOOTSOURCE: every SoC whose ROM leaves the
+identifier at BROM_BOOTSOURCE_ID_ADDR (CFG_IRAM_BASE + 0x10), and the RK3576
+with its own decoder. The RK3036 defines no SRAM base and selects nothing;
+there, and on any other SoC without the capability, the header's inline
+reports BROM_BOOTSOURCE_UNKNOWN and reads no register.
+
+The decoder is now called from save_boot_params(), before relocation, on the
+ROM's stack: drop the log_debug() of an unknown identifier from the weak and
+the RK3576 decoder, and report it where SPL first uses the value, in
+board_boot_order().
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/include/asm/arch-rockchip/bootrom.h | 19 ++++++++++++++
+ arch/arm/mach-rockchip/Kconfig               | 26 ++++++++++++++++++++
+ arch/arm/mach-rockchip/Makefile              |  2 ++
+ arch/arm/mach-rockchip/bootsource.c          | 26 ++++++++++++++++++++
+ arch/arm/mach-rockchip/rk3576/rk3576.c       |  2 --
+ arch/arm/mach-rockchip/spl-boot-order.c      |  8 ++++--
+ arch/arm/mach-rockchip/spl.c                 | 15 -----------
+ 7 files changed, 79 insertions(+), 19 deletions(-)
+ create mode 100644 arch/arm/mach-rockchip/bootsource.c
+
+diff --git a/arch/arm/include/asm/arch-rockchip/bootrom.h b/arch/arm/include/asm/arch-rockchip/bootrom.h
+index f9ecb685..fdd9e152 100644
+--- a/arch/arm/include/asm/arch-rockchip/bootrom.h
++++ b/arch/arm/include/asm/arch-rockchip/bootrom.h
+@@ -7,6 +7,7 @@
+ #ifndef _ASM_ARCH_BOOTROM_H
+ #define _ASM_ARCH_BOOTROM_H
+ 
++#include <linux/kconfig.h>
+ #include <linux/types.h>
+ 
+ /*
+@@ -65,6 +66,24 @@ extern const char * const boot_devices[BROM_LAST_BOOTSOURCE + 1];
+  */
+ #define BROM_BOOTSOURCE_ID_ADDR   (CFG_IRAM_BASE + 0x10)
+ 
++/**
++ * read_brom_bootsource_id() - the device the boot ROM loaded this code from
++ *
++ * Runs before relocation and from save_boot_params(), on the ROM's stack:
++ * it needs neither U-Boot's stack, BSS, global data nor console. A SoC
++ * without ROCKCHIP_BROM_BOOTSOURCE reads nothing and reports
++ * BROM_BOOTSOURCE_UNKNOWN.
++ *
++ * Return: a BROM_BOOTSOURCE_* value, or the ROM's raw identifier when it is
++ *         none of them (above BROM_LAST_BOOTSOURCE; the caller may report it)
++ */
++#if IS_ENABLED(CONFIG_ROCKCHIP_BROM_BOOTSOURCE)
+ u32 read_brom_bootsource_id(void);
++#else
++static inline u32 read_brom_bootsource_id(void)
++{
++	return BROM_BOOTSOURCE_UNKNOWN;
++}
++#endif
+ 
+ #endif
+diff --git a/arch/arm/mach-rockchip/Kconfig b/arch/arm/mach-rockchip/Kconfig
+index 1a2e7847..b411e4d6 100644
+--- a/arch/arm/mach-rockchip/Kconfig
++++ b/arch/arm/mach-rockchip/Kconfig
+@@ -2,6 +2,7 @@ if ARCH_ROCKCHIP
+ 
+ config ROCKCHIP_PX30
+ 	bool "Support Rockchip PX30"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	imply OF_UPSTREAM
+ 	select SUPPORT_SPL
+@@ -41,6 +42,7 @@ config ROCKCHIP_RK3036
+ 
+ config ROCKCHIP_RK3066
+ 	bool "Support Rockchip RK3066"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select SPL_BOARD_INIT if SPL
+ 	select SUPPORT_SPL
+@@ -64,6 +66,7 @@ config ROCKCHIP_RK3066
+ 
+ config ROCKCHIP_RK3128
+ 	bool "Support Rockchip RK3128"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	imply OF_UPSTREAM
+ 	imply ROCKCHIP_COMMON_BOARD
+@@ -75,6 +78,7 @@ config ROCKCHIP_RK3128
+ 
+ config ROCKCHIP_RK3188
+ 	bool "Support Rockchip RK3188"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -98,6 +102,7 @@ config ROCKCHIP_RK3188
+ 
+ config ROCKCHIP_RK322X
+ 	bool "Support Rockchip RK3228/RK3229"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select SUPPORT_SPL
+ 	select SUPPORT_TPL
+@@ -126,6 +131,7 @@ config ROCKCHIP_RK322X
+ 
+ config ROCKCHIP_RK3288
+ 	bool "Support Rockchip RK3288"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select OF_SYSTEM_SETUP
+ 	select SKIP_LOWLEVEL_INIT_ONLY
+@@ -161,6 +167,7 @@ config ROCKCHIP_RK3288
+ 
+ config ROCKCHIP_RK3308
+ 	bool "Support Rockchip RK3308"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SUPPORT_TPL
+@@ -197,6 +204,7 @@ config ROCKCHIP_RK3308
+ 
+ config ROCKCHIP_RK3328
+ 	bool "Support Rockchip RK3328"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -229,6 +237,7 @@ config ROCKCHIP_RK3328
+ 
+ config ROCKCHIP_RK3368
+ 	bool "Support Rockchip RK3368"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SUPPORT_TPL
+@@ -252,6 +261,7 @@ config ROCKCHIP_RK3368
+ 
+ config ROCKCHIP_RK3399
+ 	bool "Support Rockchip RK3399"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SUPPORT_TPL
+@@ -321,6 +331,7 @@ config ROCKCHIP_RK3399
+ 
+ config ROCKCHIP_RK3506
+ 	bool "Support Rockchip RK3506"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -364,6 +375,7 @@ config ROCKCHIP_RK3506
+ 
+ config ROCKCHIP_RK3528
+ 	bool "Support Rockchip RK3528"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -414,6 +426,7 @@ config ROCKCHIP_RK3528
+ 
+ config ROCKCHIP_RK3568
+ 	bool "Support Rockchip RK3568"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -448,6 +461,7 @@ config ROCKCHIP_RK3568
+ 
+ config ROCKCHIP_RK3576
+ 	bool "Support Rockchip RK3576"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -498,6 +512,7 @@ config ROCKCHIP_RK3576
+ 
+ config ROCKCHIP_RK3588
+ 	bool "Support Rockchip RK3588"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select ARM64
+ 	select SUPPORT_SPL
+ 	select SPL
+@@ -534,6 +549,7 @@ config ROCKCHIP_RK3588
+ 
+ config ROCKCHIP_RV1108
+ 	bool "Support Rockchip RV1108"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	imply ROCKCHIP_COMMON_BOARD
+ 	imply OF_UPSTREAM
+@@ -543,6 +559,7 @@ config ROCKCHIP_RV1108
+ 
+ config ROCKCHIP_RV1126
+ 	bool "Support Rockchip RV1126"
++	select ROCKCHIP_BROM_BOOTSOURCE
+ 	select CPU_V7A
+ 	select SKIP_LOWLEVEL_INIT_ONLY
+ 	select TPL
+@@ -688,6 +705,15 @@ config ROCKCHIP_SPL_RESERVE_IRAM
+ config ROCKCHIP_BROM_HELPER
+ 	bool
+ 
++config ROCKCHIP_BROM_BOOTSOURCE
++	bool
++	help
++	  The SoC's boot ROM leaves the identifier of the device it loaded the
++	  first stage from in SRAM, at BROM_BOOTSOURCE_ID_ADDR, or the SoC
++	  decodes it in a read_brom_bootsource_id() of its own. Selected by the
++	  SoCs that do; without it read_brom_bootsource_id() reports
++	  BROM_BOOTSOURCE_UNKNOWN and reads nothing.
++
+ config SPL_ROCKCHIP_EARLYRETURN_TO_BROM
+ 	bool "SPL requires early-return (for RK3188-style BROM) to BROM"
+ 	depends on SPL && ENABLE_ARM_SOC_BOOT0_HOOK
+diff --git a/arch/arm/mach-rockchip/Makefile b/arch/arm/mach-rockchip/Makefile
+index d3bc0689..6d912b92 100644
+--- a/arch/arm/mach-rockchip/Makefile
++++ b/arch/arm/mach-rockchip/Makefile
+@@ -8,8 +8,10 @@
+ # inaccessible/protected memory (and the bootrom-helper assumes that
+ # the stack-pointer is valid before switching to the U-Boot stack).
+ obj-spl-$(CONFIG_ROCKCHIP_BROM_HELPER) += bootrom.o
++obj-spl-$(CONFIG_ROCKCHIP_BROM_BOOTSOURCE) += bootsource.o
+ obj-spl-$(CONFIG_SPL_ROCKCHIP_COMMON_BOARD) += spl.o spl-boot-order.o spl_common.o
+ obj-tpl-$(CONFIG_ROCKCHIP_BROM_HELPER) += bootrom.o
++obj-tpl-$(CONFIG_ROCKCHIP_BROM_BOOTSOURCE) += bootsource.o
+ obj-tpl-$(CONFIG_TPL_ROCKCHIP_COMMON_BOARD) += tpl.o spl_common.o
+ obj-tpl-$(CONFIG_ROCKCHIP_PX30) += px30-board-tpl.o spl_common.o
+ 
+diff --git a/arch/arm/mach-rockchip/bootsource.c b/arch/arm/mach-rockchip/bootsource.c
+new file mode 100644
+index 00000000..5703ad97
+--- /dev/null
++++ b/arch/arm/mach-rockchip/bootsource.c
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * (C) Copyright 2019 Rockchip Electronics Co., Ltd
++ */
++
++#include <config.h>
++#include <asm/arch-rockchip/bootrom.h>
++#include <asm/io.h>
++
++/*
++ * The boot ROM leaves the identifier of the device it loaded this code from in
++ * SRAM. This runs before relocation and from save_boot_params(), on the ROM's
++ * stack: it must not need U-Boot's own stack, BSS, global data or console.
++ */
++__weak u32 read_brom_bootsource_id(void)
++{
++	u32 bootsource_id = readl(BROM_BOOTSOURCE_ID_ADDR);
++
++	/* Re-map the raw value read from reg to an existing BROM_BOOTSOURCE
++	 * enum value to avoid having to create a larger boot_devices table.
++	 */
++	if (bootsource_id == 0x81)
++		return BROM_BOOTSOURCE_USB;
++
++	return bootsource_id;
++}
+diff --git a/arch/arm/mach-rockchip/rk3576/rk3576.c b/arch/arm/mach-rockchip/rk3576/rk3576.c
+index 76119cdb..74d6e518 100644
+--- a/arch/arm/mach-rockchip/rk3576/rk3576.c
++++ b/arch/arm/mach-rockchip/rk3576/rk3576.c
+@@ -113,8 +113,6 @@ u32 read_brom_bootsource_id(void)
+ 		return BROM_BOOTSOURCE_FSPI1_M1;
+ 	else if (bootsource_id == 0x81)
+ 		return BROM_BOOTSOURCE_USB;
+-	else if (bootsource_id > BROM_LAST_BOOTSOURCE)
+-		log_debug("Unknown bootsource %x\n", bootsource_id);
+ 
+ 	return bootsource_id;
+ }
+diff --git a/arch/arm/mach-rockchip/spl-boot-order.c b/arch/arm/mach-rockchip/spl-boot-order.c
+index d2dd5e10..6f25d2ee 100644
+--- a/arch/arm/mach-rockchip/spl-boot-order.c
++++ b/arch/arm/mach-rockchip/spl-boot-order.c
+@@ -102,11 +102,15 @@ __weak const char *board_spl_was_booted_from(void)
+ 
+ void board_boot_order(u32 *spl_boot_list)
+ {
++	u32 bootsource_id = read_brom_bootsource_id();
+ 	int idx = 0;
+ 
++	if (bootsource_id > BROM_LAST_BOOTSOURCE)
++		log_debug("Unknown bootsource %x\n", bootsource_id);
++
+ 	/* Add RAM boot for maskrom mode boot over USB */
+-	if (BROM_BOOTSOURCE_ID_ADDR && CONFIG_IS_ENABLED(RAM_DEVICE) &&
+-	    read_brom_bootsource_id() == BROM_BOOTSOURCE_USB) {
++	if (CONFIG_IS_ENABLED(RAM_DEVICE) &&
++	    bootsource_id == BROM_BOOTSOURCE_USB) {
+ 		spl_boot_list[idx++] = BOOT_DEVICE_RAM;
+ 	}
+ 
+diff --git a/arch/arm/mach-rockchip/spl.c b/arch/arm/mach-rockchip/spl.c
+index e989c148..ae69aaf2 100644
+--- a/arch/arm/mach-rockchip/spl.c
++++ b/arch/arm/mach-rockchip/spl.c
+@@ -33,21 +33,6 @@ int board_return_to_bootrom(struct spl_image_info *spl_image,
+ __weak const char * const boot_devices[BROM_LAST_BOOTSOURCE + 1] = {
+ };
+ 
+-__weak u32 read_brom_bootsource_id(void)
+-{
+-	u32 bootsource_id = readl(BROM_BOOTSOURCE_ID_ADDR);
+-
+-	/* Re-map the raw value read from reg to an existing BROM_BOOTSOURCE
+-	 * enum value to avoid having to create a larger boot_devices table.
+-	 */
+-	if (bootsource_id == 0x81)
+-		return BROM_BOOTSOURCE_USB;
+-	else if (bootsource_id > BROM_LAST_BOOTSOURCE)
+-		log_debug("Unknown bootsource %x\n", bootsource_id);
+-
+-	return bootsource_id;
+-}
+-
+ const char *board_spl_was_booted_from(void)
+ {
+ 	static u32 brom_bootsource_id_cache = BROM_BOOTSOURCE_UNKNOWN;

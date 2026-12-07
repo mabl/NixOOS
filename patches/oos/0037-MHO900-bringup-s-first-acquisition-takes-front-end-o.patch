@@ -1,0 +1,678 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 19:07:48 +0100
+Subject: [PATCH] MHO900: bringup's first acquisition takes front-end overrides
+ from a file, for A/B on the bench
+
+The front ends' image carries fields at the stock value without a
+known meaning (gap G-ACQ-2). What one of them does shows in an A/B on
+the measured signal: 0 or another value against the stock one, laid
+over CH4's range application, one run each, without a new build (the
+way the filter triplet's third code was found to select the input's
+filter path). The values tried stay on the bench, never in the tree, as with
+`--clock-table FILE` for the clock chip.
+
+`oos-fpgad bringup --until first-frame --afe-words FILE` reads FILE
+before anything is switched on (first_frame::parse_overrides): one entry
+a line, `pre|post REG MASK VALUE [CHIP]` (hexadecimal; CHIP 0 to 3,
+CH4 by default, a whole word on another chip; registers 6, 7 and 0x20
+to 0x37) or `gear N` (a code of the high-impedance gear table). No
+entry may touch the efuse read's fields (0x2a bit 9 and bits 2:0, 0x2b
+bit 12, bits 9:8 and 6:0; first_frame::EFUSE_FIELDS), nor 0x2a or 0x2b
+of another chip, whose whole word would replace that chip's selects; a
+bad line stops the run before anything is switched on, named by its
+number and reason only. first_frame::afe_ch4_with lays `pre` into CH4's
+shadows and writes it before the application's first write (so every
+word on the wire is composed from the shadow at its place, and the
+range's read-modify-writes keep it outside their own fields), writes
+another chip's word there too, replaces the gear code, and writes `post`
+in a bracket of its own after the application. Every override then
+passes check_before with OOS's own writes: no efuse read or fuse type
+selected, no register outside the image, 0x2e never without a filter
+path. Without the option the sequence is unchanged.
+
+The step prints the overrides' counts, CH4's shadows after the
+application with --values, and with overrides each frame's code
+extremes, mean and standard deviation (a cut input reads a constant).
+Tests: the file's lines are checked one by one with no words in the
+messages, the efuse read's fields refused in both phases and on another
+chip, the overrides land where the file puts them with every wire word
+composed from the shadow at its place, overrides without a filter path
+refused before any write, a run without overrides equals afe_ch4, the
+option needs --until first-frame and a bad or missing file stops the
+run.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --until first-frame` takes
+`--afe-words FILE`; without it nothing changes. The DHO800/DHO900 are
+unchanged.
+---
+ changelog.d/mho-afe-words.md      |   4 +
+ docs/mho.md                       |   8 +-
+ docs/protocols/mho-acquisition.md |   9 +-
+ fpgad/src/mho/bringup.rs          |  71 ++++++++-
+ fpgad/src/mho/mod.rs              |  11 +-
+ hal/src/mho/first_frame.rs        | 243 ++++++++++++++++++++++++++++--
+ 6 files changed, 321 insertions(+), 25 deletions(-)
+ create mode 100644 changelog.d/mho-afe-words.md
+
+diff --git a/changelog.d/mho-afe-words.md b/changelog.d/mho-afe-words.md
+new file mode 100644
+index 00000000..bb17ec9b
+--- /dev/null
++++ b/changelog.d/mho-afe-words.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900 bring-up: `--afe-words FILE` lays front-end words over CH4's range application in `--until first-frame`, for
++  A/B comparisons of single fields on the bench; every override passes the same safety checks ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 387e698b..ff9b4815 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -215,7 +215,13 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ `census` go beyond the stock start and run only when named, `afe` runs only as `--until afe`, which leaves `adc` out, or
+ with `--until adc-start`, which runs `afe`, `adc` and `adc-start`; `--census-twice` only with `--until census`,
+ `--values` only with `--until afe`, `adc-start` or `first-frame`; `--offset-mv`, `--level-mv`, `--auto-sweep` and
+-`--frames` only with `--until first-frame`; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
++`--frames` only with `--until first-frame`; `--afe-words FILE` only with `--until first-frame`: front-end words
++laid over CH4's range application for a bench A/B, read and checked before anything is switched on (one entry a line,
++`pre|post REG MASK VALUE [CHIP]`, hexadecimal, CHIP 0 to 3 with CH4 the default and a whole word on another chip,
++registers 6, 7 and 0x20 to 0x37, never the efuse read's fields of 0x2a and 0x2b nor those registers of another chip;
++or `gear N`; `pre` is written before the application, `post` in a bracket after it; every override passes the same
++checks as OOS's own writes), printed as counts, CH4's shadows after the
++application with `--values`, and each frame's code extremes, mean and spread; `--repeat N`, 1 to 50, only with `--until adc-start`: after the
+ start N restarts, each the `cycle` step's supply cycle, `afe`, `adc` and `adc-start` again, then the starts compared
+ (SYNC codes, taps, selections, narrowest runs at the applied taps, QADC's time) and the line `S4 criteria: ...` naming
+ each criterion of the stage met or unmet, with exit code 1 when one is unmet, and the margin (the narrowest run at
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 59ba5d0c..e5cc420e 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -415,9 +415,12 @@ its owner sets, and no front-end write may select an efuse read or a fuse type (
+ `oos-fpgad bringup --hw-code 3 --until first-frame` runs it after `adc-start` (docs/mho.md), saves the raw frames to
+ a new folder `/tmp/oos-mho-frames-<seconds>-<pid>` (readable by root alone; `single.bin`, `run.bin`), then runs the stop
+ sequence after the last read, and prints each frame's length, extremes, mean,
+-levels, frequency and duty cycle. **Verified on the unit** (an MHO984, hardware code 3, warm): the Single at
+-1000.00 Hz, 10 of 10 Run frames consistent, levels 0.0004 V and 0.3113 V at CH4's input with the offset at -150 mV,
+-with 0x4020 written 0 (its stock word 0x6000 has not run on a unit).
++levels, frequency and duty cycle. `--afe-words FILE` lays front-end words over the application for a bench A/B of
++single fields (docs/mho.md); the overrides pass the same checks before any write, including that 0x2e keeps a filter
++path. **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides): the Single at 1000.00 Hz, 10 of
++10 Run frames consistent, levels 0.0004 V and 0.3113 V at CH4's input with the offset at -150 mV, with 0x4020
++written 0 (its stock word 0x6000 has not run on a unit). `--afe-words` has not run as committed (the A/B that found
++the filter path used a scratch build of it).
+ 
+ ## 2. Register window and read-out stream
+ 
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index fcaa87fa..7ae0d26d 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -69,6 +69,7 @@ struct Opts<'a> {
+     twice: bool,
+     values: bool,
+     settings: Option<(ff::Settings, usize)>,
++    overrides: ff::Overrides,
+     repeat: usize,
+ }
+ 
+@@ -91,6 +92,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
+         return Err(fail("--values needs --until afe, adc-start or first-frame".into()));
+     }
+     let settings = first_frame_settings(args, until == "first-frame").map_err(fail)?;
++    let overrides = afe_overrides(args, until == "first-frame").map_err(fail)?;
+     if twice && until != "census" {
+         return Err(fail("--census-twice needs --until census".into()));
+     }
+@@ -101,7 +103,7 @@ fn options(args: &[String]) -> Result<Opts<'_>, i32> {
+             return Err(fail(format!("--repeat N takes 1 to {} restarts and needs --until adc-start", MAX_REPEAT)))
+         }
+     };
+-    Ok(Opts { code, until, plan, twice, values, settings, repeat })
++    Ok(Opts { code, until, plan, twice, values, settings, overrides, repeat })
+ }
+ 
+ /// What the dry run says the steps beyond `pcie` would do.
+@@ -146,7 +148,7 @@ fn report_starts(starts: &[adc_start::Summary], repeat: usize) -> i32 {
+ }
+ 
+ pub(super) fn run(args: &[String]) -> i32 {
+-    let Opts { code, until, plan, twice, values, settings, repeat } = match options(args) {
++    let Opts { code, until, plan, twice, values, settings, overrides, repeat } = match options(args) {
+         Ok(o) => o,
+         Err(c) => return c,
+     };
+@@ -233,7 +235,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         let s = settings.as_ref().ok_or("no settings")?;
+         let ch4 = chips.borrow().get(ff::CHANNEL).map(|c: &afe_init::Chip| c.words).ok_or("CH4 was not set up")?;
+         let mut state = started.borrow_mut().take().ok_or("the ADC start left no state")?;
+-        first_frame_step(c, s, &mut state, &ch4, values)
++        first_frame_step(c, s, &mut state, &ch4, values, &overrides)
+     };
+     let steps: [Stage; 10] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+@@ -809,6 +811,26 @@ fn first_frame_settings(args: &[String], acquires: bool) -> Result<Option<(ff::S
+     Ok(Some((ff::Settings { offset_nv: offset * 1_000_000, level_nv: level * 1_000_000, sweep }, frames)))
+ }
+ 
++/// The bench overrides of the front-end words from `--afe-words FILE` (`first_frame::parse_overrides`), read and
++/// checked before anything is switched on; none without the option, which needs `--until first-frame`.
++fn afe_overrides(args: &[String], acquires: bool) -> Result<ff::Overrides, String> {
++    match super::opt(args, "--afe-words") {
++        None => Ok(ff::Overrides::default()),
++        Some(_) if !acquires => Err("--afe-words needs --until first-frame".into()),
++        Some(f) => ff::parse_overrides(&std::fs::read_to_string(f).map_err(|e| format!("{}: {}", f, e))?)
++            .map_err(|e| format!("{}: {}", f, e)),
++    }
++}
++
++/// A frame's codes as one line: extremes, mean and standard deviation (for an A/B: a cut input reads a constant).
++fn code_stats(codes: &[u16]) -> String {
++    let n = codes.len().max(1) as f64;
++    let mean = codes.iter().map(|&c| c as f64).sum::<f64>() / n;
++    let sd = (codes.iter().map(|&c| (c as f64 - mean).powi(2)).sum::<f64>() / n).sqrt();
++    let (lo, hi) = (codes.iter().min().copied().unwrap_or(0), codes.iter().max().copied().unwrap_or(0));
++    format!("min {} max {} mean {:.1} sd {:.1}", lo, hi, mean, sd)
++}
++
+ /// The Run's frames by default.
+ const FIRST_RUN_FRAMES: usize = 10;
+ /// Where the first acquisition leaves its raw frames (as read: prefix and words), for the owner.
+@@ -992,8 +1014,17 @@ fn first_frame_step(
+     state: &mut (adc_start::Shadows, adc_start::Fpga),
+     ch4: &[u16; 6],
+     values: bool,
++    overrides: &ff::Overrides,
+ ) -> Result<(), String> {
+     let (s, frames) = settings;
++    if overrides.writes() > 0 || overrides.gear.is_some() {
++        println!(
++            "bringup: bench overrides of the front-end words (--afe-words): {} before the range, {} after it, gear {}",
++            overrides.pre.len(),
++            overrides.post.len(),
++            overrides.gear.map_or("as the record selects".into(), |g| g.to_string())
++        );
++    }
+     println!(
+         "bringup: CH4 alone, 1 MOhm, DC, 50 mV/div, offset {} mV, 200 us/div, 10000 points, Normal; edge trigger on CH4, \
+          rising, level {} mV, sweep {}; one Single, then Run for {} frames (volts at CH4's input: with a 10:1 probe the \
+@@ -1009,10 +1040,17 @@ fn first_frame_step(
+         gear: None,
+     };
+     let (shadows, fpga) = state;
+-    let (report, res) = ff::run(&mut io, cal, s, shadows, fpga, &ff::afe_shadows(ch4), *frames);
++    let (report, res) = ff::run(&mut io, cal, s, shadows, fpga, &ff::afe_shadows(ch4), *frames, overrides);
+     for l in ff::report_lines(&report, values) {
+         println!("bringup: {}", l);
+     }
++    if report.overrides > 0 {
++        println!("bringup: {} override writes", report.overrides);
++    }
++    if values && !report.afe_ch4.is_empty() {
++        let w: Vec<String> = report.afe_ch4.iter().map(|(r, v)| format!("{:#04x}={:#06x}", r, v)).collect();
++        println!("bringup: CH4's front-end shadows after the application: {}", w.join(" "));
++    }
+     let got = res.map_err(|e| format!("{}; {}", e, b::POWER_OFF))?;
+     let dir = save_frames(FRAMES_DIR, &got.single, &got.run).map_err(|e| format!("frames not saved: {}; {}", e, b::POWER_OFF))?;
+     println!(
+@@ -1025,6 +1063,11 @@ fn first_frame_step(
+     let (g, inc) = (ff::ground(s.offset_nv, ff::SCALE_NV), ff::increment(ff::SCALE_NV));
+     let dt = 1e-15 * ff::dt_fs(ff::rate(ff::DEPTH, ff::TIMEBASE_FS)) as f64;
+     let measure = |f: &ff::Frame| ff::analyze(&ff::volts(&f.codes, g, inc), dt);
++    if overrides.writes() > 0 || overrides.gear.is_some() {
++        for (k, f) in got.single.iter().chain(&got.run).enumerate() {
++            println!("bringup: frame {} codes: {}", k, code_stats(&f.codes));
++        }
++    }
+     let single = got.single.first().map(measure).ok_or("the Single returned no frame")?;
+     println!("bringup: Single: {}", ff::analysis_line(&single));
+     let (Some(freq), Some(_)) = (single.freq_hz, single.duty) else {
+@@ -1703,6 +1746,26 @@ mod tests {
+         assert!(first_frame_settings(&a(&["--frames", "0"]), true).is_err());
+     }
+ 
++    // Break it catches: `--afe-words` taken without `--until first-frame`, an unreadable or malformed file taken as no
++    // overrides (it must stop the run before anything is switched on), a good file not read.
++    #[test]
++    fn the_override_file_is_read_before_anything() {
++        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
++        let dir = std::env::temp_dir().join(format!("oos-afe-words-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let (good, bad) = (dir.join("good.txt"), dir.join("bad.txt"));
++        std::fs::write(&good, "pre 2e 003f 000b\n").unwrap();
++        std::fs::write(&bad, "pre 08 ffff 0\n").unwrap();
++        let p = |f: &std::path::Path| f.to_str().unwrap().to_string();
++        assert_eq!(afe_overrides(&a(&[]), false), Ok(ff::Overrides::default()));
++        assert!(afe_overrides(&a(&["--afe-words", &p(&good)]), false).unwrap_err().contains("needs --until first-frame"));
++        assert_eq!(afe_overrides(&a(&["--afe-words", &p(&good)]), true).unwrap().pre, [(3, 0x2e, 0x003f, 0x000b)]);
++        assert!(afe_overrides(&a(&["--afe-words", &p(&bad)]), true).unwrap_err().contains("override line 1"));
++        assert!(afe_overrides(&a(&["--afe-words", &p(&dir.join("none"))]), true).is_err());
++        std::fs::remove_dir_all(&dir).unwrap();
++        assert_eq!(code_stats(&[10, 10, 10]), "min 10 max 10 mean 10.0 sd 0.0");
++    }
++
+     // Break it catches: a calibration file that fails its checks taken, the default directory not tried, the model
+     // only assumed taken, another model's record, a value in the message.
+     #[test]
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index ce06536e..45a10a1b 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -6,7 +6,7 @@
+ //!
+ //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
+ //!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
+-//!                     [--model NAME] [--values] [--clock-table FILE] [--yes]
++//!                     [--model NAME] [--values] [--clock-table FILE] [--afe-words FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+@@ -24,7 +24,9 @@
+ //!       first acquisition without a recording: CH4 at 1 MOhm, DC, 50 mV/div (offset `--offset-mv`), 200 us/div, 10k
+ //!       points, an edge trigger on CH4 (level `--level-mv`, NORMAL or `--auto-sweep`), one Single and continuous Run
+ //!       (`--frames`), from OOS's formulas and the unit's calibration (`--model` when vendor.bin cannot be read); the
+-//!       frames saved under /tmp and measured. Run on an MHO984 (hardware code 3).
++//!       frames saved under /tmp and measured (`--afe-words FILE`: front-end words laid over the application for a
++//!       bench A/B, each line `pre|post REG MASK VALUE [CHIP]` or `gear N`). Run on an MHO984 (hardware code 3)
++//!       up to `--until first-frame`, without `--afe-words`.
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -62,7 +64,7 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+ }
+ 
+ /// The options of the commands here that take a value.
+-const VALUED: [&str; 15] = [
++const VALUED: [&str; 16] = [
+     "--hw-code",
+     "--repeat",
+     "--offset-mv",
+@@ -70,6 +72,7 @@ const VALUED: [&str; 15] = [
+     "--frames",
+     "--until",
+     "--clock-table",
++    "--afe-words",
+     "--compare",
+     "--dir",
+     "--model",
+@@ -101,7 +104,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         "help" | "--help" | "-h" => {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+-                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
++                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                  only. Nothing else drives {} hardware.",
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index 76f3b874..6c56d686 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -27,8 +27,8 @@
+ //! gain, the coefficient, the mode-3 fields); a trigger that does not come within the limit stops the step, and so does
+ //! a read that returns another size than the frames asked for. Nothing writes to clean up after a failure.
+ //!
+-//! **Verified on the unit** (an MHO984, hardware code 3, warm), with 0x4020 written 0: its stock word
+-//! (`spu::SCU_MASK_OFF`) has not run.
++//! **Verified on the unit** (an MHO984, hardware code 3, warm, without overrides), with 0x4020 written 0: its stock
++//! word (`spu::SCU_MASK_OFF`) has not run.
+ 
+ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
+ use super::{acq, afe_init, calfiles};
+@@ -409,6 +409,129 @@ pub enum AfeOp {
+     Write(u8, u16),
+     Bracket(bool),
+     Gear(u8),
++    /// A whole-register write to another channel's chip (bench overrides only, `Overrides`).
++    WriteChip(usize, u8, u16),
++}
++
++/// Front-end words a bench run lays over the application, for A/B comparisons of single fields (`oos-fpgad bringup
++/// --afe-words FILE`), so that a candidate value is tried without a build. `pre`: (chip, register, mask, value), on
++/// CH4's chip laid into its shadows and written before the application starts (the application's read-modify-writes
++/// keep them outside its own fields); on another chip a whole word, written there. `post`: the same after the whole
++/// application, in a bracket of its own. `gear`: the gear code instead of the record's. No override may touch the
++/// efuse read's fields (`EFUSE_FIELDS`), refused with the file before anything is switched on, nor 0x2a or 0x2b of
++/// another chip than CH4 (a whole word there would replace that chip's selects); and every override passes
++/// `check_before` like OOS's own writes.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Overrides {
++    pub pre: Vec<(usize, u8, u16, u16)>,
++    pub post: Vec<(usize, u8, u16, u16)>,
++    pub gear: Option<u8>,
++}
++
++impl Overrides {
++    /// How many front-end writes the overrides add.
++    pub fn writes(&self) -> usize {
++        self.pre.len() + self.post.len()
++    }
++}
++
++/// The efuse read's fields of the selection registers, by register: 0x2a bit 9 and its bit select [2:0]; 0x2b bit 12,
++/// the fuse type [9:8], the word select [6:4] and the bit select [3:0] (`afe_init`).
++pub const EFUSE_FIELDS: [(u8, u16); 2] = [
++    (afe_init::SEL_A, afe_init::A_READ_CLEAR | afe_init::BIT_SELECT_A),
++    (afe_init::SEL_B, afe_init::B_READ_CLEAR | afe_init::FUSE_TYPE | afe_init::WORD_SELECT | afe_init::BIT_SELECT_B),
++];
++
++/// Parses an override file: one entry a line, `pre|post REG MASK VALUE [CHIP]` (REG, MASK and VALUE hexadecimal,
++/// with or without 0x; CHIP 0 to 3, CH1 first, default CH4; on another chip than CH4 only a whole word, MASK ffff) or
++/// `gear N` (a code of the high-impedance gear table); `#` starts a comment. Registers 6, 7 and 0x20 to 0x37 only,
++/// never the efuse read's fields (`EFUSE_FIELDS`). Err names the line by its number and the reason, never its words.
++pub fn parse_overrides(text: &str) -> Result<Overrides, String> {
++    let mut o = Overrides::default();
++    let hex = |t: &str| u16::from_str_radix(t.trim_start_matches("0x"), 16).ok();
++    for (n, line) in text.lines().enumerate() {
++        let line = line.split('#').next().unwrap_or("").trim();
++        if line.is_empty() {
++            continue;
++        }
++        let e = |why: &str| format!("override line {}: {}", n + 1, why);
++        let t: Vec<&str> = line.split_whitespace().collect();
++        match (t[0], t.len()) {
++            ("gear", 2) => {
++                let g = t[1].parse::<u8>().ok().filter(|g| GEAR_HIZ.contains(g)).ok_or_else(|| e("not a gear code"))?;
++                o.gear = Some(g);
++            }
++            ("pre" | "post", 4 | 5) => {
++                let (Some(reg), Some(mask), Some(value)) = (hex(t[1]), hex(t[2]), hex(t[3])) else {
++                    return Err(e("REG, MASK and VALUE are hexadecimal 16-bit numbers"));
++                };
++                let chip = match t.get(4) {
++                    Some(c) => {
++                        c.parse::<usize>().ok().filter(|&c| c < afe_init::CHIPS).ok_or_else(|| e("CHIP is 0 to 3"))?
++                    }
++                    None => CHANNEL,
++                };
++                if !(reg == 6 || reg == 7 || (0x20..=0x37).contains(&reg)) {
++                    return Err(e("only registers 6, 7 and 0x20 to 0x37"));
++                }
++                if chip != CHANNEL && mask != 0xffff {
++                    return Err(e("another chip than CH4's takes a whole word (MASK ffff)"));
++                }
++                let efuse = EFUSE_FIELDS.iter().find(|f| f.0 == reg as u8).map_or(0, |f| f.1);
++                if mask & efuse != 0 || (chip != CHANNEL && efuse != 0) {
++                    return Err(e(
++                        "the efuse read's fields (0x2a bit 9 and bits 2:0, 0x2b bit 12, bits 9:8 and 6:0) are never \
++                         overridden, nor 0x2a or 0x2b of another chip",
++                    ));
++                }
++                let entry = (chip, reg as u8, mask, value & mask);
++                if t[0] == "pre" {
++                    o.pre.push(entry)
++                } else {
++                    o.post.push(entry)
++                }
++            }
++            _ => return Err(e("not `pre|post REG MASK VALUE [CHIP]` or `gear N`")),
++        }
++    }
++    Ok(o)
++}
++
++/// Lays override entries into CH4's shadows `s` (CH4's chip) and makes their writes.
++fn lay(s: &mut [u16; 0x40], entries: &[(usize, u8, u16, u16)]) -> Vec<AfeOp> {
++    entries
++        .iter()
++        .map(|&(chip, reg, mask, value)| {
++            if chip == CHANNEL {
++                s[reg as usize] = (s[reg as usize] & !mask) | value;
++                AfeOp::Write(reg, s[reg as usize])
++            } else {
++                AfeOp::WriteChip(chip, reg, value)
++            }
++        })
++        .collect()
++}
++
++/// `afe_ch4` with the overrides `o` laid in: `pre` into the shadows and written before the application's first write
++/// (so that every word on the wire is composed from the shadow at its own place), the gear code replaced, `post` in a
++/// bracket of its own at the end. Without overrides it is `afe_ch4`.
++pub fn afe_ch4_with(s: &mut [u16; 0x40], cal: &Cal, dac: u16, o: &Overrides) -> Result<Vec<AfeOp>, String> {
++    let pre = lay(s, &o.pre);
++    let mut ops = afe_ch4(s, cal, dac)?;
++    if let Some(g) = o.gear {
++        for op in ops.iter_mut() {
++            if let AfeOp::Gear(_) = op {
++                *op = AfeOp::Gear(g);
++            }
++        }
++    }
++    ops.splice(0..0, pre);
++    if !o.post.is_empty() {
++        ops.push(AfeOp::Bracket(true));
++        ops.extend(lay(s, &o.post));
++        ops.push(AfeOp::Bracket(false));
++    }
++    Ok(ops)
+ }
+ 
+ /// The path of the setting's filter triplet: effective bandwidth selector 14 on the high-impedance path, (3, 3, 11) in
+@@ -938,6 +1061,10 @@ pub struct Report {
+     pub levels: (u32, u32),
+     /// Per capture: the frames asked for, the frames readable at the poll, the time to it (µs).
+     pub captures: Vec<(u32, u32, u64)>,
++    /// The front-end writes the bench overrides added, and CH4's shadows after the application (registers 6, 7 and
++    /// 0x20 to 0x37; from the unit's calibration and efuse: printed only on request).
++    pub overrides: usize,
++    pub afe_ch4: Vec<(u8, u16)>,
+ }
+ 
+ /// The sequence over an `Io`, with every shadow it owns (whole words; the bits no operation assigns stay 0).
+@@ -1037,6 +1164,12 @@ impl<I: Io> Seq<'_, I> {
+                     self.w1000(v);
+                 }
+                 AfeOp::Gear(code) => self.io.gear(CHANNEL, code).map_err(|e| format!("CH4 gear: {}", e))?,
++                AfeOp::WriteChip(chip, reg, v) => {
++                    self.io
++                        .afe_write(chip, reg, v)
++                        .map_err(|e| format!("CH{} register {:#04x}: {}", chip + 1, reg, e))?;
++                    self.r.afe_writes += 1;
++                }
+             }
+         }
+         Ok(())
+@@ -1373,6 +1506,7 @@ pub fn run(
+     fpga: &mut Fpga,
+     afe: &[(u8, u16)],
+     run_frames: usize,
++    overrides: &Overrides,
+ ) -> (Report, Result<Acquired, String>) {
+     let mut seq = Seq {
+         io,
+@@ -1399,7 +1533,7 @@ pub fn run(
+         s611c: 0,
+         delay: 0,
+     };
+-    let res = acquire(&mut seq, cal, settings, shadows, afe, run_frames);
++    let res = acquire(&mut seq, cal, settings, shadows, afe, run_frames, overrides);
+     *fpga = seq.fpga;
+     (seq.r, res)
+ }
+@@ -1411,6 +1545,7 @@ fn acquire<I: Io>(
+     shadows: &mut Shadows,
+     afe: &[(u8, u16)],
+     run_frames: usize,
++    overrides: &Overrides,
+ ) -> Result<Acquired, String> {
+     let v = view()?;
+     if settings.offset_nv.abs() > OFFSET_LIMIT_NV {
+@@ -1429,7 +1564,9 @@ fn acquire<I: Io>(
+             *x = word;
+         }
+     }
+-    let ops = afe_ch4(&mut s, cal, dac)?;
++    let ops = afe_ch4_with(&mut s, cal, dac, overrides)?;
++    seq.r.overrides = overrides.writes();
++    seq.r.afe_ch4 = [6u8, 7].into_iter().chain(0x20..=0x37).map(|r| (r, s[r as usize])).collect();
+     check_before(&seq.fpga, &ops)?;
+     seq.tail();
+     seq.front_end(&ops)?;
+@@ -1462,7 +1599,7 @@ fn acquire<I: Io>(
+ pub const OWNED_1000: u32 = 0x0000_013f;
+ 
+ /// The checks before the first write: the 0x1000 shadow the start left holds only owned bits and bit 8 clear; every
+-/// front-end write is to a register of the image or registers 6 and 7, none selects an efuse read or a fuse type
++/// front-end write (bench overrides on any chip included) is to a register of the image or registers 6 and 7, none selects an efuse read or a fuse type
+ /// (0x2a bit 9, 0x2b bit 12 and bits 9:8: the efuse is permanent), and none leaves 0x2e's filter code [5:0] at 0 (no
+ /// filter path: the input does not reach the ADC, `afe_init::Triplet`).
+ pub fn check_before(fpga: &Fpga, ops: &[AfeOp]) -> Result<(), String> {
+@@ -1473,7 +1610,7 @@ pub fn check_before(fpga: &Fpga, ops: &[AfeOp]) -> Result<(), String> {
+         ));
+     }
+     for op in ops {
+-        if let AfeOp::Write(reg, v) = *op {
++        if let AfeOp::Write(reg, v) | AfeOp::WriteChip(_, reg, v) = *op {
+             let bad = match reg {
+                 0x2a => v & afe_init::A_READ_CLEAR != 0,
+                 0x2b => v & (afe_init::B_READ_CLEAR | afe_init::FUSE_TYPE) != 0,
+@@ -1482,14 +1619,14 @@ pub fn check_before(fpga: &Fpga, ops: &[AfeOp]) -> Result<(), String> {
+             };
+             if bad {
+                 return Err(format!(
+-                    "CH4's write of register {:#04x} would select an efuse read or reach a register outside the image; \
++                    "a front-end write of register {:#04x} would select an efuse read or reach a register outside the image; \
+                      nothing written",
+                     reg
+                 ));
+             }
+             if reg == afe_init::FILTER_REG && v & afe_init::FILTER_PATH == 0 {
+                 return Err(
+-                    "CH4's write of register 0x2e would select no filter path (bits 5:0 at 0: the input would not reach \
++                    "a front-end write of register 0x2e would select no filter path (bits 5:0 at 0: the input would not reach \
+                      the ADC); nothing written"
+                         .into(),
+                 );
+@@ -1912,8 +2049,16 @@ mod tests {
+     fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+-        let (r, res) =
+-            run(board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe_shadows(&[1, 2, 3, 4, 5, 6]), frames);
++        let (r, res) = run(
++            board,
++            &test_cal(),
++            &settings(),
++            &mut shadows,
++            &mut fpga,
++            &afe_shadows(&[1, 2, 3, 4, 5, 6]),
++            frames,
++            &Overrides::default(),
++        );
+         (r, res, fpga)
+     }
+ 
+@@ -2022,7 +2167,7 @@ mod tests {
+             let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+             let s = Settings { sweep, ..settings() };
+             let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
+-            let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &afe, 1);
++            let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &afe, 1, &Overrides::default());
+             res.unwrap();
+             let w = writes_to(&board, spu::SCU_MASK);
+             assert_eq!(w, [spu::MASK_SAVE_PASS | spu::MASK_SAVE_FAIL], "{:?}", sweep);
+@@ -2048,7 +2193,8 @@ mod tests {
+             afe.iter_mut().filter(|x| x.0 == reg).for_each(|x| x.1 |= bit);
+             let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+             let mut fpga = Fpga::default();
+-            let (_, res) = run(&mut board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, 1);
++            let (_, res) =
++                run(&mut board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, 1, &Overrides::default());
+             assert!(res.unwrap_err().contains("efuse"), "{:#04x}", reg);
+             assert!(board.log.is_empty() && board.afe.is_empty());
+         }
+@@ -2064,6 +2210,7 @@ mod tests {
+                 &mut fpga,
+                 &afe_shadows(&[1, 2, 3, 4, 5, 6]),
+                 1,
++                &Overrides::default(),
+             );
+             assert!(res.unwrap_err().contains("0x1000 shadow"));
+             assert!(board.log.is_empty());
+@@ -2088,6 +2235,76 @@ mod tests {
+         assert!(check_before(&Fpga::default(), &cut).unwrap_err().contains("no filter path"));
+     }
+ 
++    // Break it catches: an override line with a bad register, chip, mask or gear code taken; a part mask on another
++    // chip; a value bit outside its mask kept; a line's words in the message.
++    #[test]
++    fn override_files_are_checked_line_by_line() {
++        let o =
++            parse_overrides("# A/B\npre 2e 003f 000b\npost 0x29 0x00c0 0x00ff\npre 2e ffff 1ff9 2\ngear 4\n").unwrap();
++        assert_eq!(o.pre, [(CHANNEL, 0x2e, 0x003f, 0x000b), (2, 0x2e, 0xffff, 0x1ff9)]);
++        assert_eq!((o.post.clone(), o.gear, o.writes()), (vec![(CHANNEL, 0x29, 0x00c0, 0x00c0)], Some(4), 3));
++        for (bad, why) in [
++            ("pre 08 ffff 0", "only registers"),
++            ("pre 2e 003f 0 4", "CHIP is 0 to 3"),
++            ("pre 2e 003f 0 1", "whole word"),
++            ("pre 2e zz 0", "hexadecimal"),
++            ("gear 3", "not a gear code"),
++            ("pre 2b 1000 1000", "efuse read's fields"),
++            ("post 2b 0300 0000", "efuse read's fields"),
++            ("pre 2b 0070 0010", "efuse read's fields"),
++            ("pre 2a 0007 0001", "efuse read's fields"),
++            ("post 2a 0200 0000", "efuse read's fields"),
++            ("pre 2a ffff 3c40 1", "efuse read's fields"),
++            ("pre 2b ffff 4c00 0", "efuse read's fields"),
++            ("set 2e 0 0", "not `pre|post"),
++        ] {
++            let e = parse_overrides(&format!("\n{}", bad)).unwrap_err();
++            assert!(e.starts_with("override line 2: ") && e.contains(why), "{}: {}", bad, e);
++            assert!(!e.contains(bad), "{}", e);
++        }
++        assert_eq!(parse_overrides("").unwrap(), Overrides::default());
++        assert_eq!(
++            parse_overrides("pre 2a 3000 1000\npost 2b 4c00 4c00").unwrap().writes(),
++            2,
++            "range fields of 0x2a/0x2b"
++        );
++    }
++
++    // Break it catches: overrides not where the file puts them (pre before the application, post in a bracket after
++    // it, another chip's whole word), the range's read-modify-writes losing a pre value, a pre word composed from
++    // another shadow than the wire's (a pre 0x2e undoing the triplet), an override with no filter path let through, a
++    // run without overrides that differs.
++    #[test]
++    fn overrides_go_where_the_file_puts_them_and_pass_the_checks() {
++        let none = afe_ch4(&mut shadows(), &test_cal(), 0x7654).unwrap();
++        assert_eq!(afe_ch4_with(&mut shadows(), &test_cal(), 0x7654, &Overrides::default()).unwrap(), none);
++        let o = parse_overrides("pre 26 f800 3000\npre 20 ffff 0008 0\npre 2e 0100 0000\npost 2e 003f 0001\ngear 2")
++            .unwrap();
++        let mut s = shadows();
++        let ops = afe_ch4_with(&mut s, &test_cal(), 0x7654, &o).unwrap();
++        assert_eq!(ops[0], AfeOp::Write(0x26, (shadows()[0x26] & !0xf800) | 0x3000));
++        assert_eq!(ops[1], AfeOp::WriteChip(0, 0x20, 0x0008));
++        assert_eq!(ops[2], AfeOp::Write(0x2e, shadows()[0x2e] & !0x0100));
++        assert_eq!(ops[3], AfeOp::Write(0x2e, (shadows()[0x2e] & !0x0100 & !0x06ff) | 0x06cb), "the triplet after");
++        assert_eq!(ops[4], AfeOp::Bracket(true));
++        // every 0x2e word of the application holds the triplet and keeps the pre value
++        for op in &ops[3..ops.len() - 3] {
++            if let AfeOp::Write(0x2e, v) = op {
++                assert_eq!((v & 0x06ff, v & 0x0100), (0x06cb, 0), "{:#06x}", v);
++            }
++        }
++        assert!(ops.contains(&AfeOp::Gear(2)) && !ops.contains(&AfeOp::Gear(0)));
++        let n = ops.len();
++        assert_eq!(ops[n - 3..], [AfeOp::Bracket(true), AfeOp::Write(0x2e, s[0x2e]), AfeOp::Bracket(false)]);
++        assert_eq!(s[0x2e] & 0x3f, 1);
++        assert!(check_before(&Fpga::default(), &ops).is_ok());
++        for (text, why) in [("post 2e 003f 0000", "no filter path"), ("pre 2e ffff 0 1", "no filter path")] {
++            let o = parse_overrides(text).unwrap();
++            let ops = afe_ch4_with(&mut shadows(), &test_cal(), 0, &o).unwrap();
++            assert!(check_before(&Fpga::default(), &ops).unwrap_err().contains(why), "{}", text);
++        }
++    }
++
+     // Break it catches: a gate of another capture taken (a base or current index outside the armed range).
+     #[test]
+     fn a_gate_outside_the_armed_range_is_refused() {
+@@ -2115,7 +2332,7 @@ mod tests {
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga::default();
+         let s = Settings { offset_nv: 1_100_000_000, ..settings() };
+-        let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &[], 1);
++        let (_, res) = run(&mut board, &test_cal(), &s, &mut shadows, &mut fpga, &[], 1, &Overrides::default());
+         assert!(res.unwrap_err().contains("beyond ±1000 mV"));
+         assert!(board.log.is_empty());
+     }

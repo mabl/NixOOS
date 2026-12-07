@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 07:41:01 +0100
+Subject: [PATCH] maskrom: a failed or short upload is reported and fails the
+ command
+
+rock_maskrom_upload_memory() returned without a word when a control
+transfer failed or moved fewer bytes than asked, and main() exited 0, so
+a host script could not tell an upload that reached the chip from one
+that did not. Return the result (1 for every byte transferred, 0
+otherwise), print the libusb error or the short count, and let the
+'maskrom' and 'extra maskrom' commands exit non-zero at the first upload
+that fails, before the next stage is sent.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ main.c |  19 +++--
+ rock.c |  28 ++++++--
+ rock.h | 222 ++++++++++++++++++++++++++++-----------------------------
+ 3 files changed, 148 insertions(+), 121 deletions(-)
+
+diff --git a/main.c b/main.c
+index 46b5510..3ca7336 100644
+--- a/main.c
++++ b/main.c
+@@ -92,9 +92,11 @@ int main(int argc, char * argv[])
+ 				int rc4 = 1;
+ 				if((argc == 3) && !strcmp(argv[2], "--rc4-off"))
+ 					rc4 = 0;
+-				rock_maskrom_upload_file(&ctx, 0x471, argv[0], rc4);
++				if(!rock_maskrom_upload_file(&ctx, 0x471, argv[0], rc4))
++					goto fail;
+ 				usleep(10 * 1000);
+-				rock_maskrom_upload_file(&ctx, 0x472, argv[1], rc4);
++				if(!rock_maskrom_upload_file(&ctx, 0x472, argv[1], rc4))
++					goto fail;
+ 				usleep(10 * 1000);
+ 			}
+ 			else
+@@ -692,12 +694,14 @@ int main(int argc, char * argv[])
+ 						}
+ 						else if(!strcmp(argv[i], "--sram") && (argc > i + 1))
+ 						{
+-							rock_maskrom_upload_file(&ctx, 0x471, argv[i + 1], rc4);
++							if(!rock_maskrom_upload_file(&ctx, 0x471, argv[i + 1], rc4))
++								goto fail;
+ 							i++;
+ 						}
+ 						else if(!strcmp(argv[i], "--dram") && (argc > i + 1))
+ 						{
+-							rock_maskrom_upload_file(&ctx, 0x472, argv[i + 1], rc4);
++							if(!rock_maskrom_upload_file(&ctx, 0x472, argv[i + 1], rc4))
++								goto fail;
+ 							i++;
+ 						}
+ 						else if(!strcmp(argv[i], "--delay") && (argc > i + 1))
+@@ -998,4 +1002,11 @@ int main(int argc, char * argv[])
+ 	libusb_exit(ctx.context);
+ 
+ 	return 0;
++
++fail:
++	if(ctx.hdl)
++		libusb_close(ctx.hdl);
++	libusb_exit(ctx.context);
++
++	return -1;
+ }
+diff --git a/rock.c b/rock.c
+index 1a2f94c..4cd58d6 100644
+--- a/rock.c
++++ b/rock.c
+@@ -122,13 +122,14 @@ int xrock_init(struct xrock_ctx_t * ctx)
+ 	return 0;
+ }
+ 
+-void rock_maskrom_upload_memory(struct xrock_ctx_t * ctx, uint32_t code, void * buf, uint64_t len, int rc4)
++int rock_maskrom_upload_memory(struct xrock_ctx_t * ctx, uint32_t code, void * buf, uint64_t len, int rc4)
+ {
+ 	struct rc4_ctx_t rctx;
+ 	uint8_t key[16] = { 124, 78, 3, 4, 85, 5, 9, 7, 45, 44, 123, 56, 23, 13, 23, 17 };
+ 	uint64_t total = 0;
+ 	uint16_t crc16 = 0xffff;
+ 	int pend = 0;
++	int r;
+ 	unsigned char * buffer;
+ 
+ 	buffer = malloc(len + 5);
+@@ -160,33 +161,48 @@ void rock_maskrom_upload_memory(struct xrock_ctx_t * ctx, uint32_t code, void *
+ 		while(total < len)
+ 		{
+ 			int n = ((len - total) > 4096) ? 4096 : (len - total);
+-			if(libusb_control_transfer(ctx->hdl, LIBUSB_REQUEST_TYPE_VENDOR, 0xc, 0, code, buffer + total, n, 0) != n)
++			r = libusb_control_transfer(ctx->hdl, LIBUSB_REQUEST_TYPE_VENDOR, 0xc, 0, code, buffer + total, n, 0);
++			if(r != n)
+ 			{
++				if(r < 0)
++					printf("ERROR: Maskrom upload 0x%x failed after %llu of %llu bytes: %s\r\n", code, (unsigned long long)total, (unsigned long long)len, libusb_strerror(r));
++				else
++					printf("ERROR: Maskrom upload 0x%x transferred %d of %d bytes at offset %llu\r\n", code, r, n, (unsigned long long)total);
+ 				free(buffer);
+-				return;
++				return 0;
+ 			}
+ 			total += n;
+ 		}
+ 		if(pend)
+ 		{
+ 			unsigned char zero = 0;
+-			libusb_control_transfer(ctx->hdl, LIBUSB_REQUEST_TYPE_VENDOR, 0xc, 0, code, &zero, 1, 0);
++			r = libusb_control_transfer(ctx->hdl, LIBUSB_REQUEST_TYPE_VENDOR, 0xc, 0, code, &zero, 1, 0);
++			if(r != 1)
++			{
++				printf("ERROR: Maskrom upload 0x%x failed on the final byte: %s\r\n", code, (r < 0) ? libusb_strerror(r) : "short transfer");
++				free(buffer);
++				return 0;
++			}
+ 		}
+ 		free(buffer);
++		return 1;
+ 	}
++	return 0;
+ }
+ 
+-void rock_maskrom_upload_file(struct xrock_ctx_t * ctx, uint32_t code, const char * filename, int rc4)
++int rock_maskrom_upload_file(struct xrock_ctx_t * ctx, uint32_t code, const char * filename, int rc4)
+ {
+ 	uint64_t len;
+ 	void * buf;
++	int r = 0;
+ 
+ 	buf = file_load(filename, &len);
+ 	if(buf)
+ 	{
+-		rock_maskrom_upload_memory(ctx, code, buf, len, rc4);
++		r = rock_maskrom_upload_memory(ctx, code, buf, len, rc4);
+ 		free(buf);
+ 	}
++	return r;
+ }
+ 
+ void rock_maskrom_dump_arm32(struct xrock_ctx_t * ctx, uint32_t uart, uint32_t addr, uint32_t len, int rc4)
+diff --git a/rock.h b/rock.h
+index 8ebfc2f..3767f18 100644
+--- a/rock.h
++++ b/rock.h
+@@ -1,111 +1,111 @@
+-#ifndef __ROCK_H__
+-#define __ROCK_H__
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-#include <x.h>
+-#include <rc4.h>
+-#include <crc16.h>
+-#include <crc32.h>
+-#include <misc.h>
+-#include <loader.h>
+-#include <progress.h>
+-
+-enum capability_type_t {
+-	CAPABILITY_TYPE_DIRECT_LBA			= (0 << 0),
+-	CAPABILITY_TYPE_VENDOR_STORAGE		= (1 << 1),
+-	CAPABILITY_TYPE_FIRST_4M_ACCESS		= (1 << 2),
+-	CAPABILITY_TYPE_READ_LBA			= (1 << 3),
+-	CAPABILITY_TYPE_NEW_VENDOR_STORAGE	= (1 << 4),
+-	CAPABILITY_TYPE_READ_COM_LOG		= (1 << 5),
+-	CAPABILITY_TYPE_READ_IDB_CONFIG		= (1 << 6),
+-	CAPABILITY_TYPE_READ_SECURE_MODE	= (1 << 7),
+-	CAPABILITY_TYPE_NEW_IDB				= (1 << 8),
+-	CAPABILITY_TYPE_SWITCH_STORAGE		= (1 << 9),
+-	CAPABILITY_TYPE_LBA_PARITY			= (1 << 10),
+-	CAPABILITY_TYPE_READ_OTP_CHIP		= (1 << 11),
+-	CAPABILITY_TYPE_SWITCH_USB3			= (1 << 12),
+-};
+-
+-enum storage_type_t {
+-	STORAGE_TYPE_UNKNOWN				= (0 << 0),
+-	STORAGE_TYPE_FLASH					= (1 << 0),
+-	STORAGE_TYPE_EMMC					= (1 << 1),
+-	STORAGE_TYPE_SD						= (1 << 2),
+-	STORAGE_TYPE_SD1					= (1 << 3),
+-	STORAGE_TYPE_SPINOR					= (1 << 9),
+-	STORAGE_TYPE_SPINAND				= (1 << 8),
+-	STORAGE_TYPE_RAM					= (1 << 6),
+-	STORAGE_TYPE_USB					= (1 << 7),
+-	STORAGE_TYPE_SATA					= (1 << 10),
+-	STORAGE_TYPE_PCIE					= (1 << 11),
+-};
+-
+-struct chip_t {
+-	uint16_t pid;
+-	char * name;
+-};
+-
+-struct xrock_ctx_t {
+-	libusb_context * context;
+-	libusb_device_handle * hdl;
+-	struct chip_t * chip;
+-	int epout;
+-	int epin;
+-	int maskrom;
+-};
+-
+-struct flash_info_t {
+-	uint32_t sector_total;
+-	uint16_t block_size;
+-	uint8_t page_size;
+-	uint8_t ecc_bits;
+-	uint8_t access_time;
+-	uint8_t manufacturer_id;
+-	uint8_t chip_select;
+-	uint8_t id[5];
+-};
+-
+-int xrock_init(struct xrock_ctx_t * ctx);
+-void rock_maskrom_upload_memory(struct xrock_ctx_t * ctx, uint32_t code, void * buf, uint64_t len, int rc4);
+-void rock_maskrom_upload_file(struct xrock_ctx_t * ctx, uint32_t code, const char * filename, int rc4);
+-void rock_maskrom_dump_arm32(struct xrock_ctx_t * ctx, uint32_t uart, uint32_t addr, uint32_t len, int rc4);
+-void rock_maskrom_dump_arm64(struct xrock_ctx_t * ctx, uint32_t uart, uint32_t addr, uint32_t len, int rc4);
+-void rock_maskrom_write_arm32_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len, int rc4);
+-void rock_maskrom_write_arm64_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len, int rc4);
+-void rock_maskrom_exec_arm32(struct xrock_ctx_t * ctx, uint32_t addr, int rc4);
+-void rock_maskrom_exec_arm64(struct xrock_ctx_t * ctx, uint32_t addr, int rc4);
+-int rock_ready(struct xrock_ctx_t * ctx);
+-int rock_version(struct xrock_ctx_t * ctx, uint8_t * buf);
+-int rock_capability(struct xrock_ctx_t * ctx, uint8_t * buf);
+-int rock_capability_support(struct xrock_ctx_t * ctx, enum capability_type_t type);
+-int rock_reset(struct xrock_ctx_t * ctx, int maskrom);
+-int rock_exec(struct xrock_ctx_t * ctx, uint32_t addr, uint32_t dtb);
+-int rock_read(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
+-int rock_write(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
+-int rock_read_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
+-int rock_write_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
+-int rock_otp_read(struct xrock_ctx_t * ctx, uint8_t * buf, int len);
+-int rock_sn_read(struct xrock_ctx_t * ctx, char * sn);
+-int rock_sn_write(struct xrock_ctx_t * ctx, char * sn);
+-int rock_vs_read(struct xrock_ctx_t * ctx, int type, int index, uint8_t * buf, int len);
+-int rock_vs_write(struct xrock_ctx_t * ctx, int type, int index, uint8_t * buf, int len);
+-enum storage_type_t rock_storage_read(struct xrock_ctx_t * ctx);
+-int rock_storage_switch(struct xrock_ctx_t * ctx, enum storage_type_t type);
+-int rock_flash_detect(struct xrock_ctx_t * ctx, struct flash_info_t * info);
+-int rock_flash_erase_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt);
+-int rock_flash_read_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
+-int rock_flash_write_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
+-int rock_flash_erase_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt);
+-int rock_flash_read_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
+-int rock_flash_write_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
+-int rock_flash_read_lba_to_file_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, const char * filename);
+-int rock_flash_write_lba_from_file_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t maxcnt, const char * filename);
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif /* __ROCK_H__ */
++#ifndef __ROCK_H__
++#define __ROCK_H__
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <x.h>
++#include <rc4.h>
++#include <crc16.h>
++#include <crc32.h>
++#include <misc.h>
++#include <loader.h>
++#include <progress.h>
++
++enum capability_type_t {
++	CAPABILITY_TYPE_DIRECT_LBA			= (0 << 0),
++	CAPABILITY_TYPE_VENDOR_STORAGE		= (1 << 1),
++	CAPABILITY_TYPE_FIRST_4M_ACCESS		= (1 << 2),
++	CAPABILITY_TYPE_READ_LBA			= (1 << 3),
++	CAPABILITY_TYPE_NEW_VENDOR_STORAGE	= (1 << 4),
++	CAPABILITY_TYPE_READ_COM_LOG		= (1 << 5),
++	CAPABILITY_TYPE_READ_IDB_CONFIG		= (1 << 6),
++	CAPABILITY_TYPE_READ_SECURE_MODE	= (1 << 7),
++	CAPABILITY_TYPE_NEW_IDB				= (1 << 8),
++	CAPABILITY_TYPE_SWITCH_STORAGE		= (1 << 9),
++	CAPABILITY_TYPE_LBA_PARITY			= (1 << 10),
++	CAPABILITY_TYPE_READ_OTP_CHIP		= (1 << 11),
++	CAPABILITY_TYPE_SWITCH_USB3			= (1 << 12),
++};
++
++enum storage_type_t {
++	STORAGE_TYPE_UNKNOWN				= (0 << 0),
++	STORAGE_TYPE_FLASH					= (1 << 0),
++	STORAGE_TYPE_EMMC					= (1 << 1),
++	STORAGE_TYPE_SD						= (1 << 2),
++	STORAGE_TYPE_SD1					= (1 << 3),
++	STORAGE_TYPE_SPINOR					= (1 << 9),
++	STORAGE_TYPE_SPINAND				= (1 << 8),
++	STORAGE_TYPE_RAM					= (1 << 6),
++	STORAGE_TYPE_USB					= (1 << 7),
++	STORAGE_TYPE_SATA					= (1 << 10),
++	STORAGE_TYPE_PCIE					= (1 << 11),
++};
++
++struct chip_t {
++	uint16_t pid;
++	char * name;
++};
++
++struct xrock_ctx_t {
++	libusb_context * context;
++	libusb_device_handle * hdl;
++	struct chip_t * chip;
++	int epout;
++	int epin;
++	int maskrom;
++};
++
++struct flash_info_t {
++	uint32_t sector_total;
++	uint16_t block_size;
++	uint8_t page_size;
++	uint8_t ecc_bits;
++	uint8_t access_time;
++	uint8_t manufacturer_id;
++	uint8_t chip_select;
++	uint8_t id[5];
++};
++
++int xrock_init(struct xrock_ctx_t * ctx);
++int rock_maskrom_upload_memory(struct xrock_ctx_t * ctx, uint32_t code, void * buf, uint64_t len, int rc4);
++int rock_maskrom_upload_file(struct xrock_ctx_t * ctx, uint32_t code, const char * filename, int rc4);
++void rock_maskrom_dump_arm32(struct xrock_ctx_t * ctx, uint32_t uart, uint32_t addr, uint32_t len, int rc4);
++void rock_maskrom_dump_arm64(struct xrock_ctx_t * ctx, uint32_t uart, uint32_t addr, uint32_t len, int rc4);
++void rock_maskrom_write_arm32_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len, int rc4);
++void rock_maskrom_write_arm64_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len, int rc4);
++void rock_maskrom_exec_arm32(struct xrock_ctx_t * ctx, uint32_t addr, int rc4);
++void rock_maskrom_exec_arm64(struct xrock_ctx_t * ctx, uint32_t addr, int rc4);
++int rock_ready(struct xrock_ctx_t * ctx);
++int rock_version(struct xrock_ctx_t * ctx, uint8_t * buf);
++int rock_capability(struct xrock_ctx_t * ctx, uint8_t * buf);
++int rock_capability_support(struct xrock_ctx_t * ctx, enum capability_type_t type);
++int rock_reset(struct xrock_ctx_t * ctx, int maskrom);
++int rock_exec(struct xrock_ctx_t * ctx, uint32_t addr, uint32_t dtb);
++int rock_read(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
++int rock_write(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
++int rock_read_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
++int rock_write_progress(struct xrock_ctx_t * ctx, uint32_t addr, void * buf, size_t len);
++int rock_otp_read(struct xrock_ctx_t * ctx, uint8_t * buf, int len);
++int rock_sn_read(struct xrock_ctx_t * ctx, char * sn);
++int rock_sn_write(struct xrock_ctx_t * ctx, char * sn);
++int rock_vs_read(struct xrock_ctx_t * ctx, int type, int index, uint8_t * buf, int len);
++int rock_vs_write(struct xrock_ctx_t * ctx, int type, int index, uint8_t * buf, int len);
++enum storage_type_t rock_storage_read(struct xrock_ctx_t * ctx);
++int rock_storage_switch(struct xrock_ctx_t * ctx, enum storage_type_t type);
++int rock_flash_detect(struct xrock_ctx_t * ctx, struct flash_info_t * info);
++int rock_flash_erase_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt);
++int rock_flash_read_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
++int rock_flash_write_lba(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
++int rock_flash_erase_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt);
++int rock_flash_read_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
++int rock_flash_write_lba_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, void * buf);
++int rock_flash_read_lba_to_file_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t cnt, const char * filename);
++int rock_flash_write_lba_from_file_progress(struct xrock_ctx_t * ctx, uint32_t sec, uint32_t maxcnt, const char * filename);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* __ROCK_H__ */

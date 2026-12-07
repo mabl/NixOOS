@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:09:53 +0100
+Subject: [PATCH] video: rockchip: vop: stop the RK3399's scanout for
+ VIDEO_REMOVE
+
+Once a VOP scans out it keeps reading its frame buffer until something
+stops it. U-Boot never does, which is right when the operating system
+takes the frame buffer over (an EFI GOP), but with nothing handed over
+the VOP goes on reading memory the operating system reuses, while the
+arm64 boot protocol expects DMA to be quiesced at kernel entry. The
+RK3328 VOP disables its window when it is removed before boot; the
+RK3288 and RK3399 do nothing.
+
+Add rk_vop_disable(): disable window 0, commit it, put the VOP in
+standby (which takes effect at the end of the frame being sent, as
+Linux's vop_crtc_atomic_disable() relies on), and where the driver data
+describes the DSP hold valid interrupt, poll it until the VOP holds, as
+Linux waits for that interrupt before it lets go of the VOP. The RK3399
+VOPs describe it (INTR_EN0, INTR_CLEAR0, INTR_STATUS0 at 0x280-0x288,
+bit 13, from Linux's rk3366_vop_intr, which both RK3399 VOPs use).
+
+The RK3399 VOP calls it when it is removed before the operating system
+starts (DM_FLAG_OS_PREPARE), with VIDEO_REMOVE only, the option TI's
+DSS uses for the same choice; without it nothing changes, so boards
+that hand over the frame buffer keep doing so. A display that fails to
+enable after the VOP started scanning out now also stops it, since the
+VOP's probe fails and no remove follows.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/rk3399_vop.c | 30 ++++++++++++++++++++
+ drivers/video/rockchip/rk_vop.c     | 43 ++++++++++++++++++++++++++++-
+ drivers/video/rockchip/rk_vop.h     | 22 +++++++++++++++
+ 3 files changed, 94 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/video/rockchip/rk3399_vop.c b/drivers/video/rockchip/rk3399_vop.c
+index 17e1601e..fb68a794 100644
+--- a/drivers/video/rockchip/rk3399_vop.c
++++ b/drivers/video/rockchip/rk3399_vop.c
+@@ -71,11 +71,39 @@ static int rk3399_vop_probe(struct udevice *dev)
+ 	return rk_vop_probe(dev);
+ }
+ 
++/*
++ * With VIDEO_REMOVE the operating system gets no frame buffer: stop the
++ * scanout before it starts, so that the VOP no longer reads memory the
++ * operating system takes over. Without, the VOP keeps scanning out for an
++ * operating system that takes the frame buffer over (EFI's GOP).
++ */
++static int rk3399_vop_remove(struct udevice *dev)
++{
++	if (!CONFIG_IS_ENABLED(VIDEO_REMOVE))
++		return 0;
++
++	return rk_vop_disable(dev);
++}
++
++/* INTR_EN0, INTR_CLEAR0, INTR_STATUS0 and DSP_HOLD_VALID as in Linux */
++#define RK3399_INTR_EN0			0x280
++#define RK3399_INTR_CLEAR0		0x284
++#define RK3399_INTR_STATUS0		0x288
++#define RK3399_DSP_HOLD_VALID_INTR	BIT(13)
++
+ struct rkvop_driverdata rk3399_lit_driverdata = {
++	.intr_en = RK3399_INTR_EN0,
++	.intr_clear = RK3399_INTR_CLEAR0,
++	.intr_status = RK3399_INTR_STATUS0,
++	.dsp_hold_valid = RK3399_DSP_HOLD_VALID_INTR,
+ 	.set_pin_polarity = rk3399_set_pin_polarity,
+ };
+ 
+ struct rkvop_driverdata rk3399_big_driverdata = {
++	.intr_en = RK3399_INTR_EN0,
++	.intr_clear = RK3399_INTR_CLEAR0,
++	.intr_status = RK3399_INTR_STATUS0,
++	.dsp_hold_valid = RK3399_DSP_HOLD_VALID_INTR,
+ 	.features = VOP_FEATURE_OUTPUT_10BIT,
+ 	.set_pin_polarity = rk3399_set_pin_polarity,
+ };
+@@ -98,5 +126,7 @@ U_BOOT_DRIVER(rk3399_vop) = {
+ 	.ops	= &rk3399_vop_ops,
+ 	.bind	= rk_vop_bind,
+ 	.probe	= rk3399_vop_probe,
++	.remove	= rk3399_vop_remove,
+ 	.priv_auto	= sizeof(struct rk_vop_priv),
++	.flags	= CONFIG_IS_ENABLED(VIDEO_REMOVE) ? DM_FLAG_OS_PREPARE : 0,
+ };
+diff --git a/drivers/video/rockchip/rk_vop.c b/drivers/video/rockchip/rk_vop.c
+index 17dfe62c..3d13d640 100644
+--- a/drivers/video/rockchip/rk_vop.c
++++ b/drivers/video/rockchip/rk_vop.c
+@@ -26,6 +26,7 @@
+ #include <efi_loader.h>
+ #include <linux/bitops.h>
+ #include <linux/err.h>
++#include <linux/iopoll.h>
+ #include <power/regulator.h>
+ #include "rk_vop.h"
+ 
+@@ -384,8 +385,10 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	rkvop_enable(dev, fbbase, 1 << l2bpp, &timing, &dclk_rst);
+ 
+ 	ret = display_enable(disp, 1 << l2bpp, &timing);
+-	if (ret)
++	if (ret) {
++		rk_vop_disable(dev);
+ 		return ret;
++	}
+ 
+ 	uc_priv->xsize = timing.hactive.typ;
+ 	uc_priv->ysize = timing.vactive.typ;
+@@ -395,6 +398,44 @@ static int rk_display_init(struct udevice *dev, ulong fbbase, ofnode ep_node)
+ 	return 0;
+ }
+ 
++/* As long as Linux waits for the hold (rockchip_drm_vop.c) */
++#define DSP_HOLD_TIMEOUT_US	200000
++
++int rk_vop_disable(struct udevice *dev)
++{
++	struct rk_vop_priv *priv = dev_get_priv(dev);
++	struct rkvop_driverdata *ops =
++		(struct rkvop_driverdata *)dev_get_driver_data(dev);
++	struct rk3288_vop *regs = priv->regs;
++	struct rk3288_vop *win_regs = priv->regs + priv->win_offset;
++	u32 hold = ops->dsp_hold_valid;
++	u32 val;
++	int ret = 0;
++
++	if (!regs)
++		return 0;
++
++	if (hold) {
++		writel(hold << 16 | hold, priv->regs + ops->intr_clear);
++		writel(hold << 16 | hold, priv->regs + ops->intr_en);
++	}
++
++	clrbits_le32(&win_regs->win0_ctrl0, M_WIN0_EN);
++	writel(0x01, &regs->reg_cfg_done);
++	setbits_le32(&regs->sys_ctrl, V_STANDBY_EN(1));
++
++	if (hold) {
++		ret = readl_poll_timeout(priv->regs + ops->intr_status, val,
++					 val & hold, DSP_HOLD_TIMEOUT_US);
++		writel(hold << 16, priv->regs + ops->intr_en);
++		writel(hold << 16 | hold, priv->regs + ops->intr_clear);
++		if (ret)
++			dev_err(dev, "scanout did not stop (ret=%d)\n", ret);
++	}
++
++	return ret;
++}
++
+ void rk_vop_probe_regulators(struct udevice *dev,
+ 			     const char * const *names, int cnt)
+ {
+diff --git a/drivers/video/rockchip/rk_vop.h b/drivers/video/rockchip/rk_vop.h
+index eba68d87..b99ba90c 100644
+--- a/drivers/video/rockchip/rk_vop.h
++++ b/drivers/video/rockchip/rk_vop.h
+@@ -22,6 +22,15 @@ enum vop_features {
+ struct rkvop_driverdata {
+ 	int win_offset;
+ 	int dsp_offset;
++	/*
++	 * write-masked interrupt enable, clear and status registers and the
++	 * DSP hold valid bit in them, which tells that standby has taken
++	 * effect; 0 where not described
++	 */
++	u32 intr_en;
++	u32 intr_clear;
++	u32 intr_status;
++	u32 dsp_hold_valid;
+ 	/* configuration */
+ 	u32 features;
+ 	/* block-specific setters/getters */
+@@ -40,6 +49,19 @@ struct rkvop_driverdata {
+  */
+ int rk_vop_probe(struct udevice *dev);
+ 
++/**
++ * rk_vop_disable() - stop the VOP's scanout
++ *
++ * Disables window 0 and puts the VOP in standby, which takes effect at
++ * the end of the frame being sent. Where the driver data describes the
++ * DSP hold valid interrupt, waits until the VOP holds, so that it no
++ * longer reads the frame buffer.
++ *
++ * @dev:	device
++ * Return: 0 if OK, -ETIMEDOUT if the VOP did not hold
++ */
++int rk_vop_disable(struct udevice *dev);
++
+ /**
+  * rk_vop_bind() - common bind implementation
+  *

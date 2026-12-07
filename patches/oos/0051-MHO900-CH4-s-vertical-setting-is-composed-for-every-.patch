@@ -1,0 +1,2348 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 12:57:39 +0100
+Subject: [PATCH] MHO900: CH4's vertical setting is composed for every scale of
+ the 1 MOhm grid, its coupling and the 20 MHz limit
+
+first_frame composes CH4 at one record: 50 mV/div on input gain 0 with
+VGA 1, DC, full bandwidth, the offset limit of that record. A screen
+acquiring from the own start needs every scale the stock system offers
+at 1 MOhm, its couplings and its bandwidth limit, each from the unit's
+calibration record of the setting, as the stock vertical setters take
+them.
+
+Vertical is CH4's setting: a scale that is a key of the 1 MOhm grid
+(board::scale_ladder, 1 mV/div to 10 V/div at the input, the MHO900
+Programming Guide's range with probe 1), DC, AC or GND, full bandwidth
+or the 20 MHz limit; Settings carries it. Book reads CH4's calibration
+once from the five checked payloads (the records of the full-bandwidth
+bank and of bank 0, the coefficient of each input gain, CH4's blocks of
+zero and bandwidth corrections, the mode-3 fields); Book::cal selects
+the record of a setting (the first grid key at or above the scale in the
+bank of its selector: the model's effective one, 12 or 14, or 2 for the
+20 MHz limit) and checks it before any write: the key the grid's, the
+selectors within their fields, a pairing of input gain and VGA for which
+the stock zero setter writes something (input 0 with VGA 0 or 1, inputs
+1 to 3 with VGA 2), a usable gain and coefficient, the offset DAC's
+codes at the setting's limits inside the DAC's range. cal() is Book::cal
+of a vertical setting; the MHO934's selector 12 (bank 2, triplet 3, 2,
+9) is no longer refused.
+
+afe_range is the range application of any such record as the stock range
+setter writes it: the input gain of inputs 1 to 3 writes register 7's
+mode 0, register 0x20's input fields (bits 2:0 = 0, 4, 6; input 1 also
+bits 15:13 = 5) and 0x23's input code 2; the gear code of the input gain
+(0, 4, 0, 1); the zero corrections of the pairing from CH4's block
+(0x3c: 0x23, 0x35 bits 8:0, 0x27, 0x06; 0x58 as before; 0x74: 0x26,
+0x27, 0x06); the bandwidth corrections of the input gain (0x48 for input
+0 as before; for inputs 1 to 3 five words of their row at (input - 1) x
+0x18 + 4 into 0x22 bits 15:8, 0x20 bits 6:4 and 0x21 three times, with
+the MHF low trim 0x73, which the stock loader writes in place of the
+stored word at every start). afe_ch4 is afe_range with the filter
+triplet first, the start's application.
+
+Scope::change goes from one setting to another with no capture armed:
+another scale or bandwidth is the range application of the new record
+(the triplet first only for another bandwidth: the stock scale setter
+writes none) with the DAC code from its zero and coefficient; an offset
+alone the DAC in its bracket; another coupling register 7 bit 15 (DC 1,
+AC 0, one write, as the stock coupling setter), nothing on the front end
+for GND; then the waveform gain's words when they differ (wpu_of: GND is
+gain word 0 with the offset word at the ground code, binary32 as the
+stock waveform setting computes it, so the frames read 0 V while that
+ground is within the 16-bit codes), 0x1004's lane filter flags for
+another bandwidth (all four for CH4's 20 MHz limit with CH4 alone; no
+FIR is enabled below 1 GSa/s with or without it), and the level pairs at
+the new scale and gain when the DAC was written or their words differ (a
+coupling alone writes none). A refused setting writes nothing; a
+front-end write or gear line that fails closes the bracket again and
+writes nothing more, in the start's application as in a change. For the
+offset or level alone it writes what set_offset and set_level write.
+
+These parts of CH4's vertical setting (the grid, the limits, Book and
+Cal, the range application) are a module of their own, mho::range, which
+first_frame re-exports, so that first_frame stays below 2000 lines (ADR
+0037).
+
+The limits follow the setting: offset_limit_nv is the stock limit by the
+record's input gain (1, 10, 20, 100 V; 20 V for input gain 3 above 50 up
+to 200 mV/div), and a setting is held to it within the data sheet's
+range of its scale (setting_limit_nv; nominal_offset_limit_nv alone
+before the records are read): on the stock records the two are the same,
+a record with a larger input gain than stock's at its scale does not
+widen the range. level_limits and the noise width take the scale.
+OffsetDac carries the record's input gain, and its check takes any grid
+key and that input gain's limit.
+
+The hand-over is format 3: the settings line holds the scale, coupling
+and bandwidth, the offset-dac line the input gain; a state whose DAC
+record is not of its scale, whose setting is outside its limits or whose
+CH4 gear code is not its input gain's is refused. oos-ui takes only the
+first target's vertical setting from it until it follows the others;
+bringup and mho-start configure the first target as before (the start
+refuses a coupling other than DC: AC and GND are a change after it).
+
+The start's sequence at the first target is unchanged: the dump of every
+bus event, front-end write, gear code, stream read and shadow of the six
+first-acquisition runs on the test board, of the ADC start, the front
+ends' read pass and the clock table is byte-identical before and after,
+and the pinned digests hold. Tests: the record selection per bank and
+model, each refusal; each input-gain path's writes in the stock order
+(28 for input 1 / VGA 2, the 0x20 word, gear 4, the zero and bandwidth
+fields, 0x73), input 3's and input 2's codes, input 0 / VGA 0's group;
+the offset limits by input gain and the data sheet's ranges over the
+whole grid; GND's waveform words; a change of the offset or level alone
+writing what set_offset and set_level write; a scale change (no triplet,
+gear, the new DAC code, the waveform words, the level pairs), a
+bandwidth change (triplet first, flags, every other 0x1004 bit kept);
+the coupling bit alone, GND, its offset word following the offset, and
+back; a smaller scale refusing an offset beyond its limit and writing
+the clamped one once with the new record's code; a failed range write
+and a failed gear line closing the bracket, in the start and in a
+change; register 7's mode at each write; the hand-over's new fields and
+refusals (the gear code).
+
+Behaviour: bringup and mho-start write and read what they wrote; bringup
+accepts the MHO934's calibration bank. No caller of the other settings
+yet. The DHO800/DHO900 are unchanged.
+---
+ docs/protocols/mho-acquisition.md |  56 +-
+ fpgad/src/mho/bringup.rs          |   8 +-
+ fpgad/src/mho/own.rs              |   2 +-
+ hal/src/mho/first_frame.rs        | 978 +++++++++++++++++++++---------
+ hal/src/mho/handover.rs           | 138 +++--
+ hal/src/mho/mod.rs                |   1 +
+ hal/src/mho/range.rs              | 468 ++++++++++++++
+ ui/src/board/mho/mod.rs           |  13 +-
+ ui/src/board/mho/own.rs           |  14 +-
+ 9 files changed, 1334 insertions(+), 344 deletions(-)
+ create mode 100644 hal/src/mho/range.rs
+
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index b8135b9f..4b5ba654 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -365,7 +365,8 @@ After the ADC start the stock driver layer finishes its start-up and its service
+ OOS composes the first one for one setting from the formulas and the unit's calibration, with no recording of the stock
+ system (`hal/src/mho/first_frame.rs`; the formulas and words are the stock services' for this setting): **CH4
+ alone** (mask 0x8, lane mode 1, ADC channel
+-mode 3), 1 MOhm, DC, probe 1, **50 mV/div**, full bandwidth (effective selector 14: MHO954, MHO984, MHO98), **200
++mode 3), 1 MOhm, DC, probe 1, **50 mV/div**, full bandwidth (effective selector 14: MHO954, MHO984, MHO98; 12 on the
++MHO934, with its bank 2 and triplet (3, 2, 9), not run on one), **200
+ us/div, 10,000 points** (5 MSa/s), Normal, zoom, logic analyzer, mask and band limit off, an **edge trigger on CH4**,
+ rising, noise rejection off, holdoff 8 ns, NORMAL sweep (AUTO on request). The vertical offset and the trigger level
+ are the bench's choice (0 and 0 by default, the traced case). In order:
+@@ -408,16 +409,49 @@ A frame is a 16-byte prefix (kept, not decoded) and 10,000 unsigned words; volts
+ increment` with the ground `32768 + offset x 7500 / scale` and the binary32 increment of 50 mV/div, 0x36dfb23b
+ (the calibration took effect through the front end's and the waveform gain's words; no second gain on the host).
+ 
+-**Another offset or trigger level on the configured board** (`Scope::set_offset`, `set_level`), within the first
+-target's limits: the offset within ±1 V (the stock limit at 50 mV/div on input-gain selector 0; the MHO900
+-Programming Guide gives ±1 V at 1 MOhm up to 65 mV/div), the level within 4.5 divisions either side of the screen's
+-centre, `-4.5 x scale - offset` to `4.5 x scale - offset` (the Programming Guide's range of the edge trigger's level);
+-anything else is refused before a write. An offset is CH4's 0x28 alone in a bracket of 0x1000 bit 8 of its own (the
+-code of step 2, from the same record zero and coefficient), then CH4's two level pairs again, because their codes
+-hold the offset; a level is the two pairs alone (step 3's formula). Both are made with no capture armed: the bracket's
+-0x1000 is also the acquisition's word, and the stock offset path's bracket is not serialised with its acquisition's
+-own writes to it. The screen's acquisition after the own start follows its offset and level with these, after the
+-stop sequence when a capture or its playback ran (docs/mho.md).
++**Another vertical setting of CH4 on the configured board** (`Scope::change`; `set_offset` and `set_level` for the
++offset or level alone). The scale is a key of the 1 MOhm grid (`board::scale_ladder`: the 1-2-5 decades with their
++fine steps, 1 mV/div to 10 V/div at the input, the Programming Guide's range with probe 1; a probe is the screen's
++factor). Its record is the first key at or above it in the bank of the bandwidth class (section 1.1's selection;
++selector 2 and bank 0 for the 20 MHz limit), read from the unit's files once (`first_frame::Book`) and checked before
++it is used: the key the grid's, the selectors within their fields, a pairing of input gain and VGA that the stock zero
++setter covers (input 0 with VGA 0 or 1, inputs 1 to 3 with VGA 2), a usable gain and coefficient, the offset DAC's
++codes at the offset limits inside its range. With another scale or bandwidth, step 2's application with that record
++(the triplet first only for another bandwidth: the stock scale setter writes none; the filter triplet of selector 2 is
++(0, 0, 5)):
++
++- the input gain: input 0 as in step 2; inputs 1 to 3 register 7's mode 0, then 0x20 bits 2:0 = 0, 4, 6 (input 1
++  also bits 15:13 = 5), then 0x23 bits 13:11 = 2 (18 range writes, one more than input 0);
++- the gear code of the input gain: 0, 4, 0, 1 for inputs 0 to 3;
++- the zero corrections of the pairing, from CH4's block of `cal_afe_zero` (0x8c bytes a channel): input 0 / VGA 0 at
++  0x3c (the first stage in 0x23, the VGA code in 0x35 bits 8:0, the SGA pair in 0x27, the MUX pair in 0x06), input 0 /
++  VGA 1 at 0x58 (step 2), inputs 1 to 3 / VGA 2 at 0x74 (the first stage in 0x26, the SGA and MUX pairs);
++- the bandwidth corrections of the input gain, from CH4's block of `cal_afe_bandwidth` (0x50 bytes): input 0 at 0x48
++  (0x24, 0x25), inputs 1 to 3 five words of their row of six at `(input - 1) x 0x18 + 4` (the LF trim 0x22 bits 15:8,
++  the MCC trim 0x20 bits 6:4, then 0x21 three times: the MHF high trim bits 11:7, the MHF low trim bits 6:0, the PK
++  trim bits 15:12); the MHF low trim is 0x73, the code the stock loader puts in place of the stored word for every
++  channel and input gain 1 to 3 at each start, and the row's first word (a DC trim) is not written, as by the stock
++  setter;
++- the offset DAC's code from the record's zero and the coefficient of its input gain (`cal_lsb`).
++
++Then the waveform gain's words when they differ (the record's gain, or GND), 0x1004's lane filter flags 23:20 for
++another bandwidth (all four set for CH4's 20 MHz limit with CH4 alone, as the stock acquisition configuration
++replicates it; no FIR is enabled below 1 GSa/s with or without the limit), and CH4's level pairs from the new scale and
++gain. DC and AC are register 7 bit 15 (1, 0), one write, as the stock coupling setter writes it; GND writes nothing to
++the front end and makes the waveform gain 0 with the offset word at the ground code `i32(f32(f32(offset) / f32(scale)) x
++7500 + 32768)`, so the frames read 0 V (while that ground lies within the 16-bit codes; beyond them, an offset of more
++than about 4.4 divisions, what the FPGA returns is not established). An offset alone is CH4's 0x28 in a bracket of its own, then the level pairs
++(their codes hold the offset); a level alone the two pairs; a coupling alone writes no level pair (their codes do not
++change). The limits: the offset within the stock limit of the
++record's input gain (±1, ±10, ±20, ±100 V for input gain 0 to 3; ±20 V for input gain 3 above 50 up to 200 mV/div)
++and within the data sheet's range of the scale; with the stock records' input gains the two are the same, the data
++sheet's ranges (±1 V up to 65 mV/div, ±10 V up to 274 mV/div,
++±20 V up to 2.79 V/div, ±100 V above); the level within 4.5 divisions either side of the screen's centre, `-4.5 x
++scale - offset` to `4.5 x scale - offset` (the Programming Guide's range of the edge trigger's level); anything else is
++refused before a write. Every change is made with no capture armed: the bracket's 0x1000 is also the acquisition's
++word, and the stock vertical setters' bracket is not serialised with its acquisition's own writes to it. A front-end
++write or gear line that fails closes the bracket again and writes nothing more. The start configures DC; the first
++target's own words (step 2) are this application at 50 mV/div with the triplet.
+ 
+ **Fields whose meaning is not known** carry the value the stock system writes there (gap G-ACQ-9): 0x1148 = 0xc0
+ after the stored average count, 0x131c bits 31:16 = 0x0578 beside the early codes, bit 30 of the main view's delay
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index f43c3fa4..99c1f744 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -872,8 +872,8 @@ pub(super) fn offset_level(args: &[String], sweep: ff::Sweep) -> Result<ff::Sett
+             v.parse::<i64>().map(|mv| mv.saturating_mul(1_000_000)).map_err(|_| format!("{} takes whole millivolts", k))
+         })
+     };
+-    let s = ff::Settings { offset_nv: nv("--offset-mv")?, level_nv: nv("--level-mv")?, sweep };
+-    ff::check_settings(&s)?;
++    let s = ff::Settings { offset_nv: nv("--offset-mv")?, level_nv: nv("--level-mv")?, sweep, vertical: ff::FIRST };
++    ff::check_settings(&s, ff::nominal_offset_limit_nv(s.vertical.scale_nv))?;
+     Ok(s)
+ }
+ 
+@@ -980,7 +980,7 @@ pub(super) fn first_frame_files(
+     let z = load("cal_afe_zero.hex")?;
+     let b = load("cal_afe_bandwidth.hex")?;
+     let a = load("cal_adc.hex")?;
+-    let c = ff::cal(&v, &l, &z, &b, &a, selector)?;
++    let c = ff::cal(&v, &l, &z, &b, &a, selector, &ff::FIRST)?;
+     let what = format!(
+         "model {}, {} (CH4 50 mV/div: bank {} record {})",
+         name,
+@@ -1874,7 +1874,7 @@ mod tests {
+         assert_eq!((c.selection.slot, c.record.gain), (430, 1.25));
+         assert!(what.contains("model MHO984") && what.contains("bank 3 record 430"), "{}", what);
+         let e = first_frame_inputs(Some("MHO934"), &[&d]).unwrap_err();
+-        assert!(e.contains("selector at 50 mV/div is 12"), "{}", e);
++        assert!(e.contains("bank 2 record 430 holds another key"), "the MHO934's bank: {}", e);
+         assert!(first_frame_inputs(Some("XYZ"), &[&d]).is_err());
+         std::fs::write(format!("{}/cal_lsb.hex", d), b"short").unwrap();
+         let e = first_frame_inputs(Some("MHO984"), &[&d]).unwrap_err();
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+index 398c5cf9..441ef151 100644
+--- a/fpgad/src/mho/own.rs
++++ b/fpgad/src/mho/own.rs
+@@ -390,7 +390,7 @@ mod tests {
+     #[test]
+     fn the_offset_and_level_are_whole_millivolts_within_the_limits() {
+         let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+-        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto });
++        assert_eq!(settings(&a(&["--yes"])).unwrap(), ff::Settings { offset_nv: 0, level_nv: 0, sweep: ff::Sweep::Auto, vertical: ff::FIRST });
+         let s = settings(&a(&["--offset-mv", "-150", "--level-mv", "150", "--yes"])).unwrap();
+         assert_eq!((s.offset_nv, s.level_nv, s.sweep), (-150_000_000, 150_000_000, ff::Sweep::Auto));
+         assert!(settings(&a(&["--offset-mv", "1000", "--level-mv", "-1225"])).is_ok());
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index f014a37a..b21ad498 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -25,13 +25,26 @@
+ //! **The state outlives one run.** `start` configures the first target and arms nothing; the shadows it leaves
+ //! (`Scope`, every word the sequence owns) go on with captures, looks at the readable-frame gate, reads, stops and
+ //! sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same operation `run` makes, and with
+-//! another offset or trigger level within the first target's limits (`Scope::set_offset`, `set_level`: the offset
+-//! DAC's code and the level pairs from the same formulas as the start's). `run` is `start` (with census 4), one
+-//! Single, the Run and the stop.
++//! another vertical setting of CH4 (`Scope::change`): the offset, the trigger level, every scale of the 1 MOhm grid
++//! (1 mV/div to 10 V/div at the input), DC, AC or GND coupling and the 20 MHz limit, each word from the same formulas
++//! as the start's and the unit's calibration record of the setting (`Book::cal`). `run` is `start` (with census 4),
++//! one Single, the Run and the stop.
++//!
++//! **CH4's vertical setting** (`Vertical`) follows the stock vertical service. The record of a scale is the first key of
++//! the grid at or above it in the bank of the bandwidth class (`calfiles::select`; the 20 MHz limit selects bank 0);
++//! its fields select the front end's range (`afe_range`: input gain, VGA, ATT, SGA, SGAR, MUX, MUXR, as the stock range
++//! setter writes them), the gear code of its input gain (`GEAR_HIZ`), the zero corrections of its pairing of input gain
++//! and VGA and the bandwidth corrections of its input gain (`cal_afe_zero.hex`, `cal_afe_bandwidth.hex`); its gain the
++//! waveform gain (`wpu`) and the trigger level's codes; its zero code with the coefficient of its input gain the offset
++//! DAC's code (`OffsetDac`), whose limit is the stock limit of that input gain at that scale (`offset_limit_nv`). The
++//! coupling is register 7's bit 15 (DC 1, AC 0); GND leaves the front end as it is and makes the waveform gain 0 with
++//! the offset word at the ground code, as the stock waveform setting does (`wpu_of`). The 20 MHz limit is the filter
++//! triplet of selector 2, the records of bank 0 and the lane filter flags of 0x1004; no FIR is enabled at the rates of
++//! this module (the stock rule enables none below 1 GSa/s).
+ //!
+ //! **What OOS adds** (stop where stock carries on): the inputs are checked before the first write (the record's key
+ //! and selectors, the gain, the coefficient and the offset DAC's codes at the offset limits, the mode-3 fields, the
+-//! offset and level within the first target's limits); a trigger that does not come within the limit stops the step, and so does
++//! offset and level within the setting's limits); a trigger that does not come within the limit stops the step, and so does
+ //! a read that returns another size than the frames asked for. Right after the ADC channel-mode writes it reads every
+ //! ADC register but the OTP group twice (census 4, read only, `CENSUS`), so that the ADCs' state in this channel mode
+ //! can be compared with the stock system's in the same mode; a read without its valid bit stops the step. Nothing
+@@ -41,8 +54,8 @@
+ //! word (`spu::SCU_MASK_OFF`) has not run.
+ 
+ use super::adc_start::{self as start, Fpga, Mode0, Shadows};
+-use super::{acq, afe_init, calfiles};
+-use crate::dho::afe::Rec;
++pub use super::range::*;
++use super::{acq, afe_init};
+ 
+ /// The setting: CH4 (CPU channel index 3, mask 0x8, lane mode 1, one lane), 1 MOhm, DC, probe 1, 50 mV/div at the
+ /// input, full bandwidth (effective bandwidth selector 14 on the MHO954, MHO984 and MHO98), 200 µs/div, an explicit
+@@ -63,8 +76,6 @@ pub const CLOCK_CYCLE_FS: i64 = 4_000_000;
+ /// The DDR burst-point count and memory budget of the stock tables.
+ pub const BURST_POINTS: u32 = 32;
+ pub const MEMORY_BUDGET: u32 = 0x0200_0000;
+-/// The offset limit at 50 mV/div with input-gain selector 0 (the stock scale and offset limits), nV.
+-pub const OFFSET_LIMIT_NV: i64 = 1_000_000_000;
+ /// The trigger level's limit around the screen's centre, tenths of a division: the MHO900 Programming Guide gives the
+ /// edge trigger's level range on an analog channel as (-4.5 x scale - offset) to (4.5 x scale - offset).
+ pub const LEVEL_LIMIT_TENTHS: i64 = 45;
+@@ -107,13 +118,14 @@ pub enum Sweep {
+     Normal,
+ }
+ 
+-/// The settings a bench run chooses within the setting: the vertical offset and the trigger level (both at the input,
+-/// nV), the sweep.
++/// The settings within the first target's horizontal and trigger setting: CH4's offset and the trigger level (both at
++/// the input, nV), the sweep, CH4's vertical setting.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Settings {
+     pub offset_nv: i64,
+     pub level_nv: i64,
+     pub sweep: Sweep,
++    pub vertical: Vertical,
+ }
+ 
+ // ---- the formulas of the setting (the stock timing formulas)
+@@ -268,78 +280,6 @@ pub fn auto_ticks(timebase_fs: i64, holdoff_fs: i64) -> (u32, u32) {
+ 
+ // ---- the unit's calibration (S1's reader)
+ 
+-/// The checked calibration inputs of the setting.
+-#[derive(Clone, Debug, PartialEq)]
+-pub struct Cal {
+-    pub selection: calfiles::Selection,
+-    pub record: Rec,
+-    /// The offset DAC's volts per count for CH4 at the record's input-gain selector (`cal_lsb.hex`).
+-    pub lsb: f64,
+-    /// The zero corrections of input 0 with VGA 1 (`cal_afe_zero.hex`, seven words from 0x1fc) and the bandwidth
+-    /// corrections of input 0 (`cal_afe_bandwidth.hex`, 0x138 and 0x13c).
+-    pub zero: [u32; 7],
+-    pub bandwidth: [u32; 2],
+-    pub mode3: Mode0,
+-}
+-
+-/// Where the zero and bandwidth corrections of CH4's input 0 (with VGA 1) are in their payloads.
+-pub const ZERO_AT: usize = 3 * 0x8c + 0x58;
+-pub const BANDWIDTH_AT: usize = 3 * 0x50 + 0x48;
+-
+-/// The checked inputs from the payloads (`calfiles::check`) of `cal_vertical`, `cal_lsb`, `cal_afe_zero`,
+-/// `cal_afe_bandwidth` and `cal_adc`, for a model of full-bandwidth selector `model`. Refused, naming the reason and no
+-/// value: a model whose effective selector is not 14 (the filter triplet and record known for this setting), a record
+-/// whose key is not the grid's, a record off the path this module covers (input-gain selector 0, VGA 1: the zero
+-/// corrections' group read here), a selector out of its field, a gain that is not finite and positive or whose
+-/// effective gain overflows binary32, an offset-DAC coefficient that is 0 or not finite, a mode-3 field out of its
+-/// setter's range, offset-DAC inputs that fail `OffsetDac::check`.
+-pub fn cal(vertical: &[u8], lsb: &[u8], zero: &[u8], bandwidth: &[u8], adc: &[u8], model: u32) -> Result<Cal, String> {
+-    let selection = calfiles::select(model, false, CHANNEL, SCALE_NV).ok_or("no record for CH4 at 50 mV/div")?;
+-    if selection.selector != SELECTOR {
+-        return Err(format!(
+-            "the model's effective bandwidth selector at 50 mV/div is {}, not {}: the setting is known for {} only",
+-            selection.selector, SELECTOR, SELECTOR
+-        ));
+-    }
+-    let record = calfiles::record(vertical, &selection).ok_or("cal_vertical.hex: the record is outside the payload")?;
+-    if record.key != selection.key_nv {
+-        return Err(format!(
+-            "cal_vertical.hex: bank {} record {} holds another key than the grid's",
+-            selection.bank, selection.slot
+-        ));
+-    }
+-    let [input, vga, att, sga, sgar, mux, muxr, _] = record.g;
+-    if input != 0 || vga != 1 {
+-        return Err("cal_vertical.hex: the record is not on input 0 with VGA 1, the path this step covers".into());
+-    }
+-    if [att, sga, sgar, muxr].iter().any(|v| !(0..=3).contains(v)) || !(0..=7).contains(&mux) {
+-        return Err("cal_vertical.hex: a range selector of the record is outside its field".into());
+-    }
+-    let g = record.gain;
+-    if !g.is_finite() || g <= 0.0 || !((if g < 2.0 { g } else { g / 2.0 }) as f32).is_finite() {
+-        return Err("cal_vertical.hex: the record's gain is not usable (not finite and positive)".into());
+-    }
+-    let lsb = calfiles::lsb(lsb, false, CHANNEL, input as usize).ok_or("cal_lsb.hex: no coefficient")?;
+-    if !lsb.is_finite() || lsb == 0.0 {
+-        return Err("cal_lsb.hex: the offset-DAC coefficient is 0 or not finite".into());
+-    }
+-    let word = |b: &[u8], o: usize| crate::try_bytes_at(b, o).map(u32::from_le_bytes);
+-    let zero: [u32; 7] = (0..7)
+-        .map(|k| word(zero, ZERO_AT + 4 * k))
+-        .collect::<Option<Vec<u32>>>()
+-        .and_then(|v| v.try_into().ok())
+-        .ok_or("cal_afe_zero.hex: the payload is too short")?;
+-    let bandwidth: [u32; 2] = [word(bandwidth, BANDWIDTH_AT), word(bandwidth, BANDWIDTH_AT + 4)]
+-        .into_iter()
+-        .collect::<Option<Vec<u32>>>()
+-        .and_then(|v| v.try_into().ok())
+-        .ok_or("cal_afe_bandwidth.hex: the payload is too short")?;
+-    let mode3 = start::mode_fields(adc, 3)?;
+-    let c = Cal { selection, record, lsb, zero, bandwidth, mode3 };
+-    OffsetDac::of(&c).check().map_err(|e| format!("cal_vertical.hex and cal_lsb.hex: {}", e))?;
+-    Ok(c)
+-}
+-
+ // ---- vertical arithmetic (sample conversion)
+ 
+ /// The waveform gain stage of a ready acquisition from the record's gain: the ADC gain code (1 below 2, else 2 with
+@@ -362,6 +302,20 @@ pub fn wpu(gamma: f64) -> Wpu {
+     Wpu { code, effective, gain_word, offset_word }
+ }
+ 
++/// The waveform gain stage with the coupling: `wpu` for DC and AC; for GND the stock waveform setting's substitution,
++/// the ADC gain code and the saved effective gain as `wpu`, the gain word 0 and the offset word the ground code of the
++/// offset, `i32(f32(f32(O) / f32(S)) * 7500 + 32768)` in binary32: with the ground within the 16-bit codes every sample
++/// reads it, 0 V at the input; with 0 V beyond the codes' range (an offset of more than about 4.4 divisions) what the
++/// FPGA returns for an offset word outside 0..65535 is not established (the trace is off the screen either way).
++pub fn wpu_of(gamma: f64, coupling: Coupling, offset_nv: i64, scale_nv: i64) -> Wpu {
++    let w = wpu(gamma);
++    if coupling != Coupling::Gnd {
++        return w;
++    }
++    let ground = (offset_nv as f32 / scale_nv as f32) * 7500.0f32 + 32768.0f32;
++    Wpu { gain_word: 0, offset_word: ground as i32 as u32, ..w }
++}
++
+ /// 0x105c for code 1 or 2 in lane mode 1 (the sample packer: the byte 85 * code in all four bytes).
+ pub fn coarse_gain_word(code: u8) -> u32 {
+     (85 * (code as u32 % 4)) * 0x0101_0101
+@@ -418,27 +372,35 @@ pub fn noise_delta(scale: i64, width: f32) -> i64 {
+ }
+ 
+ /// The level words of the setting's edge with the waveform gain's effective gain `gain`: centred on the level plus the
+-/// offset (the comparator compares codes, whose ground the offset moves), noise rejection off.
++/// offset (the comparator compares codes, whose ground the offset moves), noise rejection off, at the setting's scale.
+ pub fn levels(s: &Settings, gain: f64) -> (u32, u32) {
+     let centre = s.level_nv.wrapping_add(s.offset_nv);
+-    level_words(centre, noise_delta(SCALE_NV, NOISE_OFF_DIV), SCALE_NV, gain)
++    let scale = s.vertical.scale_nv;
++    level_words(centre, noise_delta(scale, NOISE_OFF_DIV), scale, gain)
+ }
+ 
+-/// The trigger level's range at the offset `offset_nv`, nV at the input: `LEVEL_LIMIT_TENTHS` of a division either
+-/// side of the screen's centre, which is at minus the offset.
+-pub fn level_limits(offset_nv: i64) -> (i64, i64) {
+-    let half = SCALE_NV * LEVEL_LIMIT_TENTHS / 10;
++/// The trigger level's range at the offset `offset_nv` and the scale `scale_nv`, nV at the input: `LEVEL_LIMIT_TENTHS`
++/// of a division either side of the screen's centre, which is at minus the offset.
++pub fn level_limits(offset_nv: i64, scale_nv: i64) -> (i64, i64) {
++    let half = scale_nv.saturating_mul(LEVEL_LIMIT_TENTHS) / 10;
+     (-half - offset_nv, half - offset_nv)
+ }
+ 
+-/// The setting within the first target's limits: the offset within ±`OFFSET_LIMIT_NV` (the stock limit at 50 mV/div,
+-/// input-gain selector 0), the level within `level_limits` of that offset. Err names the limit (the setting's values,
+-/// no unit data).
+-pub fn check_settings(s: &Settings) -> Result<(), String> {
+-    if s.offset_nv.unsigned_abs() > OFFSET_LIMIT_NV as u64 {
+-        return Err(format!("the offset is beyond ±{} mV at 50 mV/div", OFFSET_LIMIT_NV / 1_000_000));
++/// The setting within its limits: the scale on the grid, the offset within ±`limit_nv` (the setting's offset limit,
++/// `Cal::offset_limit_nv`, or before the records are read `nominal_offset_limit_nv`), the level within `level_limits`
++/// of that offset and scale. Err names the limit (the setting's values, no unit data).
++pub fn check_settings(s: &Settings, limit_nv: i64) -> Result<(), String> {
++    let scale = s.vertical.scale_nv;
++    if !on_grid(scale) {
++        return Err(format!(
++            "the scale {} mV/div is not on the 1 MOhm grid (1 mV/div to 10 V/div)",
++            scale as f64 / 1e6
++        ));
++    }
++    if s.offset_nv.unsigned_abs() > limit_nv as u64 {
++        return Err(format!("the offset is beyond ±{} mV at {} mV/div", limit_nv / 1_000_000, scale as f64 / 1e6));
+     }
+-    let (lo, hi) = level_limits(s.offset_nv);
++    let (lo, hi) = level_limits(s.offset_nv, scale);
+     if !(lo..=hi).contains(&s.level_nv) {
+         return Err(format!(
+             "the trigger level is outside {} to {} mV at the offset {} mV (4.5 divisions either side of the screen's \
+@@ -454,33 +416,42 @@ pub fn check_settings(s: &Settings) -> Result<(), String> {
+ /// The front-end register of the offset DAC, written whole.
+ pub const OFFSET_DAC: u8 = 0x28;
+ 
+-/// The offset DAC's inputs from the unit's calibration (`Cal`): the record's key and zero code, the volts per count of
+-/// CH4 at the record's input-gain selector. A process that goes on from a handed-over board composes its codes from
+-/// them as the first acquisition does.
++/// The offset DAC's inputs from the unit's calibration (`Cal`): the record's key (the setting's scale, a key of the
++/// grid) and zero code, the record's input-gain selector and the volts per count of CH4 at it. A process that goes on
++/// from a handed-over board composes its codes from them as the first acquisition does.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct OffsetDac {
+     pub key: i64,
+     pub zero: i32,
+     pub lsb: f64,
++    pub input: usize,
+ }
+ 
+ impl OffsetDac {
+     pub fn of(cal: &Cal) -> OffsetDac {
+-        OffsetDac { key: cal.record.key, zero: cal.record.zero, lsb: cal.lsb }
++        OffsetDac { key: cal.record.key, zero: cal.record.zero, lsb: cal.lsb, input: cal.input() }
+     }
+ 
+-    /// The DAC code of `offset_nv` at the setting's scale (`offset_dac`).
++    /// The DAC code of `offset_nv` at the record's scale (`offset_dac` with the key as the scale: a ratio of 1).
+     pub fn code(&self, offset_nv: i64) -> u16 {
+-        offset_dac(self.key, SCALE_NV, offset_nv, self.zero, self.lsb)
++        offset_dac(self.key, self.key, offset_nv, self.zero, self.lsb)
++    }
++
++    /// The offset limit of the record's scale and input gain (`setting_limit_nv`).
++    pub fn limit_nv(&self) -> i64 {
++        setting_limit_nv(self.key, self.input)
+     }
+ 
+-    /// The inputs as the first target's calibration must give them: the record's key the setting's grid key (the
+-    /// scale itself, so that the key ratio is 1), the zero code within the DAC's range, the coefficient finite and
+-    /// nonzero, and the codes of the offset limits (±`OFFSET_LIMIT_NV`) inside the DAC's range before its clamp, so
+-    /// that every offset within the limits has a code of its own. Err names the check, no value.
++    /// The inputs as a setting's calibration must give them: the record's key a key of the grid (the setting's scale,
++    /// so that the key ratio is 1), the input gain 0 to 3, the zero code within the DAC's range, the coefficient finite
++    /// and nonzero, and the codes of the offset limits (±`limit_nv`) inside the DAC's range before its clamp, so that
++    /// every offset within the limits has a code of its own. Err names the check, no value.
+     pub fn check(&self) -> Result<(), String> {
+-        if self.key != SCALE_NV {
+-            return Err("the offset DAC's record key is not the first target's scale".into());
++        if !on_grid(self.key) {
++            return Err("the offset DAC's record key is not a scale of the grid".into());
++        }
++        if self.input > 3 {
++            return Err("the offset DAC's input gain is not 0 to 3".into());
+         }
+         if !(0..=0xffff).contains(&self.zero) {
+             return Err("the offset DAC's zero code is outside the DAC's range".into());
+@@ -488,7 +459,7 @@ impl OffsetDac {
+         if !self.lsb.is_finite() || self.lsb == 0.0 {
+             return Err("the offset DAC's coefficient is 0 or not finite".into());
+         }
+-        let limit = OFFSET_LIMIT_NV as f64 / 1e9;
++        let limit = self.limit_nv() as f64 / 1e9;
+         let inside = |v: f64| (0.0..=65535.0).contains(&(f64::from(self.zero) - v / self.lsb));
+         if !inside(limit) || !inside(-limit) {
+             return Err("the offset DAC's codes at the offset limits fall outside the DAC's range".into());
+@@ -497,7 +468,7 @@ impl OffsetDac {
+     }
+ }
+ 
+-// ---- CH4's front end (the range application at 50 mV/div)
++// ---- CH4's front end (the range application of a record on the 1 MOhm path)
+ 
+ /// One operation of the front-end application: a whole-register write to CH4's chip, the bracket of 0x1000 bit 8, a
+ /// gear code for CH4.
+@@ -631,87 +602,6 @@ pub fn afe_ch4_with(s: &mut [u16; 0x40], cal: &Cal, dac: u16, o: &Overrides) ->
+     Ok(ops)
+ }
+ 
+-/// The path of the setting's filter triplet: effective bandwidth selector 14 on the high-impedance path, (3, 3, 11) in
+-/// 0x2e bits 7:6, 10:9 and 5:0 (`afe_init::filter_triplet`).
+-pub const HIGH_IMPEDANCE: bool = true;
+-/// The gear codes of the high-impedance path by the stock gear table's index (the input-gain selector plus 1).
+-pub const GEAR_HIZ: [u8; 5] = [2, 0, 4, 0, 1];
+-
+-/// The register-7 input mode (`S[7] & 0x6000`) the high-impedance range steps write: input 0, VGA 0 and 1, SGA 0 and 1
+-/// give 0x4000; VGA 2, SGA 2 and 3 give 0.
+-fn hiz_mode(low: bool) -> u16 {
+-    if low {
+-        0x4000
+-    } else {
+-        0
+-    }
+-}
+-
+-/// The operations of the application from CH4's shadows `s` (indexed by register, from the front ends' set-up:
+-/// `afe_init::shadows_after`), updated as it goes: the filter triplet; the bracket; the range of the record (low
+-/// impedance released, high impedance selected for the mode register 7 holds, input gain 0, VGA, ATT, SGA, SGAR, MUX,
+-/// MUXR, buffer); the gear code; the seven zero and bandwidth corrections; the bracket closed; then the offset DAC in a
+-/// bracket of its own. Err when register 7's shadow has bit 13 set (the branch that reads register 0) or bit 8 of
+-/// 0x1000 would not be clear at the start (the caller checks that).
+-pub fn afe_ch4(s: &mut [u16; 0x40], cal: &Cal, dac: u16) -> Result<Vec<AfeOp>, String> {
+-    if s[7] & 1 << 13 != 0 {
+-        return Err("CH4's register 7 shadow has bit 13 set: the range would read register 0 (not covered)".into());
+-    }
+-    let mut ops = Vec::new();
+-    fn upd(ops: &mut Vec<AfeOp>, s: &mut [u16; 0x40], reg: u8, clear: u16, set: u16) {
+-        s[reg as usize] = (s[reg as usize] & !clear) | set;
+-        ops.push(AfeOp::Write(reg, s[reg as usize]));
+-    }
+-    let tr = afe_init::filter_triplet(SELECTOR, HIGH_IMPEDANCE).ok_or("no filter triplet for the selector")?;
+-    upd(&mut ops, s, afe_init::FILTER_REG, afe_init::FILTER_MASK, tr.bits());
+-    let [_, vga, att, sga, sgar, mux, muxr, _] = cal.record.g.map(|v| v as u16);
+-    ops.push(AfeOp::Bracket(true));
+-    // low impedance released: 0x2f bit 0 clear, 0x2c bits 15:14 and 11:10 set, 0x2d bits 15:14 set
+-    upd(&mut ops, s, 0x2f, 0x0001, 0);
+-    upd(&mut ops, s, 0x2c, 0, 0xcc00);
+-    upd(&mut ops, s, 0x2d, 0, 0xc000);
+-    // high impedance selected for the input mode register 7 holds (0: field codes 2; 0x4000: 5, 0, 0)
+-    let m = s[7] & 0x4000;
+-    let (f23, f29, f2a) = if m == 0 { (2, 2, 2) } else { (5, 0, 0) };
+-    upd(&mut ops, s, 0x23, 0x3800, f23 << 11);
+-    upd(&mut ops, s, 0x29, 0x0300, f29 << 8);
+-    upd(&mut ops, s, 0x2a, 0xf000, f2a << 12);
+-    // input gain 0: register 7's mode for input 0, then 0x23 bits 13:11 = 5
+-    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(true));
+-    upd(&mut ops, s, 0x23, 0x3800, 5 << 11);
+-    // VGA: register 7's mode (no write for VGA 3), then 0x29 bits 9:8
+-    if vga < 3 {
+-        upd(&mut ops, s, 0x07, 0x6000, hiz_mode(vga < 2));
+-    }
+-    upd(&mut ops, s, 0x29, 0x0300, (vga & 3) << 8);
+-    // ATT: 0x29 bits 7:6
+-    upd(&mut ops, s, 0x29, 0x00c0, (att & 3) << 6);
+-    // SGA: register 7's mode, then 0x2a bits 13:12; SGAR: 0x2a bits 15:14
+-    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(sga < 2));
+-    upd(&mut ops, s, 0x2a, 0x3000, (sga & 3) << 12);
+-    upd(&mut ops, s, 0x2a, 0xc000, (sgar & 3) << 14);
+-    // MUX, MUXR: 0x2e bits 13:11, 15:14
+-    upd(&mut ops, s, 0x2e, 0x3800, (mux & 7) << 11);
+-    upd(&mut ops, s, 0x2e, 0xc000, (muxr & 3) << 14);
+-    // buffer on: 0x2b bits 14, 11, 10
+-    upd(&mut ops, s, 0x2b, 0, 0x4c00);
+-    ops.push(AfeOp::Gear(GEAR_HIZ[1]));
+-    let z = cal.zero.map(|w| w as u16);
+-    let b = cal.bandwidth.map(|w| w as u16);
+-    upd(&mut ops, s, 0x23, 0x07ff, (z[0] & 1) << 10 | (z[1] & 0x3ff));
+-    upd(&mut ops, s, 0x29, 0xfc00, ((z[2] >> 3) & 63) << 10);
+-    upd(&mut ops, s, 0x35, 0x0e00, (z[2] & 7) << 9);
+-    upd(&mut ops, s, 0x27, 0x7f7f, (z[3] & 0x7f) << 8 | (z[4] & 0x7f));
+-    upd(&mut ops, s, 0x06, 0x7f7f, (z[5] & 0x7f) | (z[6] & 0x7f) << 8);
+-    upd(&mut ops, s, 0x24, 0x03ff, b[0] & 0x3ff);
+-    upd(&mut ops, s, 0x25, 0x03ff, b[1] & 0x3ff);
+-    ops.push(AfeOp::Bracket(false));
+-    ops.push(AfeOp::Bracket(true));
+-    upd(&mut ops, s, 0x28, 0xffff, dac);
+-    ops.push(AfeOp::Bracket(false));
+-    Ok(ops)
+-}
+-
+ // ---- the frames (the analog frame format, from the setting to the samples)
+ 
+ /// The bytes of one ordinary main frame of `points` per lane and `lanes` lanes: a 16-byte prefix and the words.
+@@ -1021,6 +911,8 @@ pub mod spu {
+     pub const INVERSION: u32 = 0xf << INVERSION_SHIFT;
+     /// The hardware-version word's value (`HW_VERSION`) with which all four lanes' inversion flags are set.
+     pub const INVERTING_VERSION: u32 = 0xf;
++    /// The lane filter flags: with CH4 alone the stock acquisition configuration sets all four for CH4's 20 MHz limit
++    /// and clears them otherwise (`filter_flags`).
+     pub const FILTER_FLAGS: u32 = 0xf << 20;
+     pub const ADC_ORDERING: u32 = 1 << 26;
+     /// The four AFE offset words and their midscale.
+@@ -1312,6 +1204,19 @@ impl<I: Io> Seq<'_, I> {
+         Ok(())
+     }
+ 
++    /// `front_end` of `ops`; after a failure with 0x1000's bit 8 left set, 0x1000 written back as before them.
++    fn bracketed(&mut self, ops: &[AfeOp]) -> Result<(), String> {
++        let before = self.s.fpga.s1000;
++        self.front_end(ops).map_err(|e| {
++            if self.s.fpga.s1000 != before {
++                self.w1000(before);
++                format!("{}; the bracket closed again", e)
++            } else {
++                e
++            }
++        })
++    }
++
+     /// The edge trigger on CH4, rising, noise rejection off, DC, holdoff 8 ns (as the stock trigger service composes
+     /// it, 24 writes and one read): the level pairs of CH4's banks A and B, the peak-output selection (0x1004
+     /// bit 14 = rising); the event clears of engines A and B; the processing bypass cleared (an analog source with DC);
+@@ -1376,7 +1281,15 @@ impl<I: Io> Seq<'_, I> {
+     /// The scope configuration: ADC channel mode 3 (`adc_start::apply_mode3`), the acquisition, the horizontal words,
+     /// the waveform gain, the mask unit off and the system words, in the stock order (timing preparation, acquisition
+     /// control, sample processing).
+-    fn configure(&mut self, v: &View, w: &Wpu, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
++    fn configure(
++        &mut self,
++        v: &View,
++        w: &Wpu,
++        band: Band,
++        s: &mut Shadows,
++        m3: &Mode0,
++        census: bool,
++    ) -> Result<(), String> {
+         // the ADC configuration: the mask from 0 to 0x8: ADC channel mode 3 at the prepared rate (bypass branch)
+         let mut fpga = self.s.fpga;
+         let done = start::apply_mode3(&mut *self.io, s, &mut fpga, m3)?;
+@@ -1405,7 +1318,7 @@ impl<I: Io> Seq<'_, I> {
+         self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
+         let inversion = if self.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
+         self.w1004((self.s.s1004 & !spu::INVERSION) | inversion << spu::INVERSION_SHIFT);
+-        self.w1004(self.s.s1004 & !spu::FILTER_FLAGS);
++        self.w1004((self.s.s1004 & !spu::FILTER_FLAGS) | filter_flags(band));
+         let (control, low) = if v.rate > spu::LOW_RATE_BASE {
+             (spu::HIGH_RATE_PATH | (LANE_MAX_RATE / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
+         } else {
+@@ -1485,7 +1398,21 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::TRANSMIT_MAIN, tx8(v.points));
+         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
+         self.w(spu::MULTIPLIER, spu::multipliers(false, 1, 1));
+-        // the waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes
++        self.wpu(w);
++        // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
++        self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
++        self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
++        self.s.s4020 = (self.s.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
++        self.w(spu::SCU_MASK, self.s.s4020);
++        self.s.s611c &= !spu::MASK_OUTPUT_SELECT;
++        self.w(spu::MASK_OUTPUT, self.s.s611c);
++        // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
++        self.w4008(self.s.s4008 & !ZOOM);
++        Ok(())
++    }
++
++    /// The waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes.
++    fn wpu(&mut self, w: &Wpu) {
+         self.s.fpga.s105c = coarse_gain_word(w.code);
+         self.w(start::COARSE_GAIN, self.s.fpga.s105c);
+         for (regs, word) in [
+@@ -1498,16 +1425,6 @@ impl<I: Io> Seq<'_, I> {
+                 self.w(r, word);
+             }
+         }
+-        // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
+-        self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
+-        self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
+-        self.s.s4020 = (self.s.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
+-        self.w(spu::SCU_MASK, self.s.s4020);
+-        self.s.s611c &= !spu::MASK_OUTPUT_SELECT;
+-        self.w(spu::MASK_OUTPUT, self.s.s611c);
+-        // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
+-        self.w4008(self.s.s4008 & !ZOOM);
+-        Ok(())
+     }
+ 
+     fn scu(&mut self, sweep: Sweep) {
+@@ -1745,40 +1662,117 @@ impl Scope {
+         self.with(io, |s| s.auto(sweep))
+     }
+ 
+-    /// CH4's offset `s.offset_nv` on the configured first target, as the application ends: the DAC code
++    /// CH4's offset `s.offset_nv` at the configured scale, as the application ends: the DAC code
+     /// (`OffsetDac::code`) to CH4's `OFFSET_DAC` in a bracket of 0x1000 bit 8 of its own; then CH4's level pairs again
+     /// for `s.level_nv` (`levels`, with the waveform gain's effective gain `gain`), since their codes are composed from
+-    /// the offset. Nothing is written when `s` is outside the first target's limits (`check_settings`) or bit 8 is
+-    /// set. Call it with no capture armed: 0x1000 is the acquisition's word too. The DAC code, or Err with the reason:
+-    /// after a failed DAC write the bracket is closed again (0x1000 as before the change) and no level is written, and
+-    /// the caller stops the board.
++    /// the offset. Nothing is written when `s` is outside its limits (`check_settings` with the DAC's limit), its scale
++    /// is not the DAC record's or bit 8 is set. Call it with no capture armed: 0x1000 is the acquisition's word too. The
++    /// DAC code, or Err with the reason: after a failed DAC write the bracket is closed again (0x1000 as before the
++    /// change) and no level is written, and the caller stops the board.
+     pub fn set_offset(&mut self, io: &mut impl Io, dac: &OffsetDac, gain: f64, s: &Settings) -> Result<u16, String> {
+-        check_settings(s)?;
++        if dac.key != s.vertical.scale_nv {
++            return Err("the offset DAC's record is not of the setting's scale".into());
++        }
++        check_settings(s, dac.limit_nv())?;
+         let code = dac.code(s.offset_nv);
+         let (a, b) = levels(s, gain);
+         self.with(io, |q| {
+-            let before = q.s.fpga.s1000;
+-            if let Err(e) = q.front_end(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])
+-            {
+-                if q.s.fpga.s1000 != before {
+-                    q.w1000(before);
+-                    return Err(format!("{}; the bracket closed again", e));
+-                }
+-                return Err(e);
+-            }
++            q.bracketed(&[AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, code), AfeOp::Bracket(false)])?;
+             q.levels(a, b);
+             Ok(code)
+         })
+     }
+ 
+     /// The trigger level `s.level_nv` at the offset `s.offset_nv`: CH4's level pairs (`levels`, with the effective gain
+-    /// `gain`). Nothing is written when `s` is outside the first target's limits (`check_settings`). The words written.
+-    pub fn set_level(&mut self, io: &mut impl Io, gain: f64, s: &Settings) -> Result<(u32, u32), String> {
+-        check_settings(s)?;
++    /// `gain`). Nothing is written when `s` is outside its limits (`check_settings` with `limit_nv`). The words written.
++    pub fn set_level(
++        &mut self,
++        io: &mut impl Io,
++        gain: f64,
++        limit_nv: i64,
++        s: &Settings,
++    ) -> Result<(u32, u32), String> {
++        check_settings(s, limit_nv)?;
+         let (a, b) = levels(s, gain);
+         self.with(io, |q| q.levels(a, b));
+         Ok((a, b))
+     }
++
++    /// CH4's vertical setting from `from` (configured on the board, with its calibration inputs `from_cal`) to `to`
++    /// (`to_cal`, `Book::cal` of its vertical setting), with CH4's front-end shadows `afe` (updated when it succeeds), as
++    /// the stock vertical setters write it: with another scale or bandwidth the range application of the new record
++    /// (`afe_range`; the filter triplet first with another bandwidth) with the offset DAC's code; with the offset alone
++    /// the DAC code in its bracket; with another coupling register 7's coupling bit (`coupling_op`, nothing for GND);
++    /// the waveform gain's words when they differ (`wpu_of`: another record's gain, GND entered or left, GND's offset
++    /// word); with another bandwidth 0x1004's lane filter flags; then CH4's level pairs (`levels`) with the new
++    /// effective gain, when the DAC was written (their codes hold the offset, as `set_offset` writes them) or their
++    /// words differ. During a range application the DAC holds the previous record's code until the application's own
++    /// DAC bracket, as in the stock setter, which re-sends the offset after the range. Nothing is written when `to` is outside its limits (`check_settings` with `to_cal`'s offset limit),
++    /// `to_cal` is not the record of `to`'s scale and bandwidth, the range application refuses or a front-end write
++    /// would be refused by `check_before` (bit 8 of 0x1000 set among them). Call it with no capture armed. Err with the
++    /// reason: after a failed front-end write or gear line the bracket is closed again, nothing more is written, and the
++    /// caller stops the board.
++    pub fn change(
++        &mut self,
++        io: &mut impl Io,
++        afe: &mut [u16; 0x40],
++        (from, from_cal): (&Settings, &Cal),
++        (to, to_cal): (&Settings, &Cal),
++    ) -> Result<(), String> {
++        let (vf, vt) = (from.vertical, to.vertical);
++        if to_cal.selection.key_nv != vt.scale_nv || (to_cal.selection.selector == 2) != (vt.band == Band::Limit20) {
++            return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
++        }
++        check_settings(to, to_cal.offset_limit_nv())?;
++        let dac = OffsetDac::of(to_cal).code(to.offset_nv);
++        let mut s = *afe;
++        let mut ops = if vf.scale_nv != vt.scale_nv || vf.band != vt.band {
++            afe_range(&mut s, to_cal, dac, vf.band != vt.band)?
++        } else if from.offset_nv != to.offset_nv {
++            s[OFFSET_DAC as usize] = dac;
++            vec![AfeOp::Bracket(true), AfeOp::Write(OFFSET_DAC, dac), AfeOp::Bracket(false)]
++        } else {
++            Vec::new()
++        };
++        if vf.coupling != vt.coupling {
++            ops.extend(coupling_op(&mut s, vt.coupling));
++        }
++        check_before(&self.fpga, &ops)?;
++        let w_from = wpu_of(from_cal.record.gain, vf.coupling, from.offset_nv, vf.scale_nv);
++        let w_to = wpu_of(to_cal.record.gain, vt.coupling, to.offset_nv, vt.scale_nv);
++        let (a, b) = levels(to, w_to.effective);
++        let dac_written = ops.iter().any(|o| matches!(o, AfeOp::Write(OFFSET_DAC, _)));
++        let level_words = dac_written || (a, b) != levels(from, w_from.effective);
++        self.with(io, |q| {
++            q.bracketed(&ops)?;
++            if (w_from.code, w_from.gain_word, w_from.offset_word) != (w_to.code, w_to.gain_word, w_to.offset_word) {
++                q.wpu(&w_to);
++            }
++            if vf.band != vt.band {
++                q.w1004((q.s.s1004 & !spu::FILTER_FLAGS) | filter_flags(vt.band));
++            }
++            if level_words {
++                q.levels(a, b);
++            }
++            Ok::<(), String>(())
++        })?;
++        *afe = s;
++        Ok(())
++    }
++}
++
++/// The checked first target's inputs: the calibration inputs of the setting's scale and bandwidth, the coupling DC
++/// (the start configures the front end with the image's DC bit; AC and GND are a later change), the setting within
++/// its limits.
++fn check_start(cal: &Cal, s: &Settings) -> Result<(), String> {
++    let v = s.vertical;
++    if cal.selection.key_nv != v.scale_nv || (cal.selection.selector == 2) != (v.band == Band::Limit20) {
++        return Err("the calibration inputs are not of the setting's scale and bandwidth".into());
++    }
++    if v.coupling != Coupling::Dc {
++        return Err("the start configures DC coupling; AC and GND are a change after it".into());
++    }
++    check_settings(s, cal.offset_limit_nv())
+ }
+ 
+ fn configure_first_target<I: Io>(
+@@ -1791,7 +1785,7 @@ fn configure_first_target<I: Io>(
+     census: bool,
+ ) -> Result<View, String> {
+     let v = view()?;
+-    check_settings(settings)?;
++    check_start(cal, settings)?;
+     let w = wpu(cal.record.gain);
+     let dac = OffsetDac::of(cal).code(settings.offset_nv);
+     let levels = levels(settings, w.effective);
+@@ -1809,9 +1803,9 @@ fn configure_first_target<I: Io>(
+     seq.r.afe_ch4 = [6u8, 7].into_iter().chain(0x20..=0x37).map(|r| (r, s[r as usize])).collect();
+     check_before(&seq.s.fpga, &ops)?;
+     seq.tail();
+-    seq.front_end(&ops)?;
++    seq.bracketed(&ops)?;
+     seq.trigger(levels.0, levels.1, settings.sweep);
+-    seq.configure(&v, &w, shadows, &cal.mode3, census)?;
++    seq.configure(&v, &w, settings.vertical.band, shadows, &cal.mode3, census)?;
+     seq.scu(settings.sweep);
+     Ok(v)
+ }
+@@ -1934,7 +1928,9 @@ pub fn afe_shadows(words: &[u16; 6]) -> Vec<(u8, u16)> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::dho::afe::Rec;
+     use crate::dho::bus::Bus;
++    use crate::mho::calfiles;
+ 
+     // Break it catches: a formula of the setting changed (rate, depth, allocation, bank cap, frame budget, pre and
+     // post, the windows' operands), the transmit count rounded down, the delay table's default lost.
+@@ -2033,7 +2029,7 @@ mod tests {
+             record: rec([0, 1, 1, 1, 0, 3, 0, 0]),
+             lsb: 1e-4,
+             zero: [1, 0x155, 0x2a, 0x11, 0x22, 0x33, 0x44],
+-            bandwidth: [0x123, 0x0ff],
++            bandwidth: [0x123, 0x0ff, 0, 0, 0],
+             mode3: Mode0 {
+                 offsets: [5; 16],
+                 gains: [-3; 16],
+@@ -2114,53 +2110,259 @@ mod tests {
+         assert!(writes.iter().all(|w| (0x06..=0x07).contains(&w.0) || (0x20..=0x37).contains(&w.0)));
+     }
+ 
+-    // Break it catches: a model other than selector 14 accepted, a record whose key is not the grid's, a record of
+-    // another path, a gain or coefficient that cannot be used, a mode-3 field out of range; a value in a message.
++    fn cal_with(g: [i32; 7], key: i64, zero: [u32; 7], bandwidth: [u32; 5]) -> Cal {
++        let mut c = test_cal();
++        c.record = Rec { key, g: [g[0], g[1], g[2], g[3], g[4], g[5], g[6], 0], gain: 1.25, zero: 30_000, last: 0 };
++        c.selection.key_nv = key;
++        (c.zero, c.bandwidth) = (zero, bandwidth);
++        c
++    }
++
++    fn writes_of(ops: &[AfeOp]) -> Vec<(u8, u16)> {
++        ops.iter().filter_map(|o| if let AfeOp::Write(r, v) = o { Some((*r, *v)) } else { None }).collect()
++    }
++
++    // Break it catches: the input-gain step of inputs 1 to 3 without its 0x20 write or with another code (0x20 bits 2:0
++    // 0/4/6, bits 15:13 = 5 for input 1 only, then 0x23 bits 13:11 = 2), register 7's mode left at 0x4000 for them, the
++    // gear of another input gain, the zero group of another pairing or written into the input-0 registers, a bandwidth
++    // field of another place or the file's MHF low trim instead of the stock code, the writes counted otherwise (28 for
++    // input 1 / VGA 2 as the stock setter writes 100 mV/div, 25 for input 0 / VGA 0 without the triplet).
+     #[test]
+-    fn the_calibration_inputs_are_checked_before_anything() {
++    fn each_input_gain_path_is_the_stock_range_setter() {
++        let zero = [1, 0x368, 0, 0x51, 0, 0x1f, 0];
++        let bw = [0, 3, 15, 0x7f, 0];
++        let c = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, zero, bw);
++        let mut s = shadows();
++        let before = s;
++        let ops = afe_range(&mut s, &c, 0x7fdf, true).unwrap();
++        let w = writes_of(&ops);
++        assert_eq!(w.len(), 28);
++        let regs: Vec<u8> = w.iter().map(|x| x.0).collect();
++        assert_eq!(
++            regs,
++            [
++                0x2e, 0x2f, 0x2c, 0x2d, 0x23, 0x29, 0x2a, 0x07, 0x20, 0x23, 0x07, 0x29, 0x29, 0x07, 0x2a, 0x2a, 0x2e,
++                0x2e, 0x2b, 0x26, 0x27, 0x06, 0x22, 0x20, 0x21, 0x21, 0x21, 0x28
++            ]
++        );
++        assert!(ops.contains(&AfeOp::Gear(4)), "input gain 1: gear 4");
++        assert_eq!(w[8].1, (before[0x20] & !0xe007) | 0xa000, "0x20: input 1's code");
++        assert_eq!(w[9].1 >> 11 & 7, 2, "0x23: inputs 1 to 3");
++        assert_eq!(s[7] & 0x6000, 0, "the last mode write: SGA 3");
++        let modes: Vec<u16> = w.iter().filter(|x| x.0 == 7).map(|x| x.1 & 0x6000).collect();
++        assert_eq!(modes, [0, 0, 0], "input gain 1, VGA 2, SGA 3: mode 0 each");
++        let mut s = shadows();
++        let ops = afe_range(&mut s, &cal_with([1, 2, 2, 1, 0, 3, 0], 100_000_000, zero, bw), 0, false).unwrap();
++        let modes: Vec<u16> = writes_of(&ops).iter().filter(|x| x.0 == 7).map(|x| x.1 & 0x6000).collect();
++        assert_eq!(modes, [0, 0, 0x4000], "input gain 1, VGA 2, then SGA 1");
++        assert_eq!(w[19].1 & 0x07ff, 1 << 10 | 0x368);
++        assert_eq!((w[20].1 & 0x7f7f, w[21].1 & 0x7f7f), (0x51, 0x1f << 8));
++        assert_eq!(w[22].1 >> 8, 0);
++        assert_eq!(w[23].1 >> 4 & 7, 3);
++        assert_eq!(w[26].1, 15 << 7 | MHF_LOW_TRIM, "0x0791 then 0x07f3: the three fields fill the word");
++        assert_eq!(w[24].1 >> 7 & 0x1f, 15);
++        assert_eq!(w[25].1 & 0x7f, 0x73, "the stock code, not the file's 0x7f");
++        assert_eq!((s[0x24], s[0x25], s[0x35]), (before[0x24], before[0x25], before[0x35]), "input 0's registers kept");
++        // input 3: gear 1, 0x20 bits 2:0 = 6 with bits 15:13 kept
++        let c = cal_with([3, 2, 0, 3, 0, 3, 0], 5_000_000_000, zero, bw);
++        let mut s = shadows();
++        s[0x20] |= 0x6000;
++        let ops = afe_range(&mut s, &c, 0x8000, false).unwrap();
++        assert!(
++            ops.contains(&AfeOp::Gear(1))
++                && !writes_of(&ops).iter().any(|w| w.0 == 0x2e && w.1 & 0x06ff != s[0x2e] & 0x06ff)
++        );
++        assert_eq!(s[0x20] & 0xe007, 0x6006);
++        assert_eq!(ops[0], AfeOp::Bracket(true), "no triplet");
++        // input 2: gear 0, 0x20 bits 2:0 = 4
++        let mut s = shadows();
++        let ops = afe_range(&mut s, &cal_with([2, 2, 0, 3, 0, 3, 0], 500_000_000, zero, bw), 0x8000, false).unwrap();
++        assert!(ops.contains(&AfeOp::Gear(0)));
++        assert_eq!(s[0x20] & 7, 4);
++        // input 0 / VGA 0: the first stage in 0x23, the VGA code in 0x35 bits 8:0, then SGA and MUX
++        let c = cal_with(
++            [0, 0, 0, 0, 0, 3, 0],
++            2_000_000,
++            [0, 0x155, 0x1ab, 0x11, 0x22, 0x33, 0x44],
++            [0x12, 0x34, 0, 0, 0],
++        );
++        let mut s = shadows();
++        let ops = afe_range(&mut s, &c, 0x8000, false).unwrap();
++        let w = writes_of(&ops);
++        assert_eq!(w.len(), 24);
++        let corr: Vec<u8> = w[17..23].iter().map(|x| x.0).collect();
++        assert_eq!(corr, [0x23, 0x35, 0x27, 0x06, 0x24, 0x25]);
++        assert_eq!((w[18].1 & 0x1ff, w[17].1 & 0x7ff), (0x1ab, 0x155));
++        assert!(ops.contains(&AfeOp::Gear(0)));
++        assert!(check_before(&Fpga::default(), &ops).is_ok());
++        // a pairing without a zero group is refused before anything
++        assert!(afe_range(&mut shadows(), &cal_with([0, 2, 0, 0, 0, 3, 0], SCALE_NV, zero, bw), 0, true).is_err());
++    }
++
++    // Break it catches: GND's gain word not 0 or its offset word not the ground code of the offset (binary32, as the
++    // stock setting), the ADC gain code or the saved gain changed by GND, DC and AC not the ordinary words.
++    #[test]
++    fn gnd_makes_the_waveform_gain_0_at_the_ground_code() {
++        assert_eq!(wpu_of(1.25, Coupling::Dc, -150_000_000, SCALE_NV), wpu(1.25));
++        assert_eq!(wpu_of(1.25, Coupling::Ac, -150_000_000, SCALE_NV), wpu(1.25));
++        let g = wpu_of(3.0, Coupling::Gnd, -150_000_000, SCALE_NV);
++        assert_eq!((g.code, g.effective, g.gain_word, g.offset_word), (2, 1.5, 0, 32768 - 22500));
++        assert_eq!(wpu_of(1.25, Coupling::Gnd, 0, SCALE_NV).offset_word, 32768);
++        let ground_code = [g.offset_word as u16];
++        assert_eq!(
++            volts(&ground_code, ground(-150_000_000, SCALE_NV), increment(SCALE_NV)),
++            [0.0],
++            "0 V on the screen"
++        );
++        assert_eq!(wpu_of(1.25, Coupling::Gnd, 1_000_000_000_000, 1_000_000).offset_word, i32::MAX as u32, "saturated");
++        assert_eq!(filter_flags(Band::Limit20), 0x00f0_0000);
++        assert_eq!(filter_flags(Band::Full), 0);
++    }
++
++    /// Synthetic payloads of the five files: CH4's record at `scale_nv` in the bank of `band` (model 17) with the
++    /// selectors `g`, the gain 1.25 and the zero 32768, every other record of CH4 with its grid key on input gain 0 /
++    /// VGA 1; the coefficients 1e-4 V a count for input gain 0, 1e-3 for 1, 2e-3 for 2, 1e-2 for 3; zero and bandwidth
++    /// blocks of counters.
++    fn payloads(scale_nv: i64, band: Band, g: [i32; 7]) -> [Vec<u8>; 5] {
+         let f = |n: &str| calfiles::FILES.iter().find(|x| x.name == n).unwrap().payload;
+         let mut v = vec![0u8; f("cal_vertical.hex")];
+-        let sel = calfiles::select(17, false, CHANNEL, SCALE_NV).unwrap();
+-        let o = calfiles::vertical_offset(sel.bank, sel.channel, sel.slot).unwrap();
+-        let put = |v: &mut Vec<u8>, g: [i32; 7], gain: f64, key: i64| {
+-            v[o..o + 8].copy_from_slice(&key.to_le_bytes());
+-            for (k, x) in g.iter().enumerate() {
+-                v[o + 8 + 4 * k..o + 12 + 4 * k].copy_from_slice(&x.to_le_bytes());
++        let ladder = crate::dho::afe::scale_ladder();
++        for bank in [0, 2, 3] {
++            for (slot, key) in ladder.iter().enumerate() {
++                let o = calfiles::vertical_offset(bank, CHANNEL, slot).unwrap();
++                let gs = if *key == scale_nv && (bank == 0) == (band == Band::Limit20) && bank != 2 {
++                    g
++                } else {
++                    [0, 1, 1, 1, 0, 3, 0]
++                };
++                v[o..o + 8].copy_from_slice(&key.to_le_bytes());
++                for (k, x) in gs.iter().enumerate() {
++                    v[o + 8 + 4 * k..o + 12 + 4 * k].copy_from_slice(&x.to_le_bytes());
++                }
++                v[o + 40..o + 48].copy_from_slice(&1.25f64.to_le_bytes());
++                v[o + 48..o + 52].copy_from_slice(&32_768i32.to_le_bytes());
+             }
+-            v[o + 40..o + 48].copy_from_slice(&gain.to_le_bytes());
+-            v[o + 48..o + 52].copy_from_slice(&32_768i32.to_le_bytes());
+-        };
+-        put(&mut v, [0, 1, 1, 1, 0, 3, 0], 1.25, SCALE_NV);
++        }
+         let mut l = vec![0u8; f("cal_lsb.hex")];
+-        l[96..104].copy_from_slice(&1e-4f64.to_le_bytes());
+-        let z = vec![0u8; f("cal_afe_zero.hex")];
+-        let b = vec![0u8; f("cal_afe_bandwidth.hex")];
+-        let a = vec![0u8; f("cal_adc.hex")];
+-        let c = cal(&v, &l, &z, &b, &a, 17).unwrap();
+-        assert_eq!((c.selection.bank, c.selection.slot, c.lsb), (3, 430, 1e-4));
+-        assert!(cal(&v, &l, &z, &b, &a, 12).unwrap_err().contains("selector at 50 mV/div is 12"));
+-        let mut w = v.clone();
+-        put(&mut w, [0, 1, 1, 1, 0, 3, 0], 1.25, SCALE_NV + 1);
+-        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("another key"));
+-        put(&mut w, [1, 2, 2, 3, 0, 3, 0], 1.25, SCALE_NV);
+-        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("not on input 0 with VGA 1"));
+-        put(&mut w, [0, 1, 1, 1, 0, 3, 0], f64::NAN, SCALE_NV);
+-        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("gain is not usable"));
+-        put(&mut w, [0, 1, 1, 1, 0, 9, 0], 1.25, SCALE_NV);
+-        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("outside its field"));
+-        assert!(cal(&v, &[0u8; 192], &z, &b, &a, 17).unwrap_err().contains("coefficient is 0"));
+-        let mut fine = l.clone();
+-        fine[96..104].copy_from_slice(&1e-6f64.to_le_bytes());
+-        let e = cal(&v, &fine, &z, &b, &a, 17).unwrap_err();
++        for (k, c) in [1e-4f64, 1e-3, 2e-3, 1e-2].iter().enumerate() {
++            l[96 + 8 * k..104 + 8 * k].copy_from_slice(&c.to_le_bytes());
++        }
++        let z: Vec<u8> = (0..f("cal_afe_zero.hex") / 4).flat_map(|i| (i as u32).to_le_bytes()).collect();
++        let b: Vec<u8> = (0..f("cal_afe_bandwidth.hex") / 4).flat_map(|i| (0x100 + i as u32).to_le_bytes()).collect();
++        [v, l, z, b, vec![0u8; f("cal_adc.hex")]]
++    }
++
++    fn cal_of(p: &[Vec<u8>; 5], model: u32, v: &Vertical) -> Result<Cal, String> {
++        cal(&p[0], &p[1], &p[2], &p[3], &p[4], model, v)
++    }
++
++    // Break it catches: another bank or record selected (the 800 MHz model's 1 MOhm demotion, the 20 MHz limit's bank
++    // 0), a scale off the grid taken, a record whose key is not the grid's, selectors outside their fields or a pairing
++    // without a zero group taken, a gain or coefficient that cannot be used, offset-DAC codes outside the range at the
++    // record's limit, a mode-3 field out of range, the wrong zero or bandwidth words; a value in a message.
++    #[test]
++    fn the_calibration_inputs_are_checked_before_anything() {
++        let first = payloads(SCALE_NV, Band::Full, [0, 1, 1, 1, 0, 3, 0]);
++        let c = cal_of(&first, 17, &FIRST).unwrap();
++        assert_eq!((c.selection.selector, c.selection.bank, c.selection.slot, c.lsb), (14, 3, 430, 1e-4));
++        // CH4's block of zero words starts at word 3 * 35; input 0 / VGA 1 at its word 22, the bandwidth at 3 * 20 + 18
++        assert_eq!(c.zero, std::array::from_fn(|k| 105 + 22 + k as u32));
++        assert_eq!(c.bandwidth, [0x100 + 78, 0x100 + 79, 0, 0, 0]);
++        assert_eq!((c.input(), c.offset_limit_nv()), (0, 1_000_000_000));
++        assert_eq!(cal_of(&first, 12, &FIRST).unwrap().selection.bank, 2, "the MHO934's selector 12 and bank 2");
++        let m20 = Vertical { band: Band::Limit20, ..FIRST };
++        assert_eq!(cal_of(&first, 17, &m20).map(|c| (c.selection.selector, c.selection.bank)), Ok((2, 0)));
++        let e = cal_of(&first, 17, &Vertical { scale_nv: 50_010_000, ..FIRST }).unwrap_err();
++        assert!(e.contains("not a scale of the 1 MOhm grid"), "{}", e);
++        assert!(cal_of(&first, 17, &Vertical { scale_nv: 500_000, ..FIRST }).is_err(), "below 1 mV/div");
++        // 100 mV/div on input gain 1, VGA 2: its zero group of six words at 0x74, its bandwidth row from 0x04
++        let p = payloads(100_000_000, Band::Full, [1, 2, 2, 3, 0, 3, 0]);
++        let c = cal_of(&p, 17, &Vertical { scale_nv: 100_000_000, ..FIRST }).unwrap();
++        assert_eq!(c.zero, [105 + 29, 105 + 30, 105 + 31, 105 + 32, 105 + 33, 105 + 34, 0]);
++        assert_eq!(c.bandwidth, std::array::from_fn(|k| 0x100 + 60 + 1 + k as u32));
++        assert_eq!((c.lsb, c.offset_limit_nv()), (1e-3, 10_000_000_000));
++        let p = payloads(SCALE_NV, Band::Full, [1, 2, 2, 3, 0, 3, 0]);
++        let c = cal_of(&p, 17, &FIRST).unwrap();
++        assert_eq!(c.offset_limit_nv(), 1_000_000_000, "input gain 1 at 50 mV/div: the data sheet's ±1 V");
++        let p = payloads(5_000_000_000, Band::Full, [3, 2, 0, 3, 0, 3, 0]);
++        let c = cal_of(&p, 17, &Vertical { scale_nv: 5_000_000_000, ..FIRST }).unwrap();
++        assert_eq!((c.bandwidth[0], c.lsb, c.offset_limit_nv()), (0x100 + 60 + 2 * 6 + 1, 1e-2, 100_000_000_000));
++        let p = payloads(2_000_000, Band::Full, [0, 0, 0, 0, 0, 3, 0]);
++        let c = cal_of(&p, 17, &Vertical { scale_nv: 2_000_000, ..FIRST }).unwrap();
++        assert_eq!(c.zero, std::array::from_fn(|k| 105 + 15 + k as u32), "input 0 / VGA 0 at 0x3c");
++        for (g, why) in [
++            ([0, 2, 1, 1, 0, 3, 0], "input gain 0 with VGA 2"),
++            ([1, 1, 1, 1, 0, 3, 0], "input gain 1 with VGA 1"),
++            ([0, 1, 1, 1, 0, 9, 0], "outside its field"),
++            ([4, 2, 1, 1, 0, 3, 0], "outside its field"),
++        ] {
++            let p = payloads(SCALE_NV, Band::Full, g);
++            let e = cal_of(&p, 17, &FIRST).unwrap_err();
++            assert!(e.contains(why), "{:?}: {}", g, e);
++        }
++        let mut w = first.clone();
++        let o = calfiles::vertical_offset(3, CHANNEL, 430).unwrap();
++        w[0][o..o + 8].copy_from_slice(&(SCALE_NV + 1).to_le_bytes());
++        assert!(cal_of(&w, 17, &FIRST).unwrap_err().contains("another key"));
++        let mut w = first.clone();
++        w[0][o + 40..o + 48].copy_from_slice(&f64::NAN.to_le_bytes());
++        assert!(cal_of(&w, 17, &FIRST).unwrap_err().contains("gain is not usable"));
++        let mut w = first.clone();
++        w[1] = vec![0u8; 192];
++        assert!(cal_of(&w, 17, &FIRST).unwrap_err().contains("coefficient is 0"));
++        let mut w = first.clone();
++        w[1][96..104].copy_from_slice(&1e-6f64.to_le_bytes());
++        let e = cal_of(&w, 17, &FIRST).unwrap_err();
+         assert!(e.contains("codes at the offset limits fall outside") && !e.contains("1e-6"), "{}", e);
+-        let mut w = v.clone();
+-        w[o + 48..o + 52].copy_from_slice(&70_000i32.to_le_bytes());
+-        assert!(cal(&w, &l, &z, &b, &a, 17).unwrap_err().contains("zero code is outside"));
+-        let mut a2 = a.clone();
+-        a2[0x170..0x172].copy_from_slice(&100i16.to_le_bytes());
+-        let e = cal(&v, &l, &z, &b, &a2, 17).unwrap_err();
++        let mut w = first.clone();
++        w[0][o + 48..o + 52].copy_from_slice(&70_000i32.to_le_bytes());
++        assert!(cal_of(&w, 17, &FIRST).unwrap_err().contains("zero code is outside"));
++        let mut w = first.clone();
++        w[4][0x170..0x172].copy_from_slice(&100i16.to_le_bytes());
++        let e = cal_of(&w, 17, &FIRST).unwrap_err();
+         assert!(e.contains("core gain 0 outside -64 to 63") && !e.contains("100"), "{}", e);
+-        assert!(cal(&v, &l, &z[..100], &b, &a, 17).unwrap_err().contains("too short"));
++        let mut w = first.clone();
++        w[2].truncate(100);
++        assert!(cal_of(&w, 17, &FIRST).unwrap_err().contains("too short"));
++        // the screen's limits: every scale of the grid, the refused ones None
++        let book = book(&first[0], &first[1], &first[2], &first[3], &first[4], 17).unwrap();
++        let limits = book.offset_limits(Band::Full);
++        assert_eq!(limits.len(), crate::mho::board::scale_ladder().len());
++        assert!(limits.iter().all(|&(_, l)| l == Some(1_000_000_000)), "every record on input gain 0");
++    }
++
++    // Break it catches: a limit by another rule than the stock's (by the record's input gain, 20 V for input gain 3
++    // above 50 up to 200 mV/div), the data sheet's ranges not what the stock rule gives with the stock records' input
++    // gains, a scale off the grid taken, a screen's binary32 scale not taken as its key.
++    #[test]
++    fn the_offset_limits_and_the_grid_are_the_stock_rules() {
++        assert_eq!(offset_limit_nv(50_000_000, 0), 1_000_000_000);
++        assert_eq!(offset_limit_nv(100_000_000, 1), 10_000_000_000);
++        assert_eq!(offset_limit_nv(500_000_000, 2), 20_000_000_000);
++        assert_eq!(offset_limit_nv(5_000_000_000, 3), 100_000_000_000);
++        assert_eq!(offset_limit_nv(100_000_000, 3), 20_000_000_000);
++        assert_eq!(offset_limit_nv(50_000_000, 3), 100_000_000_000);
++        assert_eq!(setting_limit_nv(50_000_000, 1), 1_000_000_000, "within the data sheet's range of the scale");
++        assert_eq!(setting_limit_nv(100_000_000, 1), 10_000_000_000);
++        assert_eq!(setting_limit_nv(100_000_000, 3), 10_000_000_000);
++        // the stock records switch input gain at 66 mV/div, 275 mV/div and 2.8 V/div
++        let input = |s: i64| match s {
++            ..66_000_000 => 0,
++            66_000_000..275_000_000 => 1,
++            275_000_000..2_800_000_000 => 2,
++            _ => 3,
++        };
++        let ladder = crate::mho::board::scale_ladder();
++        assert_eq!((ladder[0], *ladder.last().unwrap(), ladder.len()), (SCALE_MIN_NV, SCALE_MAX_NV, 641));
++        for &s in &ladder {
++            assert_eq!(offset_limit_nv(s, input(s)), nominal_offset_limit_nv(s), "{}", s);
++        }
++        assert!(on_grid(1_000_000) && on_grid(1_020_000) && on_grid(10_000_000_000) && on_grid(65_000_000));
++        assert!(!on_grid(500_000) && !on_grid(50_000_001) && !on_grid(20_000_000_000));
++        assert_eq!(grid_key(0.05f32 as f64), Some(50_000_000));
++        assert_eq!(grid_key(1.02e-3f32 as f64), Some(1_020_000));
++        assert_eq!(grid_key(10.0), Some(10_000_000_000));
++        assert_eq!((grid_key(0.0505), grid_key(0.5e-3)), (None, None));
+     }
+ 
+     /// A synthetic square wave of `hz` at the first target's rate, levels `lo` and `hi` volts, with the offset
+@@ -2235,6 +2437,8 @@ mod tests {
+         mode3_done: bool,
+         /// a front-end write of this register fails
+         afe_fail: Option<u8>,
++        /// the gear lines fail
++        gear_fail: bool,
+     }
+ 
+     impl Bus for Board {
+@@ -2304,6 +2508,9 @@ mod tests {
+             Ok(())
+         }
+         fn gear(&mut self, chip: usize, code: u8) -> Result<(), String> {
++            if self.gear_fail {
++                return Err("the line did not switch".into());
++            }
+             self.gears.push((chip, code));
+             self.log.push(('g', code as u32, 0));
+             Ok(())
+@@ -2322,7 +2529,7 @@ mod tests {
+     }
+ 
+     fn settings() -> Settings {
+-        Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Normal }
++        Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Normal, vertical: FIRST }
+     }
+ 
+     fn go(board: &mut Board, frames: usize) -> (Report, Result<Acquired, String>, Fpga) {
+@@ -2345,6 +2552,10 @@ mod tests {
+         board.log.iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
+     }
+ 
++    fn writes_to_from(board: &Board, from: usize, off: u32) -> Vec<u32> {
++        board.log[from..].iter().filter(|x| x.0 == 'w' && x.1 == off).map(|x| x.2).collect()
++    }
++
+     // Break it catches: the phases out of the stock order (tail, front end, trigger, mode 3, acquisition, horizontal,
+     // waveform, mask, system, capture), the gear for another channel, a read of the stream before the gate, a read of
+     // another size, the playback before the stop, a write to the OTP group, a 0x1000 bit outside the owner's fields.
+@@ -2515,8 +2726,8 @@ mod tests {
+     // writing more than the two pairs.
+     #[test]
+     fn the_offset_and_level_change_as_a_start_with_them_writes_them() {
+-        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto };
+-        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto, vertical: FIRST };
+         let mut want = Board::default();
+         configured(&mut want, &bench);
+         let dac = want.afe.iter().rev().find(|a| a.1 == 0x28).unwrap().2;
+@@ -2546,7 +2757,7 @@ mod tests {
+         let mut want = Board::default();
+         configured(&mut want, &level);
+         let n = board.log.len();
+-        let words = scope.set_level(&mut board, gain, &level).unwrap();
++        let words = scope.set_level(&mut board, gain, OFFSET_LIMITS_NV[0], &level).unwrap();
+         let ev: Vec<(u32, u32)> = board.log[n..].iter().map(|x| (x.1, x.2)).collect();
+         assert_eq!(
+             ev,
+@@ -2568,7 +2779,7 @@ mod tests {
+     // CH4 at level 150 mV with the gain 1.25, before and after an offset of -150 mV alone.
+     #[test]
+     fn an_offset_alone_moves_the_level_words_by_its_codes() {
+-        let at = |offset_nv| Settings { offset_nv, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let at = |offset_nv| Settings { offset_nv, level_nv: 150_000_000, sweep: Sweep::Auto, vertical: FIRST };
+         let mut board = Board::default();
+         let mut scope = configured(&mut board, &at(0));
+         let first = (writes_to(&board, trig::LEVEL_A_CH4), writes_to(&board, trig::LEVEL_B_CH4));
+@@ -2587,11 +2798,12 @@ mod tests {
+     #[test]
+     fn a_failed_dac_write_closes_its_bracket_and_writes_no_level() {
+         let mut board = Board::default();
+-        let mut scope = configured(&mut board, &Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto });
++        let mut scope =
++            configured(&mut board, &Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST });
+         let s1000 = scope.fpga.s1000;
+         board.afe_fail = Some(OFFSET_DAC);
+         let n = board.log.len();
+-        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto, vertical: FIRST };
+         let e = scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &bench).unwrap_err();
+         assert!(e.contains("register 0x28") && e.contains("the bracket closed again"), "{}", e);
+         assert_eq!(board.log[n..], [('w', 0x1000, s1000 | BRACKET), ('w', 0x1000, s1000)]);
+@@ -2602,11 +2814,11 @@ mod tests {
+     // offset), a boundary value refused or one beyond it taken, a refused setting or an open bracket that writes.
+     #[test]
+     fn an_offset_or_level_beyond_the_limits_writes_nothing() {
+-        assert_eq!(level_limits(0), (-225_000_000, 225_000_000));
+-        assert_eq!(level_limits(-150_000_000), (-75_000_000, 375_000_000));
+-        let s = |offset_nv, level_nv| Settings { offset_nv, level_nv, sweep: Sweep::Normal };
++        assert_eq!(level_limits(0, SCALE_NV), (-225_000_000, 225_000_000));
++        assert_eq!(level_limits(-150_000_000, SCALE_NV), (-75_000_000, 375_000_000));
++        let s = |offset_nv, level_nv| Settings { offset_nv, level_nv, sweep: Sweep::Normal, vertical: FIRST };
+         for ok in [s(1_000_000_000, -1_225_000_000), s(-1_000_000_000, 1_225_000_000), s(-150_000_000, -75_000_000)] {
+-            assert!(check_settings(&ok).is_ok(), "{:?}", ok);
++            assert!(check_settings(&ok, OFFSET_LIMITS_NV[0]).is_ok(), "{:?}", ok);
+         }
+         for (bad, why) in [
+             (s(1_000_000_001, -1_000_000_000), "offset is beyond ±1000 mV"),
+@@ -2616,12 +2828,12 @@ mod tests {
+             (s(i64::MIN, 0), "offset is beyond"),
+             (s(0, i64::MIN), "outside -225 to 225 mV"),
+         ] {
+-            assert!(check_settings(&bad).unwrap_err().contains(why), "{:?}", bad);
++            assert!(check_settings(&bad, OFFSET_LIMITS_NV[0]).unwrap_err().contains(why), "{:?}", bad);
+             let mut board = Board::default();
+             let mut scope = configured(&mut board, &s(0, 0));
+             let n = (board.log.len(), board.afe.len());
+             assert!(scope.set_offset(&mut board, &OffsetDac::of(&test_cal()), 1.25, &bad).is_err());
+-            assert!(scope.set_level(&mut board, 1.25, &bad).is_err());
++            assert!(scope.set_level(&mut board, 1.25, OFFSET_LIMITS_NV[0], &bad).is_err());
+             assert_eq!((board.log.len(), board.afe.len()), n, "nothing written");
+         }
+         let mut board = Board::default();
+@@ -2632,7 +2844,7 @@ mod tests {
+         assert!(e.contains("bit 8 is set"), "{}", e);
+         assert_eq!(board.log.len(), n);
+         // at the limits a made-up coefficient of 61 µV a count (2^-14 V) keeps the DAC code inside its range
+-        let dac = OffsetDac { key: SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0 };
++        let dac = OffsetDac { key: SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0, input: 0 };
+         assert_eq!((dac.code(1_000_000_000), dac.code(-1_000_000_000)), (16_384, 49_152));
+     }
+ 
+@@ -2662,6 +2874,212 @@ mod tests {
+         }
+     }
+ 
++    /// The first target configured on `board` with `s`: the shadows, and CH4's front-end shadows as it left them.
++    fn configured_afe(board: &mut Board, s: &Settings) -> (Scope, [u16; 0x40]) {
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++        let (r, res) = start(board, &test_cal(), s, &mut shadows, &mut fpga, &afe, &Overrides::default(), false);
++        let mut a = [0u16; 0x40];
++        for (reg, w) in r.afe_ch4 {
++            a[reg as usize] = w;
++        }
++        (res.unwrap().0, a)
++    }
++
++    // Break it catches: an offset or level change through `change` writing other events than `set_offset` and
++    // `set_level` (the start's words), a change writing anything when nothing but the level changed beyond the pairs.
++    #[test]
++    fn a_change_of_the_offset_or_level_alone_is_set_offset_and_set_level() {
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let bench = Settings { offset_nv: -150_000_000, level_nv: 150_000_000, ..first };
++        let c = test_cal();
++        let mut a = Board::default();
++        let mut sa = configured(&mut a, &first);
++        let n = a.log.len();
++        sa.set_offset(&mut a, &OffsetDac::of(&c), wpu(c.record.gain).effective, &bench).unwrap();
++        let mut b = Board::default();
++        let (mut sb, mut afe) = configured_afe(&mut b, &first);
++        sb.change(&mut b, &mut afe, (&first, &c), (&bench, &c)).unwrap();
++        assert_eq!(a.log[n..], b.log[n..]);
++        assert_eq!(afe[0x28], OffsetDac::of(&c).code(-150_000_000));
++        let level = Settings { level_nv: 100_000_000, ..bench };
++        let m = b.log.len();
++        sb.change(&mut b, &mut afe, (&bench, &c), (&level, &c)).unwrap();
++        let w: Vec<u32> = b.log[m..].iter().map(|x| x.1).collect();
++        assert_eq!(w, [trig::LEVEL_A_CH4, trig::LEVEL_B_CH4]);
++    }
++
++    // Break it catches: a scale change with the triplet (the stock scale setter writes none), without the gear, the new
++    // record's DAC code or waveform words, the level words of the old scale or gain, the 0x1004 flags written; a
++    // bandwidth change without its triplet first or its flags; the shadows not following.
++    #[test]
++    fn a_scale_or_bandwidth_change_applies_the_new_record() {
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let c = test_cal();
++        let mut b = Board::default();
++        let (mut scope, mut afe) = configured_afe(&mut b, &first);
++        let mut to_cal = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [1, 2, 3, 4, 5, 6, 0], [0, 3, 15, 0, 0]);
++        to_cal.record.gain = 2.5;
++        let to = Settings {
++            offset_nv: -2_000_000_000,
++            level_nv: 2_100_000_000,
++            vertical: Vertical { scale_nv: 100_000_000, ..FIRST },
++            ..first
++        };
++        let (n, na) = (b.log.len(), b.afe.len());
++        scope.change(&mut b, &mut afe, (&first, &c), (&to, &to_cal)).unwrap();
++        let afe_writes: Vec<u8> = b.afe[na..].iter().map(|x| x.1).collect();
++        assert_eq!(afe_writes.len(), 27);
++        assert_ne!(afe_writes[0], 0x2e, "no triplet with the scale alone");
++        assert_eq!(b.gears.last(), Some(&(CHANNEL, 4)));
++        let dac = OffsetDac::of(&to_cal).code(to.offset_nv);
++        assert_eq!(b.afe.last(), Some(&(CHANNEL, 0x28, dac)));
++        assert_eq!(afe[0x28], dac);
++        let w = wpu(2.5);
++        let ev: Vec<(u32, u32)> =
++            b.log[n..].iter().filter(|x| x.0 == 'w' && x.1 != 0x1000).map(|x| (x.1, x.2)).collect();
++        assert_eq!(ev[0], (start::COARSE_GAIN, 0xaaaa_aaaa), "the waveform words after the front end");
++        assert_eq!(
++            ev[1..5],
++            [(0x14c8, w.gain_word), (0x14d4, w.gain_word), (0x14e0, w.gain_word), (0x14ec, w.gain_word)]
++        );
++        let (la, lb) = levels(&to, w.effective);
++        assert_eq!(ev[ev.len() - 2..], [(trig::LEVEL_A_CH4, la), (trig::LEVEL_B_CH4, lb)]);
++        assert_eq!(ev.len(), 17 + 2, "no 0x1004 with the bandwidth unchanged");
++        // the 20 MHz limit at 100 mV/div: the triplet (0, 0, 5) first, then the range; the flags set
++        let mut m20 = to_cal.clone();
++        m20.selection.selector = 2;
++        let lim = Settings { vertical: Vertical { band: Band::Limit20, ..to.vertical }, ..to };
++        let s1004 = scope.s1004;
++        let (n, na) = (b.log.len(), b.afe.len());
++        scope.change(&mut b, &mut afe, (&to, &to_cal), (&lim, &m20)).unwrap();
++        assert_eq!(b.afe[na].1, 0x2e);
++        assert_eq!(b.afe[na].2 & afe_init::FILTER_MASK, 0x0005);
++        let f: Vec<u32> = b.log[n..].iter().filter(|x| x.0 == 'w' && x.1 == spu::ACQUISITION).map(|x| x.2).collect();
++        assert_eq!(f, [(s1004 & !spu::FILTER_FLAGS) | spu::FILTER_FLAGS], "the flags set, every other bit kept");
++        assert_ne!(s1004 & !spu::FILTER_FLAGS, 0);
++        // a calibration of another setting, an offset beyond the new scale's limit: nothing written
++        let n = (b.log.len(), b.afe.len(), afe);
++        assert!(scope.change(&mut b, &mut afe, (&lim, &m20), (&to, &m20)).unwrap_err().contains("not of the setting"));
++        let beyond = Settings { offset_nv: -10_000_000_001, ..lim };
++        assert!(scope
++            .change(&mut b, &mut afe, (&lim, &m20), (&beyond, &m20))
++            .unwrap_err()
++            .contains("beyond ±10000 mV"));
++        assert_eq!((b.log.len(), b.afe.len(), afe), n);
++    }
++
++    // Break it catches: AC not register 7's bit 15 cleared alone (in a bracket, or with another write), DC not setting
++    // it, GND writing the front end or keeping the waveform gain, an offset change in GND not moving GND's offset word,
++    // leaving GND not restoring the gain.
++    #[test]
++    fn the_coupling_is_register_7_bit_15_and_gnd_the_waveform_gain() {
++        let dc = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let c = test_cal();
++        let mut b = Board::default();
++        let (mut scope, mut afe) = configured_afe(&mut b, &dc);
++        assert_ne!(afe[7] & DC_COUPLING, 0, "the start's DC");
++        let ac = Settings { vertical: Vertical { coupling: Coupling::Ac, ..FIRST }, ..dc };
++        let n = b.log.len();
++        scope.change(&mut b, &mut afe, (&dc, &c), (&ac, &c)).unwrap();
++        let ev: Vec<(char, u32, u32)> = b.log[n..].to_vec();
++        assert_eq!(ev[0], ('a', 7, (afe[7]) as u32));
++        assert_eq!(afe[7] & DC_COUPLING, 0);
++        assert_eq!(ev.len(), 1, "AC alone: the coupling bit, the level words unchanged and not written: {:?}", ev);
++        let gnd = Settings { vertical: Vertical { coupling: Coupling::Gnd, ..FIRST }, ..dc };
++        let (n, na) = (b.log.len(), b.afe.len());
++        scope.change(&mut b, &mut afe, (&ac, &c), (&gnd, &c)).unwrap();
++        assert_eq!(b.afe.len(), na, "GND writes no front-end register");
++        assert!(writes_to_from(&b, n, 0x14c8).iter().all(|&v| v == 0));
++        assert_eq!(writes_to_from(&b, n, 0x14d0), [32768]);
++        let moved = Settings { offset_nv: -150_000_000, ..gnd };
++        let n = b.log.len();
++        scope.change(&mut b, &mut afe, (&gnd, &c), (&moved, &c)).unwrap();
++        assert_eq!(writes_to_from(&b, n, 0x14d0), [32768 - 22500], "GND's offset word follows the offset");
++        assert_eq!(b.afe.last().map(|x| x.1), Some(0x28));
++        let back = Settings { vertical: FIRST, ..moved };
++        let n = b.log.len();
++        scope.change(&mut b, &mut afe, (&moved, &c), (&back, &c)).unwrap();
++        assert_eq!(b.log[n], ('a', 7, afe[7] as u32));
++        assert_ne!(afe[7] & DC_COUPLING, 0);
++        assert_eq!(writes_to_from(&b, n, 0x14c8), [wpu(c.record.gain).gain_word]);
++    }
++
++    // Break it catches: a failed front-end write during a range application leaving 0x1000 bit 8 set, the waveform or
++    // level words written after it, the shadows taken as written.
++    #[test]
++    fn a_failed_range_write_closes_its_bracket_and_writes_nothing_more() {
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let mut b = Board::default();
++        let (mut scope, mut afe) = configured_afe(&mut b, &first);
++        let s1000 = scope.fpga.s1000;
++        let before = afe;
++        b.afe_fail = Some(0x23);
++        let to_cal = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [0; 7], [0; 5]);
++        let to = Settings { vertical: Vertical { scale_nv: 100_000_000, ..FIRST }, ..first };
++        let n = b.log.len();
++        let e = scope.change(&mut b, &mut afe, (&first, &test_cal()), (&to, &to_cal)).unwrap_err();
++        assert!(e.contains("register 0x23") && e.contains("the bracket closed again"), "{}", e);
++        assert_eq!(b.log.last(), Some(&('w', 0x1000, s1000)));
++        assert!(!b.log[n..].iter().any(|x| x.1 == 0x14c8 || x.1 == trig::LEVEL_A_CH4));
++        assert_eq!((afe, scope.fpga.s1000), (before, s1000));
++    }
++
++    // Break it catches: a failed gear line during the start's or a change's range application leaving 0x1000 bit 8
++    // set, a DAC, trigger or waveform write after it.
++    #[test]
++    fn a_failed_gear_line_closes_the_bracket() {
++        let mut board = Board { frames: 1, gear_fail: true, ..Default::default() };
++        let (_, res, fpga) = go(&mut board, 1);
++        assert!(res.unwrap_err().contains("CH4 gear: the line did not switch"));
++        assert_eq!(board.log.last(), Some(&('w', 0x1000, 0)), "0x1000 back as before the bracket");
++        assert_eq!(fpga.s1000 & BRACKET, 0);
++        assert!(!board.log.iter().any(|x| x.1 == trig::LEVEL_A_CH4 || x.1 == 0x14c8 || (x.0 == 'a' && x.1 == 0x28)));
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let mut b = Board::default();
++        let (mut scope, mut afe) = configured_afe(&mut b, &first);
++        b.gear_fail = true;
++        let s1000 = scope.fpga.s1000;
++        let to_cal = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [0; 7], [0; 5]);
++        let to = Settings { vertical: Vertical { scale_nv: 100_000_000, ..FIRST }, ..first };
++        let n = b.log.len();
++        assert!(scope.change(&mut b, &mut afe, (&first, &test_cal()), (&to, &to_cal)).is_err());
++        assert_eq!(b.log.last(), Some(&('w', 0x1000, s1000)));
++        assert!(!b.log[n..].iter().any(|x| x.1 == trig::LEVEL_A_CH4 || x.1 == 0x14c8 || (x.0 == 'a' && x.1 == 0x28)));
++    }
++
++    // Break it catches: a smaller scale with an offset beyond its limit written (the range or the DAC), the clamped
++    // offset's DAC code from the old record, the DAC written more than once.
++    #[test]
++    fn a_smaller_scale_takes_only_an_offset_within_its_limit() {
++        let first = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
++        let mut b = Board::default();
++        let (mut scope, mut afe) = configured_afe(&mut b, &first);
++        let c100 = cal_with([1, 2, 2, 3, 0, 3, 0], 100_000_000, [0; 7], [0; 5]);
++        let mut c100 = c100;
++        c100.lsb = 1.0 / 2048.0;
++        let at100 = Settings {
++            offset_nv: -2_000_000_000,
++            level_nv: 2_000_000_000,
++            vertical: Vertical { scale_nv: 100_000_000, ..FIRST },
++            ..first
++        };
++        scope.change(&mut b, &mut afe, (&first, &test_cal()), (&at100, &c100)).unwrap();
++        let c50 = test_cal();
++        let beyond = Settings { vertical: FIRST, ..at100 };
++        let n = (b.log.len(), b.afe.len(), afe);
++        let e = scope.change(&mut b, &mut afe, (&at100, &c100), (&beyond, &c50)).unwrap_err();
++        assert!(e.contains("beyond ±1000 mV at 50 mV/div"), "{}", e);
++        assert_eq!((b.log.len(), b.afe.len(), afe), n, "nothing written");
++        let clamped = Settings { offset_nv: -1_000_000_000, level_nv: 1_000_000_000, ..beyond };
++        let na = b.afe.len();
++        scope.change(&mut b, &mut afe, (&at100, &c100), (&clamped, &c50)).unwrap();
++        let dac: Vec<u16> = b.afe[na..].iter().filter(|x| x.1 == 0x28).map(|x| x.2).collect();
++        assert_eq!(dac, [OffsetDac::of(&c50).code(-1_000_000_000)], "once, the new record's code");
++        assert_ne!(dac[0], OffsetDac::of(&c100).code(-1_000_000_000));
++    }
++
+     /// FNV-1a over a board's whole record: every bus event, front-end write, gear code and stream read.
+     fn digest(b: &Board) -> u64 {
+         let mut h = 0xcbf2_9ce4_8422_2325u64;
+@@ -2692,7 +3110,7 @@ mod tests {
+         let mut auto = Board { gate_after: 1, frames: 9, ..Default::default() };
+         let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
+         let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
+-        let s = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto };
++        let s = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: FIRST };
+         let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
+         run(&mut auto, &test_cal(), &s, &mut shadows, &mut fpga, &afe, 30, &Overrides::default()).1.unwrap();
+         assert_eq!(
+diff --git a/hal/src/mho/handover.rs b/hal/src/mho/handover.rs
+index 96e43ffd..a21bb63d 100644
+--- a/hal/src/mho/handover.rs
++++ b/hal/src/mho/handover.rs
+@@ -18,13 +18,15 @@
+ //! another boot or start, or taken already is refused, never guessed at.
+ 
+ use super::adc_start::{Fpga, Shadows, UNITS};
+-use super::first_frame::{check_settings, OffsetDac, Scope, Settings, Sweep, CHANNEL, OFFSET_DAC};
++use super::first_frame::{
++    check_settings, Band, Coupling, OffsetDac, Scope, Settings, Sweep, Vertical, CHANNEL, OFFSET_DAC,
++};
+ use std::path::Path;
+ 
+ /// The hand-over file.
+ pub const STATE: &str = "/run/oos-mho/start.state";
+ /// The first line, with the format's number.
+-pub const FORMAT: &str = "oos-mho-start-state 2";
++pub const FORMAT: &str = "oos-mho-start-state 3";
+ /// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
+ pub const AFE_REGS: [u8; 26] = [
+     6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
+@@ -43,10 +45,11 @@ pub struct State {
+     pub selector: u32,
+     /// the calibration files the start read
+     pub cal: Vec<String>,
+-    /// the setting the first target was configured with, and the waveform gain's effective gain (`first_frame::Wpu`)
++    /// the setting the first target was configured with (CH4's vertical setting among it), and the waveform gain's
++    /// effective gain (`first_frame::Wpu`)
+     pub settings: Settings,
+     pub gain: f64,
+-    /// the offset DAC's inputs from the calibration the start read, for the screen's offsets (`Scope::set_offset`)
++    /// the offset DAC's inputs from the calibration the start read at its scale (`first_frame::OffsetDac`)
+     pub dac: OffsetDac,
+     pub scope: Scope,
+     pub adc: Shadows,
+@@ -143,13 +146,20 @@ pub fn text(s: &State) -> String {
+         format!("selector {}", s.selector),
+         format!("cal {}", s.cal.join(" ")),
+         format!(
+-            "settings {} {} {}",
++            "settings {} {} {} {} {} {}",
+             s.settings.offset_nv,
+             s.settings.level_nv,
+-            if s.settings.sweep == Sweep::Auto { "auto" } else { "normal" }
++            if s.settings.sweep == Sweep::Auto { "auto" } else { "normal" },
++            s.settings.vertical.scale_nv,
++            match s.settings.vertical.coupling {
++                Coupling::Dc => "dc",
++                Coupling::Ac => "ac",
++                Coupling::Gnd => "gnd",
++            },
++            if s.settings.vertical.band == Band::Full { "full" } else { "20mhz" }
+         ),
+         format!("gain {:016x}", s.gain.to_bits()),
+-        format!("offset-dac {} {} {:016x}", s.dac.key, s.dac.zero, s.dac.lsb.to_bits()),
++        format!("offset-dac {} {} {:016x} {}", s.dac.key, s.dac.zero, s.dac.lsb.to_bits(), s.dac.input),
+         format!("fpga {}", hex_words([f.s1000, f.s1010, f.select, f.align, f.s105c, f.adjust, f.s4004], 8)),
+         format!("scope {}", hex_words(scope_words(&s.scope), 8)),
+     ];
+@@ -185,9 +195,9 @@ pub fn parse(text: &str) -> Result<State, String> {
+         model: String::new(),
+         selector: 0,
+         cal: Vec::new(),
+-        settings: Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto },
++        settings: Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto, vertical: super::first_frame::FIRST },
+         gain: 0.0,
+-        dac: OffsetDac { key: 0, zero: 0, lsb: 0.0 },
++        dac: OffsetDac { key: 0, zero: 0, lsb: 0.0, input: 0 },
+         scope: Scope::default(),
+         adc: Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] },
+         afe: [[0; 26]; 4],
+@@ -315,39 +325,67 @@ pub fn parse(text: &str) -> Result<State, String> {
+     if !missing.is_empty() {
+         return Err(format!("missing: {}", missing.join(", ")));
+     }
+-    // the offset DAC's inputs give the code the start wrote to CH4 at its offset
++    consistent(&st)?;
++    Ok(st)
++}
++
++/// The parsed state's parts agree: the offset DAC's record is of the setting's scale, the setting is within its
++/// limits, CH4's gear code is its input gain's, and the offset DAC's inputs give the code the start wrote to CH4 at its
++/// offset.
++fn consistent(st: &State) -> Result<(), String> {
++    if st.dac.key != st.settings.vertical.scale_nv {
++        return Err("the offset DAC's record is not of the setting's scale".into());
++    }
++    check_settings(&st.settings, st.dac.limit_nv()).map_err(|_| "the setting is outside its limits".to_string())?;
++    if st.gear[CHANNEL] != Some(super::first_frame::GEAR_HIZ[st.dac.input + 1]) {
++        return Err("CH4's gear code is not the one of the offset DAC record's input gain".into());
++    }
+     let dac_word = AFE_REGS.iter().position(|&r| r == OFFSET_DAC).map(|i| st.afe[CHANNEL][i]);
+     if dac_word != Some(st.dac.code(st.settings.offset_nv)) {
+         return Err("the offset DAC's inputs do not give CH4's offset DAC word at the setting's offset".into());
+     }
+-    Ok(st)
++    Ok(())
+ }
+ 
+-/// The `settings` line's values: the offset and the level in whole nanovolts, within the first target's limits
+-/// (`first_frame::check_settings`), and the sweep.
++/// The `settings` line's values: the offset and the level in whole nanovolts, the sweep, CH4's scale (a key of the grid,
++/// whole nV/div), coupling and bandwidth; the limits are checked with the offset DAC's (`parse`).
+ fn settings_of(t: &[&str]) -> Result<Settings, &'static str> {
+-    let [o, l, w] = t[..] else { return Err("not offset, level and sweep") };
++    let [o, l, w, sc, c, b] = t[..] else { return Err("not offset, level, sweep, scale, coupling and bandwidth") };
+     let sweep = match w {
+         "auto" => Sweep::Auto,
+         "normal" => Sweep::Normal,
+         _ => return Err("the sweep is not auto or normal"),
+     };
++    let coupling = match c {
++        "dc" => Coupling::Dc,
++        "ac" => Coupling::Ac,
++        "gnd" => Coupling::Gnd,
++        _ => return Err("the coupling is not dc, ac or gnd"),
++    };
++    let band = match b {
++        "full" => Band::Full,
++        "20mhz" => Band::Limit20,
++        _ => return Err("the bandwidth is not full or 20mhz"),
++    };
+     let nv = |x: &str| x.parse::<i64>().map_err(|_| "not whole nanovolts");
+-    let s = Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep };
+-    check_settings(&s).map_err(|_| "the setting is outside the first target's limits")?;
+-    Ok(s)
++    let scale_nv = nv(sc)?;
++    if !super::first_frame::on_grid(scale_nv) {
++        return Err("the scale is not on the 1 MOhm grid");
++    }
++    Ok(Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep, vertical: Vertical { scale_nv, coupling, band } })
+ }
+ 
+-/// The `offset-dac` line's values: the record's key, its zero code and the volts per count (the bits of a binary64),
+-/// as the first target's calibration must give them (`OffsetDac::check`: the key the scale, the zero a DAC code, the
+-/// codes of the offset limits inside the DAC's range).
++/// The `offset-dac` line's values: the record's key, its zero code, the volts per count (the bits of a binary64) and
++/// the input-gain selector, as a setting's calibration must give them (`OffsetDac::check`: the key a scale of the grid,
++/// the zero a DAC code, the codes of the offset limits inside the DAC's range).
+ fn offset_dac_of(t: &[&str]) -> Result<OffsetDac, &'static str> {
+-    let [k, z, l] = t[..] else { return Err("not key, zero and coefficient") };
++    let [k, z, l, i] = t[..] else { return Err("not key, zero, coefficient and input gain") };
+     let key = k.parse::<i64>().map_err(|_| "not a whole key")?;
+     let zero = z.parse::<i32>().map_err(|_| "not a whole zero code")?;
+     let lsb = hex(l, 16).map(f64::from_bits).ok_or("not a coefficient of 16 hexadecimal digits")?;
+-    let d = OffsetDac { key, zero, lsb };
+-    d.check().map_err(|_| "not the first target's offset DAC inputs")?;
++    let input = i.parse::<usize>().map_err(|_| "not an input gain")?;
++    let d = OffsetDac { key, zero, lsb, input };
++    d.check().map_err(|_| "not a setting's offset DAC inputs")?;
+     Ok(d)
+ }
+ 
+@@ -436,9 +474,14 @@ mod tests {
+             model: "MHO984".into(),
+             selector: 14,
+             cal: vec!["/rigol/data/cal_vertical.hex".into(), "/rigol/data/cal_adc.hex".into()],
+-            settings: Settings { offset_nv: -150_000_000, level_nv: 0, sweep: Sweep::Normal },
++            settings: Settings {
++                offset_nv: -150_000_000,
++                level_nv: 0,
++                sweep: Sweep::Normal,
++                vertical: super::super::first_frame::FIRST,
++            },
+             gain: 1.018_16,
+-            dac: OffsetDac { key: 50_000_000, zero: 32_768, lsb: -1.0 / 16_384.0 },
++            dac: OffsetDac { key: 50_000_000, zero: 32_768, lsb: -1.0 / 16_384.0, input: 0 },
+             scope: scope_of(f, w),
+             adc,
+             // CH4's 0x28 (index 10): the code of -150 mV with a coefficient of -2^-14 V, 32768 - 2457.6 truncated
+@@ -461,6 +504,13 @@ mod tests {
+         a.settings.sweep = Sweep::Auto;
+         a.taken = Some(77);
+         assert_eq!(parse(&text(&a)).unwrap(), a);
++        a.settings.vertical = Vertical { scale_nv: 100_000_000, coupling: Coupling::Gnd, band: Band::Limit20 };
++        a.dac = OffsetDac { key: 100_000_000, zero: 32_768, lsb: -1.0 / 1024.0, input: 1 };
++        a.afe[3][10] = a.dac.code(a.settings.offset_nv);
++        a.gear[3] = Some(4);
++        assert_eq!(parse(&text(&a)).unwrap(), a, "another scale, coupling and bandwidth");
++        assert!(text(&a).contains("settings -150000000 0 auto 100000000 gnd 20mhz\n"));
++        assert!(text(&a).contains(" 1\nfpga "), "the input gain last on the offset-dac line");
+         assert_eq!(serial_of(&result_line(s.serial)), Some(s.serial));
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 12)"), None);
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 0123456789abcdef)"), None, "not the whole line");
+@@ -491,21 +541,31 @@ mod tests {
+             (replace("serial", "serial +123456789abcdef"), "16 hexadecimal"),
+             (replace("fpga", "fpga +0000001 00000002 00000003 00000004 00000005 00000006 00000007"), "7 words"),
+             (replace("boot", "boot ../../etc/passwd"), "not a boot ID"),
+-            (replace("settings", "settings 0 0 single"), "auto or normal"),
+-            (replace("settings", "settings 0.5 0 auto"), "nanovolts"),
+-            (replace("settings", "settings -1000000001 0 auto"), "limits"),
+-            (replace("settings", "settings 0 225000001 auto"), "limits"),
++            (replace("settings", "settings 0 0 single 50000000 dc full"), "auto or normal"),
++            (replace("settings", "settings 0.5 0 auto 50000000 dc full"), "nanovolts"),
++            (replace("settings", "settings 0 0 auto"), "scale, coupling and bandwidth"),
++            (replace("settings", "settings -150000000 0 normal 50000001 dc full"), "not on the 1 MOhm grid"),
++            (replace("settings", "settings -150000000 0 normal 50000000 dcc full"), "dc, ac or gnd"),
++            (replace("settings", "settings -150000000 0 normal 50000000 dc 20"), "full or 20mhz"),
++            (replace("settings", "settings -1000000001 0 auto 50000000 dc full"), "outside its limits"),
++            (replace("settings", "settings -150000000 375000001 auto 50000000 dc full"), "outside its limits"),
++            (replace("settings", "settings -150000000 0 normal 100000000 dc full"), "not of the setting's scale"),
+             (without("offset-dac"), "missing: offset-dac"),
+-            (replace("offset-dac", "offset-dac 50000000 32768"), "key, zero and coefficient"),
+-            (replace("offset-dac", "offset-dac 5e7 32768 bf10000000000000"), "whole key"),
+-            (replace("offset-dac", "offset-dac 50000000 0.5 bf10000000000000"), "zero code"),
+-            (replace("offset-dac", "offset-dac 50000000 32768 bf1"), "16 hexadecimal"),
+-            (replace("offset-dac", "offset-dac 100000000 32768 bf10000000000000"), "first target's offset DAC"),
+-            (replace("offset-dac", "offset-dac 50000000 70000 bf10000000000000"), "first target's offset DAC"),
+-            (replace("offset-dac", "offset-dac 50000000 32768 0000000000000000"), "first target's offset DAC"),
+-            (replace("offset-dac", "offset-dac 50000000 32768 7ff8000000000000"), "first target's offset DAC"),
+-            (replace("offset-dac", "offset-dac 50000000 32768 bed0000000000000"), "first target's offset DAC"),
+-            (replace("offset-dac", "offset-dac 50000000 32769 bf10000000000000"), "CH4's offset DAC word"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf10000000000000"), "key, zero, coefficient and input"),
++            (replace("offset-dac", "offset-dac 5e7 32768 bf10000000000000 0"), "whole key"),
++            (replace("offset-dac", "offset-dac 50000000 0.5 bf10000000000000 0"), "zero code"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf1 0"), "16 hexadecimal"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf10000000000000 x"), "not an input gain"),
++            (replace("offset-dac", "offset-dac 50000001 32768 bf10000000000000 0"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf10000000000000 4"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bf10000000000000 1"), "gear code is not"),
++            (replace("gear", "gear - - - 4"), "gear code is not"),
++            (replace("gear", "gear - - - -"), "gear code is not"),
++            (replace("offset-dac", "offset-dac 50000000 70000 bf10000000000000 0"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 0000000000000000 0"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 7ff8000000000000 0"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32768 bed0000000000000 0"), "a setting's offset DAC"),
++            (replace("offset-dac", "offset-dac 50000000 32769 bf10000000000000 0"), "CH4's offset DAC word"),
+             (replace("gain", "gain 7ff0000000000000"), "finite positive"),
+             (replace("gain", "gain 0000000000000000"), "finite positive"),
+             (replace("fpga", "fpga 1 2 3"), "7 words"),
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 15f74587..7e5f8a9c 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -51,6 +51,7 @@ pub mod handover;
+ pub mod la;
+ pub mod lmk04826;
+ pub mod lock;
++pub mod range;
+ pub mod recipe;
+ pub mod settings;
+ pub mod snapshot;
+diff --git a/hal/src/mho/range.rs b/hal/src/mho/range.rs
+new file mode 100644
+index 00000000..4ab47d3b
+--- /dev/null
++++ b/hal/src/mho/range.rs
+@@ -0,0 +1,468 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! CH4's vertical setting on the 1 MOhm path, as the stock vertical service takes it (protocols/mho-acquisition.md,
++//! section 1.4): the grid of scales, the stock offset limits, the record of a setting in the unit's calibration files
++//! with its checks (`Book`, `Cal`), and the front end's range application of a record, its coupling bit and the lane
++//! filter flags of the bandwidth. `first_frame` composes the first target and every later change of CH4's vertical
++//! setting from them (and re-exports them). Read from the unit's files only; nothing here touches the board.
++
++use super::adc_start::{self as start, Mode0};
++use super::first_frame::{spu, AfeOp, OffsetDac, CHANNEL, SCALE_NV};
++use super::{afe_init, calfiles};
++use crate::dho::afe::Rec;
++
++/// The scales of the 1 MOhm path at the input with probe 1 (the MHO900 Programming Guide's `:CHANnel:SCALe` range, the
++/// stock clamp), nV/div.
++pub const SCALE_MIN_NV: i64 = 1_000_000;
++pub const SCALE_MAX_NV: i64 = 10_000_000_000;
++/// The stock offset limits of the 1 MOhm path by input-gain selector 0 to 3, nV; with the selectors of the stock
++/// records (input gain 1 from 66 mV/div, 2 from 275 mV/div, 3 from 2.8 V/div) they are the MHO900 data sheet's and
++/// Programming Guide's offset ranges: ±1 V up to 65 mV/div, ±10 V up to 274 mV/div, ±20 V up to 2.79 V/div, ±100 V
++/// above.
++pub const OFFSET_LIMITS_NV: [i64; 4] = [1_000_000_000, 10_000_000_000, 20_000_000_000, 100_000_000_000];
++/// The offset limit of input-gain selector 3 above 50 mV/div up to 200 mV/div in the stock rule (no stock record
++/// selects input gain 3 there).
++pub const OFFSET_LIMIT_IG3_LOW_NV: i64 = 20_000_000_000;
++/// CH4's coupling at 1 MOhm: DC and AC switch the front end's register 7 bit 15 (1 and 0, as the stock coupling setter
++/// writes it); GND leaves the front end and sets the waveform gain to 0 (`wpu_of`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Coupling {
++    Dc,
++    Ac,
++    Gnd,
++}
++
++/// CH4's bandwidth: the model's full bandwidth at 1 MOhm, or the 20 MHz limit (stock bandwidth selector 2).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Band {
++    Full,
++    Limit20,
++}
++
++/// CH4's vertical setting at 1 MOhm: the scale at the input (a key of the grid, `on_grid`), the coupling, the bandwidth.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Vertical {
++    pub scale_nv: i64,
++    pub coupling: Coupling,
++    pub band: Band,
++}
++
++/// The first target's vertical setting: 50 mV/div, DC, full bandwidth.
++pub const FIRST: Vertical = Vertical { scale_nv: SCALE_NV, coupling: Coupling::Dc, band: Band::Full };
++
++/// Whether `scale_nv` is a key of the 1 MOhm grid: the stock vertical calibration's grid of 1-2-5 decades with their
++/// fine steps (`board::scale_ladder`), 1 mV/div to 10 V/div.
++pub fn on_grid(scale_nv: i64) -> bool {
++    super::board::scale_ladder().binary_search(&scale_nv).is_ok()
++}
++
++/// The key of the grid that a scale in V/div (a screen's binary32 value) stands for: the key within a millionth of it
++/// (a binary32's rounding of the key), None when no key is.
++pub fn grid_key(v: f64) -> Option<i64> {
++    let nv = v * 1e9;
++    super::board::scale_ladder().into_iter().find(|&k| (k as f64 - nv).abs() <= k as f64 * 1e-6)
++}
++
++/// The stock offset limit at `scale_nv` with input-gain selector `input` (1 MOhm), nV: `OFFSET_LIMITS_NV` by the
++/// selector, `OFFSET_LIMIT_IG3_LOW_NV` for selector 3 above 50 mV/div up to 200 mV/div. The stock rule's 0.5 V below
++/// 0.5 mV/div lies below the grid.
++pub fn offset_limit_nv(scale_nv: i64, input: usize) -> i64 {
++    if input >= 3 && (50_000_001..=200_000_000).contains(&scale_nv) {
++        OFFSET_LIMIT_IG3_LOW_NV
++    } else {
++        OFFSET_LIMITS_NV[input.min(3)]
++    }
++}
++
++/// The offset limit OOS holds a setting to, nV: the stock limit of the record's input gain (`offset_limit_nv`) within
++/// the data sheet's range of the scale (`nominal_offset_limit_nv`). With records whose input gain switches where the
++/// stock records' does the two are the same; a record that would widen the range (an input gain above the stock
++/// records' at its scale) keeps the data sheet's.
++pub fn setting_limit_nv(scale_nv: i64, input: usize) -> i64 {
++    offset_limit_nv(scale_nv, input).min(nominal_offset_limit_nv(scale_nv))
++}
++
++/// The offset range of the data sheet at `scale_nv` (1 MOhm), nV: what `offset_limit_nv` gives with the stock records'
++/// input gains, for a check before the unit's records are read (`Book::cal` gives the record's own limit).
++pub fn nominal_offset_limit_nv(scale_nv: i64) -> i64 {
++    match scale_nv {
++        ..=65_000_000 => OFFSET_LIMITS_NV[0],
++        65_000_001..=274_000_000 => OFFSET_LIMITS_NV[1],
++        274_000_001..=2_790_000_000 => OFFSET_LIMITS_NV[2],
++        _ => OFFSET_LIMITS_NV[3],
++    }
++}
++
++/// The checked calibration inputs of a vertical setting (`Book::cal`).
++#[derive(Clone, Debug, PartialEq)]
++pub struct Cal {
++    pub selection: calfiles::Selection,
++    pub record: Rec,
++    /// The offset DAC's volts per count for CH4 at the record's input-gain selector (`cal_lsb.hex`).
++    pub lsb: f64,
++    /// The zero corrections of the record's pairing of input gain and VGA (`cal_afe_zero.hex`, `Zero::at`: seven words
++    /// for input 0 with VGA 0 or 1, six for inputs 1 to 3 with VGA 2, the rest 0) and the bandwidth corrections of its
++    /// input gain (`cal_afe_bandwidth.hex`, `bandwidth_at`: two words for input 0, five for inputs 1 to 3, the rest 0).
++    pub zero: [u32; 7],
++    pub bandwidth: [u32; 5],
++    pub mode3: Mode0,
++}
++
++impl Cal {
++    /// The record's input-gain selector (0 to 3: `Book::cal` checks it).
++    pub fn input(&self) -> usize {
++        self.record.g[0] as usize
++    }
++
++    /// The offset limit of the setting (`setting_limit_nv` of the record's key and input gain).
++    pub fn offset_limit_nv(&self) -> i64 {
++        setting_limit_nv(self.selection.key_nv, self.input())
++    }
++}
++
++/// The groups of zero corrections in a channel's block of `cal_afe_zero.hex` (35 words, 0x8c bytes) that the stock zero
++/// setter writes on the 1 MOhm path, by the record's pairing of input gain and VGA: input 0 with VGA 0 at 0x3c, input 0
++/// with VGA 1 at 0x58 (seven words each), inputs 1 to 3 with VGA 2 at 0x74 (six words). It writes nothing for any other
++/// pairing, which `Book::cal` refuses.
++pub mod zero {
++    pub const BLOCK: usize = 0x8c;
++    pub const IN0_VGA0: usize = 0x3c;
++    pub const IN0_VGA1: usize = 0x58;
++    pub const IN1_3_VGA2: usize = 0x74;
++    /// The group's offset in the block and its words, None for a pairing without one.
++    pub fn at(input: i32, vga: i32) -> Option<(usize, usize)> {
++        match (input, vga) {
++            (0, 0) => Some((IN0_VGA0, 7)),
++            (0, 1) => Some((IN0_VGA1, 7)),
++            (1..=3, 2) => Some((IN1_3_VGA2, 6)),
++            _ => None,
++        }
++    }
++}
++
++/// Where the bandwidth corrections of an input gain are in a channel's block of `cal_afe_bandwidth.hex` (20 words,
++/// 0x50 bytes), and how many the stock setter writes: input 0 its two words at 0x48 (the coarse and fine trims of
++/// registers 0x24 and 0x25), inputs 1 to 3 five words of their row of six at `(input - 1) * 0x18`, from its second
++/// word (the row's first, a DC trim, is stored and never written by the stock setter).
++pub const BANDWIDTH_BLOCK: usize = 0x50;
++pub fn bandwidth_at(input: usize) -> (usize, usize) {
++    match input {
++        0 => (0x48, 2),
++        _ => ((input - 1) * 0x18 + 4, 5),
++    }
++}
++
++/// Register 0x21's bits 6:0 for inputs 1 to 3, as the stock system writes them: its loader replaces the stored word
++/// of every channel and input gain 1 to 3 with this code at every start, so the stock bandwidth setter writes it and
++/// never the file's word (the file's fourth word of the row is read and not written).
++pub const MHF_LOW_TRIM: u16 = 0x73;
++
++/// CH4's calibration on the 1 MOhm path, read once from the unit's checked payloads (`book`): the records of the full
++/// bandwidth's bank and of the 20 MHz bank, the offset DAC's coefficient of each input gain, CH4's blocks of zero and
++/// bandwidth corrections, the ADC's mode-3 fields. `Book::cal` selects and checks the inputs of one setting.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Book {
++    /// the model's full-bandwidth selector (`calfiles::model_selector`)
++    pub model: u32,
++    records: [Vec<Rec>; 2],
++    lsb: [Option<f64>; 4],
++    zero: Vec<u32>,
++    bandwidth: Vec<u32>,
++    mode3: Mode0,
++}
++
++/// The bank of CH4's records a bandwidth selects at `scale_nv` and the selector (2 for the 20 MHz limit, else the
++/// model's effective selector at 1 MOhm, `calfiles::effective_selector`).
++fn band_selector(model: u32, band: Band, scale_nv: i64) -> u32 {
++    match band {
++        Band::Limit20 => 2,
++        Band::Full => calfiles::effective_selector(model, false, scale_nv),
++    }
++}
++
++/// CH4's calibration from the payloads (`calfiles::check`) of `cal_vertical`, `cal_lsb`, `cal_afe_zero`,
++/// `cal_afe_bandwidth` and `cal_adc`, for a model of full-bandwidth selector `model`. Refused, naming the reason and no
++/// value: a payload too short for CH4's records or blocks, a mode-3 field out of its setter's range.
++pub fn book(
++    vertical: &[u8],
++    lsb: &[u8],
++    zero: &[u8],
++    bandwidth: &[u8],
++    adc: &[u8],
++    model: u32,
++) -> Result<Book, String> {
++    let bank = |band: Band| -> Result<Vec<Rec>, String> {
++        let b = calfiles::bank(band_selector(model, band, SCALE_MIN_NV), false);
++        (0..calfiles::SLOTS)
++            .map(|slot| {
++                let s = calfiles::Selection { selector: 0, bank: b, channel: CHANNEL, slot, key_nv: 0 };
++                calfiles::record(vertical, &s)
++            })
++            .collect::<Option<Vec<Rec>>>()
++            .ok_or_else(|| "cal_vertical.hex: CH4's records are outside the payload".to_string())
++    };
++    let records = [bank(Band::Full)?, bank(Band::Limit20)?];
++    let words = |b: &[u8], at: usize, n: usize, file: &str| -> Result<Vec<u32>, String> {
++        (0..n)
++            .map(|k| crate::try_bytes_at(b, at + 4 * k).map(u32::from_le_bytes))
++            .collect::<Option<Vec<u32>>>()
++            .ok_or_else(|| format!("{}: the payload is too short", file))
++    };
++    let zero = words(zero, CHANNEL * zero::BLOCK, zero::BLOCK / 4, "cal_afe_zero.hex")?;
++    let bandwidth = words(bandwidth, CHANNEL * BANDWIDTH_BLOCK, BANDWIDTH_BLOCK / 4, "cal_afe_bandwidth.hex")?;
++    let lsb = std::array::from_fn(|k| calfiles::lsb(lsb, false, CHANNEL, k));
++    let mode3 = start::mode_fields(adc, 3)?;
++    Ok(Book { model, records, lsb, zero, bandwidth, mode3 })
++}
++
++impl Book {
++    /// The checked inputs of the vertical setting `v`. Refused, naming the reason and the setting, never a value of the
++    /// unit: a scale off the grid; a selector whose records this module does not cover (12 and 14 at full bandwidth,
++    /// the MHO934's and the 500 MHz class the MHO954, MHO984 and MHO98 take at 1 MOhm; 2 for the 20 MHz limit); a
++    /// record whose key is not the grid's; a selector of the record outside its field; a pairing of input gain and VGA
++    /// for which the stock zero setter writes nothing (`zero::at`); a gain that is not finite and positive or whose
++    /// effective gain overflows binary32; an offset-DAC coefficient that is 0 or not finite; offset-DAC inputs that
++    /// fail `OffsetDac::check` (its codes at the setting's offset limits outside the DAC's range).
++    pub fn cal(&self, v: &Vertical) -> Result<Cal, String> {
++        let at = format!("CH4 at {} mV/div", v.scale_nv as f64 / 1e6);
++        if !on_grid(v.scale_nv) {
++            return Err(format!("{}: not a scale of the 1 MOhm grid (1 mV/div to 10 V/div)", at));
++        }
++        let selector = band_selector(self.model, v.band, v.scale_nv);
++        if !matches!(selector, 2 | 12 | 14) {
++            return Err(format!(
++                "{}: the effective bandwidth selector is {}; the records are known for 2, 12 and 14",
++                at, selector
++            ));
++        }
++        let slot = calfiles::slot(v.scale_nv).ok_or_else(|| format!("{}: no record", at))?;
++        let selection = calfiles::Selection {
++            selector,
++            bank: calfiles::bank(selector, false),
++            channel: CHANNEL,
++            slot,
++            key_nv: crate::dho::afe::scale_ladder()[slot],
++        };
++        let band = (selector == 2) as usize;
++        let record = self.records[band][slot];
++        if record.key != selection.key_nv {
++            return Err(format!(
++                "cal_vertical.hex: bank {} record {} holds another key than the grid's",
++                selection.bank, selection.slot
++            ));
++        }
++        let [input, vga, att, sga, sgar, mux, muxr, _] = record.g;
++        if [input, vga, att, sga, sgar, muxr].iter().any(|v| !(0..=3).contains(v)) || !(0..=7).contains(&mux) {
++            return Err(format!("cal_vertical.hex: {}: a range selector of the record is outside its field", at));
++        }
++        let Some((zero_at, zero_n)) = zero::at(input, vga) else {
++            return Err(format!(
++                "cal_vertical.hex: {}: the record pairs input gain {} with VGA {}, for which the stock zero setter \
++                 writes nothing (not covered)",
++                at, input, vga
++            ));
++        };
++        let g = record.gain;
++        if !g.is_finite() || g <= 0.0 || !((if g < 2.0 { g } else { g / 2.0 }) as f32).is_finite() {
++            return Err(format!("cal_vertical.hex: {}: the record's gain is not usable (not finite and positive)", at));
++        }
++        let lsb = self.lsb[input as usize].ok_or("cal_lsb.hex: no coefficient")?;
++        if !lsb.is_finite() || lsb == 0.0 {
++            return Err(format!("cal_lsb.hex: {}: the offset-DAC coefficient is 0 or not finite", at));
++        }
++        let mut zero = [0u32; 7];
++        zero[..zero_n].copy_from_slice(&self.zero[zero_at / 4..zero_at / 4 + zero_n]);
++        let (bw_at, bw_n) = bandwidth_at(input as usize);
++        let mut bandwidth = [0u32; 5];
++        bandwidth[..bw_n].copy_from_slice(&self.bandwidth[bw_at / 4..bw_at / 4 + bw_n]);
++        let c = Cal { selection, record, lsb, zero, bandwidth, mode3: self.mode3.clone() };
++        OffsetDac::of(&c).check().map_err(|e| format!("cal_vertical.hex and cal_lsb.hex: {}: {}", at, e))?;
++        Ok(c)
++    }
++
++    /// The offset limit of every scale of the grid with the bandwidth `band` (`Cal::offset_limit_nv`), None where the
++    /// scale's inputs are refused (`cal`), for a screen that keeps its offset within them.
++    pub fn offset_limits(&self, band: Band) -> Vec<(i64, Option<i64>)> {
++        super::board::scale_ladder()
++            .into_iter()
++            .map(|s| {
++                let v = Vertical { scale_nv: s, coupling: Coupling::Dc, band };
++                (s, self.cal(&v).ok().map(|c| c.offset_limit_nv()))
++            })
++            .collect()
++    }
++}
++
++/// The checked inputs of the vertical setting `v` from the payloads (`book`, then `Book::cal`).
++pub fn cal(
++    vertical: &[u8],
++    lsb: &[u8],
++    zero: &[u8],
++    bandwidth: &[u8],
++    adc: &[u8],
++    model: u32,
++    v: &Vertical,
++) -> Result<Cal, String> {
++    book(vertical, lsb, zero, bandwidth, adc, model)?.cal(v)
++}
++
++/// The front end's path: the high-impedance (1 MOhm) path, whose filter triplet the setting's selector gives
++/// (`afe_init::filter_triplet`: (3, 3, 11) for selector 14, (3, 2, 9) for 12, (0, 0, 5) for the 20 MHz limit's 2, in
++/// 0x2e bits 7:6, 10:9 and 5:0).
++pub const HIGH_IMPEDANCE: bool = true;
++/// The gear codes of the high-impedance path by the stock gear table's index (the input-gain selector plus 1): input
++/// gain 0, 1, 2, 3 give 0, 4, 0, 1.
++pub const GEAR_HIZ: [u8; 5] = [2, 0, 4, 0, 1];
++/// The coupling bit of register 7 (1 DC, 0 AC), as the stock coupling setter writes it.
++pub const DC_COUPLING: u16 = 1 << 15;
++
++/// The register-7 input mode (`S[7] & 0x6000`) the high-impedance range steps write: input 0, VGA 0 and 1, SGA 0 and 1
++/// give 0x4000; inputs 1 to 3, VGA 2, SGA 2 and 3 give 0.
++fn hiz_mode(low: bool) -> u16 {
++    if low {
++        0x4000
++    } else {
++        0
++    }
++}
++
++/// The start's application (`afe_range` with the filter triplet first).
++pub fn afe_ch4(s: &mut [u16; 0x40], cal: &Cal, dac: u16) -> Result<Vec<AfeOp>, String> {
++    afe_range(s, cal, dac, true)
++}
++
++/// The operations of a range application from CH4's shadows `s` (indexed by register, from the front ends' set-up:
++/// `afe_init::shadows_after`, or as an earlier application left them), updated as it goes: with `triplet` first the
++/// setting's filter triplet (the start, and a change of the bandwidth, which the stock bandwidth setter writes before the
++/// range); the bracket; the range of the record as the stock range setter writes it (low impedance released, high
++/// impedance selected for the mode register 7 holds; the input gain: register 7's mode, for inputs 1 to 3 register
++/// 0x20's input fields, register 0x23's input code; VGA, ATT, SGA, SGAR, MUX, MUXR, buffer); the gear code of the input
++/// gain; the zero corrections of the record's pairing and the bandwidth corrections of its input gain; the bracket
++/// closed; then the offset DAC in a bracket of its own. Err when register 7's shadow has bit 13 set (the branch that
++/// reads register 0), or the record's selectors are outside what `Book::cal` admits (the caller checks bit 8 of
++/// 0x1000).
++pub fn afe_range(s: &mut [u16; 0x40], cal: &Cal, dac: u16, triplet: bool) -> Result<Vec<AfeOp>, String> {
++    if s[7] & 1 << 13 != 0 {
++        return Err("CH4's register 7 shadow has bit 13 set: the range would read register 0 (not covered)".into());
++    }
++    let [input, vga, att, sga, sgar, mux, muxr, _] = cal.record.g;
++    if zero::at(input, vga).is_none() || [att, sga, sgar, muxr].iter().any(|v| !(0..=3).contains(v)) {
++        return Err("the record's selectors are outside the range application's".into());
++    }
++    let [input, vga, att, sga, sgar, mux, muxr] = [input, vga, att, sga, sgar, mux, muxr].map(|v| v as u16);
++    let mut ops = Vec::new();
++    fn upd(ops: &mut Vec<AfeOp>, s: &mut [u16; 0x40], reg: u8, clear: u16, set: u16) {
++        s[reg as usize] = (s[reg as usize] & !clear) | set;
++        ops.push(AfeOp::Write(reg, s[reg as usize]));
++    }
++    if triplet {
++        let tr = afe_init::filter_triplet(cal.selection.selector, HIGH_IMPEDANCE)
++            .ok_or("no filter triplet for the selector")?;
++        upd(&mut ops, s, afe_init::FILTER_REG, afe_init::FILTER_MASK, tr.bits());
++    }
++    ops.push(AfeOp::Bracket(true));
++    // low impedance released: 0x2f bit 0 clear, 0x2c bits 15:14 and 11:10 set, 0x2d bits 15:14 set
++    upd(&mut ops, s, 0x2f, 0x0001, 0);
++    upd(&mut ops, s, 0x2c, 0, 0xcc00);
++    upd(&mut ops, s, 0x2d, 0, 0xc000);
++    // high impedance selected for the input mode register 7 holds (0: field codes 2; 0x4000: 5, 0, 0)
++    let m = s[7] & 0x4000;
++    let (f23, f29, f2a) = if m == 0 { (2, 2, 2) } else { (5, 0, 0) };
++    upd(&mut ops, s, 0x23, 0x3800, f23 << 11);
++    upd(&mut ops, s, 0x29, 0x0300, f29 << 8);
++    upd(&mut ops, s, 0x2a, 0xf000, f2a << 12);
++    // the input gain: register 7's mode; input 0: 0x23 bits 13:11 = 5; inputs 1 to 3: 0x20 bits 2:0 = 0, 4, 6 (input 1
++    // also bits 15:13 = 5, inputs 2 and 3 keep them), then 0x23 bits 13:11 = 2
++    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(input == 0));
++    match input {
++        0 => upd(&mut ops, s, 0x23, 0x3800, 5 << 11),
++        _ => {
++            match input {
++                1 => upd(&mut ops, s, 0x20, 0xe007, 5 << 13),
++                2 => upd(&mut ops, s, 0x20, 0x0007, 4),
++                _ => upd(&mut ops, s, 0x20, 0x0007, 6),
++            }
++            upd(&mut ops, s, 0x23, 0x3800, 2 << 11);
++        }
++    }
++    // VGA: register 7's mode (no write for VGA 3), then 0x29 bits 9:8
++    if vga < 3 {
++        upd(&mut ops, s, 0x07, 0x6000, hiz_mode(vga < 2));
++    }
++    upd(&mut ops, s, 0x29, 0x0300, (vga & 3) << 8);
++    // ATT: 0x29 bits 7:6
++    upd(&mut ops, s, 0x29, 0x00c0, (att & 3) << 6);
++    // SGA: register 7's mode, then 0x2a bits 13:12; SGAR: 0x2a bits 15:14
++    upd(&mut ops, s, 0x07, 0x6000, hiz_mode(sga < 2));
++    upd(&mut ops, s, 0x2a, 0x3000, (sga & 3) << 12);
++    upd(&mut ops, s, 0x2a, 0xc000, (sgar & 3) << 14);
++    // MUX, MUXR: 0x2e bits 13:11, 15:14
++    upd(&mut ops, s, 0x2e, 0x3800, (mux & 7) << 11);
++    upd(&mut ops, s, 0x2e, 0xc000, (muxr & 3) << 14);
++    // buffer on: 0x2b bits 14, 11, 10
++    upd(&mut ops, s, 0x2b, 0, 0x4c00);
++    ops.push(AfeOp::Gear(GEAR_HIZ[input as usize + 1]));
++    // the zero corrections: the first-stage code (sign bit 10, magnitude bits 9:0) in 0x23 (input 0) or 0x26 (inputs
++    // 1 to 3); the VGA code (VGA 0: 0x35 bits 8:0; VGA 1: its bits 8:3 in 0x29 bits 15:10, bits 2:0 in 0x35 bits 11:9;
++    // none for VGA 2); the SGA pair in 0x27 bits 14:8 and 6:0; the MUX pair in 0x06 bits 6:0 and 14:8
++    let z = cal.zero.map(|w| w as u16);
++    let rest = match (input, vga) {
++        (0, 0) => {
++            upd(&mut ops, s, 0x23, 0x07ff, (z[0] & 1) << 10 | (z[1] & 0x3ff));
++            upd(&mut ops, s, 0x35, 0x01ff, z[2] & 0x1ff);
++            &z[3..7]
++        }
++        (0, _) => {
++            upd(&mut ops, s, 0x23, 0x07ff, (z[0] & 1) << 10 | (z[1] & 0x3ff));
++            upd(&mut ops, s, 0x29, 0xfc00, ((z[2] >> 3) & 63) << 10);
++            upd(&mut ops, s, 0x35, 0x0e00, (z[2] & 7) << 9);
++            &z[3..7]
++        }
++        _ => {
++            upd(&mut ops, s, 0x26, 0x07ff, (z[0] & 1) << 10 | (z[1] & 0x3ff));
++            &z[2..6]
++        }
++    };
++    upd(&mut ops, s, 0x27, 0x7f7f, (rest[0] & 0x7f) << 8 | (rest[1] & 0x7f));
++    upd(&mut ops, s, 0x06, 0x7f7f, (rest[2] & 0x7f) | (rest[3] & 0x7f) << 8);
++    // the bandwidth corrections: input 0 the coarse and fine trims of 0x24 and 0x25 (bits 9:0); inputs 1 to 3 the LF
++    // trim (0x22 bits 15:8), the MCC trim (0x20 bits 6:4), the MHF high trim (0x21 bits 11:7), the MHF low trim (0x21
++    // bits 6:0, `MHF_LOW_TRIM`), the PK trim (0x21 bits 15:12)
++    let b = cal.bandwidth.map(|w| w as u16);
++    if input == 0 {
++        upd(&mut ops, s, 0x24, 0x03ff, b[0] & 0x3ff);
++        upd(&mut ops, s, 0x25, 0x03ff, b[1] & 0x3ff);
++    } else {
++        upd(&mut ops, s, 0x22, 0xff00, (b[0] & 0xff) << 8);
++        upd(&mut ops, s, 0x20, 0x0070, (b[1] & 7) << 4);
++        upd(&mut ops, s, 0x21, 0x0f80, (b[2] & 0x1f) << 7);
++        upd(&mut ops, s, 0x21, 0x007f, MHF_LOW_TRIM);
++        upd(&mut ops, s, 0x21, 0xf000, (b[4] & 0xf) << 12);
++    }
++    ops.push(AfeOp::Bracket(false));
++    ops.push(AfeOp::Bracket(true));
++    upd(&mut ops, s, 0x28, 0xffff, dac);
++    ops.push(AfeOp::Bracket(false));
++    Ok(ops)
++}
++
++/// 0x1004's lane filter flags for CH4 alone with the bandwidth `band` (`spu::FILTER_FLAGS`).
++pub fn filter_flags(band: Band) -> u32 {
++    match band {
++        Band::Limit20 => spu::FILTER_FLAGS,
++        Band::Full => 0,
++    }
++}
++
++/// The coupling write of register 7 (`DC_COUPLING` set for DC, cleared for AC) from CH4's shadows `s`, None for GND
++/// (the stock coupling setter writes nothing to the front end for it).
++pub fn coupling_op(s: &mut [u16; 0x40], c: Coupling) -> Option<AfeOp> {
++    let bit = match c {
++        Coupling::Dc => DC_COUPLING,
++        Coupling::Ac => 0,
++        Coupling::Gnd => return None,
++    };
++    s[7] = (s[7] & !DC_COUPLING) | bit;
++    Some(AfeOp::Write(7, s[7]))
++}
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index 45cbf435..763d3eb8 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -438,8 +438,9 @@ fn first_target(m: &mut Model) -> Vec<&'static str> {
+         k.probe = 1.0;
+     }
+     let offset = screen_nv(k.offset as f64);
+-    if pin(offset.unsigned_abs() > ff::OFFSET_LIMIT_NV as u64, "the offset beyond ±1 V") {
+-        let lim = (ff::OFFSET_LIMIT_NV as f64 / 1e9) as f32;
++    let limit = ff::offset_limit_nv(ff::SCALE_NV, 0);
++    if pin(offset.unsigned_abs() > limit as u64, "the offset beyond ±1 V") {
++        let lim = (limit as f64 / 1e9) as f32;
+         k.offset = k.offset.clamp(-lim, lim);
+     }
+     let offset = screen_nv(k.offset as f64);
+@@ -472,7 +473,7 @@ fn first_target(m: &mut Model) -> Vec<&'static str> {
+     if pin(m.slope != Slope::Rise, "the slope") {
+         m.slope = Slope::Rise;
+     }
+-    let (lo, hi) = ff::level_limits(offset);
++    let (lo, hi) = ff::level_limits(offset, ff::SCALE_NV);
+     let level = screen_nv(m.trig_level as f64);
+     if pin(!(lo..=hi).contains(&level), "the trigger level beyond 4.5 divisions of the screen's centre") {
+         m.trig_level = (level.clamp(lo, hi) as f64 / 1e9) as f32;
+@@ -613,9 +614,13 @@ mod tests {
+             offset_nv: screen_nv(m.ch[3].offset as f64),
+             level_nv: screen_nv(m.trig_level as f64),
+             sweep: oos_hal::mho::first_frame::Sweep::Auto,
++            vertical: oos_hal::mho::first_frame::FIRST,
+         };
+         assert_eq!((s.offset_nv, s.level_nv), (-150_000_000, -75_000_000));
+-        assert!(oos_hal::mho::first_frame::check_settings(&s).is_ok(), "what the screen keeps, the thread takes");
++        assert!(
++            oos_hal::mho::first_frame::check_settings(&s, 1_000_000_000).is_ok(),
++            "what the screen keeps, the thread takes"
++        );
+         assert_eq!(screen_nv(0.123_456_7), 123_457_000);
+     }
+ 
+diff --git a/ui/src/board/mho/own.rs b/ui/src/board/mho/own.rs
+index 8124d7d9..baaa51f0 100644
+--- a/ui/src/board/mho/own.rs
++++ b/ui/src/board/mho/own.rs
+@@ -114,6 +114,9 @@ struct Own {
+ 
+ impl Own {
+     fn new(s: &handover::State) -> Result<Own, String> {
++        if s.settings.vertical != ff::FIRST {
++            return Err("the own start configured another vertical setting than the first target's".into());
++        }
+         Ok(Own {
+             scope: s.scope,
+             view: ff::view()?,
+@@ -163,8 +166,8 @@ impl Own {
+             }
+             return Ok(());
+         }
+-        let s = ff::Settings { offset_nv, level_nv, sweep: self.sweep };
+-        if let Err(e) = ff::check_settings(&s) {
++        let s = ff::Settings { offset_nv, level_nv, sweep: self.sweep, vertical: ff::FIRST };
++        if let Err(e) = ff::check_settings(&s, self.dac.limit_nv()) {
+             if self.refused.replace((offset_nv, level_nv)) != Some((offset_nv, level_nv)) {
+                 self.waiting = false;
+                 lock(out).status = format!("{}; not applied: {}", self.status(), e);
+@@ -177,7 +180,7 @@ impl Own {
+             self.scope.set_offset(io, &self.dac, self.gain, &s)?;
+             self.ground = ff::ground(offset_nv, ff::SCALE_NV);
+         } else {
+-            self.scope.set_level(io, self.gain, &s)?;
++            self.scope.set_level(io, self.gain, self.dac.limit_nv(), &s)?;
+         }
+         (self.offset_nv, self.level_nv) = (offset_nv, level_nv);
+         self.waiting = false;
+@@ -582,7 +585,7 @@ mod tests {
+             sweep: Sweep::Auto,
+             offset_nv: 0,
+             level_nv: 0,
+-            dac: ff::OffsetDac { key: ff::SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0 },
++            dac: ff::OffsetDac { key: ff::SCALE_NV, zero: 32_768, lsb: 1.0 / 16_384.0, input: 0 },
+             gain: 1.0,
+             refused: None,
+             bank: 0,
+@@ -642,7 +645,8 @@ mod tests {
+         let mut b = Board { gate_after: 0, ready: 1, ..Default::default() };
+         let mut o = own();
+         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
+-        let s = ff::Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto };
++        let s =
++            ff::Settings { offset_nv: -150_000_000, level_nv: 150_000_000, sweep: Sweep::Auto, vertical: ff::FIRST };
+         let (a, bb) = ff::levels(&s, 1.0);
+         let dac = o.dac.code(s.offset_nv);
+         assert_eq!(dac, 32_768 + 2457, "0.15 V over 2^-14 V a count, truncated");

@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 08:42:30 +0100
+Subject: [PATCH] rockchip: board: find the MMC device U-Boot was loaded from
+ in a helper
+
+mmc_get_env_dev() looks up the MMC device that SPL loaded U-Boot proper
+from, which SPL records as /chosen/u-boot,spl-boot-device, and falls back
+to the configured environment device. Move the lookup into a helper,
+rockchip_boot_mmc_dev(), which takes the fallback as its argument, so
+that other code can find the boot device the same way; the next change
+reads the vendor storage area of that device.
+
+No change in behaviour.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/board.c | 42 +++++++++++++++++++++-------------
+ 1 file changed, 26 insertions(+), 16 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/board.c b/arch/arm/mach-rockchip/board.c
+index 98c890d3..16a328f5 100644
+--- a/arch/arm/mach-rockchip/board.c
++++ b/arch/arm/mach-rockchip/board.c
+@@ -323,6 +323,31 @@ int fastboot_set_reboot_flag(enum fastboot_reboot_reason reason)
+ }
+ #endif
+ 
++/*
++ * The MMC device SPL loaded U-Boot proper from, as SPL records it in the
++ * control FDT, or @devnum if it was not an MMC device
++ */
++static int rockchip_boot_mmc_dev(int devnum)
++{
++	const char *boot_device;
++	struct udevice *dev;
++
++	boot_device = ofnode_read_chosen_string("u-boot,spl-boot-device");
++	if (!boot_device) {
++		debug("%s: /chosen/u-boot,spl-boot-device not set\n", __func__);
++		return devnum;
++	}
++
++	debug("%s: booted from %s\n", __func__, boot_device);
++
++	if (uclass_find_device_by_ofnode(UCLASS_MMC, ofnode_path(boot_device), &dev)) {
++		debug("%s: no U-Boot device found for %s\n", __func__, boot_device);
++		return devnum;
++	}
++
++	return dev->seq_;
++}
++
+ #ifdef CONFIG_MISC_INIT_R
+ int rockchip_setup_macaddr(void)
+ {
+@@ -511,8 +536,6 @@ __weak int board_rng_seed(struct abuf *buf)
+ int mmc_get_env_dev(void)
+ {
+ 	int devnum;
+-	const char *boot_device;
+-	struct udevice *dev;
+ 
+ #ifdef CONFIG_ENV_MMC_DEVICE_INDEX
+ 	devnum = CONFIG_ENV_MMC_DEVICE_INDEX;
+@@ -520,20 +543,7 @@ int mmc_get_env_dev(void)
+ 	devnum = 0;
+ #endif
+ 
+-	boot_device = ofnode_read_chosen_string("u-boot,spl-boot-device");
+-	if (!boot_device) {
+-		debug("%s: /chosen/u-boot,spl-boot-device not set\n", __func__);
+-		return devnum;
+-	}
+-
+-	debug("%s: booted from %s\n", __func__, boot_device);
+-
+-	if (uclass_find_device_by_ofnode(UCLASS_MMC, ofnode_path(boot_device), &dev)) {
+-		debug("%s: no U-Boot device found for %s\n", __func__, boot_device);
+-		return devnum;
+-	}
+-
+-	devnum = dev->seq_;
++	devnum = rockchip_boot_mmc_dev(devnum);
+ 	debug("%s: get MMC env from mmc%d\n", __func__, devnum);
+ 	return devnum;
+ }

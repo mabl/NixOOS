@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 07:48:59 +0100
+Subject: [PATCH] clk: rockchip: pll: restore the old parameters only once
+ after a failed lock
+
+When a pll does not lock after its parameters were changed, set_params
+calls itself to restore the parameters it read before the change. That
+nested call reads the current parameters again, which are now the new
+ones that did not lock, so if the old parameters do not lock either, it
+calls itself with the new ones, and so on: the restore recurses without
+bound, alternating between the two settings, until the kernel stack
+overflows. The rk3036, rk3066, rk3399 and rk3588 pll types all do this.
+
+Seen on an RK3399 board (Rigol MHO900) about 3 s after the start, when
+the little VOP was probed:
+
+  rockchip_rk3399_pll_wait_lock: timeout waiting for pll to lock
+  rockchip_rk3399_pll_set_params: pll update unsuccessful, trying to restore old params
+  [the two lines above, repeated]
+  Insufficient stack space to handle exception!
+  Kernel panic - not syncing: kernel stack overflow
+  Call trace:
+   [...]
+   rockchip_rk3399_pll_wait_lock+0x74/0x80
+   rockchip_rk3399_pll_set_params+0xd4/0x154
+   rockchip_rk3399_pll_set_params+0x150/0x154
+   [about 100 more frames of rockchip_rk3399_pll_set_params+0x150/0x154]
+   rockchip_rk3399_pll_set_rate+0x4c/0x8c
+   clk_change_rate+0x2a0/0x2c4
+   clk_core_set_rate_nolock+0x198/0x2d4
+   clk_set_rate+0x38/0x14c
+   of_clk_set_defaults+0x3e4/0x6a0
+   platform_probe+0x3c/0xac
+   [...]
+   rockchip_drm_init+0x5c/0xac
+
+The log does not name the pll. That it was VPLL, set from 68 to
+408 MHz, follows from the call path (the VOP's assigned clocks), the
+board's device tree (the little VOP assigns VPLL 408 MHz) and the
+registers at the hand-over (the boot loader left VPLL running in normal
+mode at 68 MHz for the panel).
+
+Move the register writes and the lock wait of each type into an
+apply_params helper, and have set_params restore the old parameters
+through it once. A bounded recovery has to decide what to do when the
+old parameters do not lock either, and it must not knowingly select an
+unlocked pll: in that case set_params returns the error and does not
+switch the pll to normal mode, so where it switched the pll to slow
+mode for the change (the types and mode muxes that do so), the children
+keep running from the mode mux's slow-mode input. Fixed-mode rk3036
+type plls, the rk3588 core and ddr plls and a mux found in deep slow
+mode are not switched, as before.
+
+The clock framework does not act on the error of .set_rate: it keeps
+the pll as the mode mux's parent while the mux selects its slow-mode
+input. Left at that, the next rate change would find the mux in slow
+mode, not switch it, and leave the slow-mode input selected for good.
+So set_params also takes a mux in slow mode whose parent is the pll for
+the framework as one to switch to normal mode once the pll locked; until
+a rate change locks, the children stay on the slow-mode input.
+
+Why VPLL did not lock on that board is a separate question; this change
+turns the failure from a crash into an error.
+
+Fixes: 90c590254051 ("clk: rockchip: add clock type for pll clocks and pll used on rk3066")
+Fixes: 9c4d6e55377b ("clk: rockchip: add new pll-type for rk3036 and similar socs")
+Fixes: b40baccd236a ("clk: rockchip: add new pll-type for rk3399 and similar socs")
+Fixes: 8f6594494b1c ("clk: rockchip: add pll type for RK3588")
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/clk/rockchip/clk-pll.c | 242 ++++++++++++++++++++-------------
+ 1 file changed, 149 insertions(+), 93 deletions(-)
+
+diff --git a/drivers/clk/rockchip/clk-pll.c b/drivers/clk/rockchip/clk-pll.c
+index 706ca4b..80d8140 100644
+--- a/drivers/clk/rockchip/clk-pll.c
++++ b/drivers/clk/rockchip/clk-pll.c
+@@ -103,6 +103,26 @@ static int rockchip_pll_wait_lock(struct rockchip_clk_pll *pll)
+ 	return ret;
+ }
+ 
++/*
++ * Run the pll from the slow-mode input of its mode mux while its parameters
++ * change. Returns whether to switch to normal mode once the pll locked: the
++ * mux was in normal mode, or an earlier failed lock left it in slow mode
++ * while the clock framework still has the pll as its parent.
++ */
++static bool rockchip_pll_enter_slow_mode(struct rockchip_clk_pll *pll)
++{
++	struct clk_mux *pll_mux = &pll->pll_mux;
++	int cur_parent = pll->pll_mux_ops->get_parent(&pll_mux->hw);
++
++	if (cur_parent == PLL_MODE_NORM) {
++		pll->pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_SLOW);
++		return true;
++	}
++
++	return cur_parent == PLL_MODE_SLOW &&
++	       clk_hw_get_parent(&pll_mux->hw) == &pll->hw;
++}
++
+ /*
+  * PLL used in RK3036
+  */
+@@ -192,31 +212,10 @@ static unsigned long rockchip_rk3036_pll_recalc_rate(struct clk_hw *hw,
+ 	return (unsigned long)rate64;
+ }
+ 
+-static int rockchip_rk3036_pll_set_params(struct rockchip_clk_pll *pll,
++static int rockchip_rk3036_pll_apply_params(struct rockchip_clk_pll *pll,
+ 				const struct rockchip_pll_rate_table *rate)
+ {
+-	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
+-	struct clk_mux *pll_mux = &pll->pll_mux;
+-	struct rockchip_pll_rate_table cur;
+ 	u32 pllcon;
+-	int rate_change_remuxed = 0;
+-	int cur_parent;
+-	int ret;
+-
+-	pr_debug("%s: rate settings for %lu fbdiv: %d, postdiv1: %d, refdiv: %d, postdiv2: %d, dsmpd: %d, frac: %d\n",
+-		__func__, rate->rate, rate->fbdiv, rate->postdiv1, rate->refdiv,
+-		rate->postdiv2, rate->dsmpd, rate->frac);
+-
+-	rockchip_rk3036_pll_get_params(pll, &cur);
+-	cur.rate = 0;
+-
+-	if (!(pll->flags & ROCKCHIP_PLL_FIXED_MODE)) {
+-		cur_parent = pll_mux_ops->get_parent(&pll_mux->hw);
+-		if (cur_parent == PLL_MODE_NORM) {
+-			pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_SLOW);
+-			rate_change_remuxed = 1;
+-		}
+-	}
+ 
+ 	/* update pll values */
+ 	writel_relaxed(HIWORD_UPDATE(rate->fbdiv, RK3036_PLLCON0_FBDIV_MASK,
+@@ -240,11 +239,41 @@ static int rockchip_rk3036_pll_set_params(struct rockchip_clk_pll *pll,
+ 	writel_relaxed(pllcon, pll->reg_base + RK3036_PLLCON(2));
+ 
+ 	/* wait for the pll to lock */
+-	ret = rockchip_rk3036_pll_wait_lock(pll);
++	return rockchip_rk3036_pll_wait_lock(pll);
++}
++
++static int rockchip_rk3036_pll_set_params(struct rockchip_clk_pll *pll,
++				const struct rockchip_pll_rate_table *rate)
++{
++	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
++	struct clk_mux *pll_mux = &pll->pll_mux;
++	struct rockchip_pll_rate_table cur;
++	int rate_change_remuxed = 0;
++	int ret;
++
++	pr_debug("%s: rate settings for %lu fbdiv: %d, postdiv1: %d, refdiv: %d, postdiv2: %d, dsmpd: %d, frac: %d\n",
++		__func__, rate->rate, rate->fbdiv, rate->postdiv1, rate->refdiv,
++		rate->postdiv2, rate->dsmpd, rate->frac);
++
++	rockchip_rk3036_pll_get_params(pll, &cur);
++	cur.rate = 0;
++
++	if (!(pll->flags & ROCKCHIP_PLL_FIXED_MODE))
++		rate_change_remuxed = rockchip_pll_enter_slow_mode(pll);
++
++	ret = rockchip_rk3036_pll_apply_params(pll, rate);
+ 	if (ret) {
+ 		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+ 			__func__);
+-		rockchip_rk3036_pll_set_params(pll, &cur);
++		if (rockchip_rk3036_pll_apply_params(pll, &cur)) {
++			/*
++			 * Do not switch an unlocked pll to normal mode; the
++			 * next rate change that locks does.
++			 */
++			pr_err("%s: %s did not lock with the old params either\n",
++			       __func__, clk_hw_get_name(&pll->hw));
++			return ret;
++		}
+ 	}
+ 
+ 	if (rate_change_remuxed)
+@@ -429,28 +458,9 @@ static unsigned long rockchip_rk3066_pll_recalc_rate(struct clk_hw *hw,
+ 	return (unsigned long)rate64;
+ }
+ 
+-static int rockchip_rk3066_pll_set_params(struct rockchip_clk_pll *pll,
++static int rockchip_rk3066_pll_apply_params(struct rockchip_clk_pll *pll,
+ 				const struct rockchip_pll_rate_table *rate)
+ {
+-	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
+-	struct clk_mux *pll_mux = &pll->pll_mux;
+-	struct rockchip_pll_rate_table cur;
+-	int rate_change_remuxed = 0;
+-	int cur_parent;
+-	int ret;
+-
+-	pr_debug("%s: rate settings for %lu (nr, no, nf): (%d, %d, %d)\n",
+-		 __func__, rate->rate, rate->nr, rate->no, rate->nf);
+-
+-	rockchip_rk3066_pll_get_params(pll, &cur);
+-	cur.rate = 0;
+-
+-	cur_parent = pll_mux_ops->get_parent(&pll_mux->hw);
+-	if (cur_parent == PLL_MODE_NORM) {
+-		pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_SLOW);
+-		rate_change_remuxed = 1;
+-	}
+-
+ 	/* enter reset mode */
+ 	writel(HIWORD_UPDATE(RK3066_PLLCON3_RESET, RK3066_PLLCON3_RESET, 0),
+ 	       pll->reg_base + RK3066_PLLCON(3));
+@@ -475,11 +485,39 @@ static int rockchip_rk3066_pll_set_params(struct rockchip_clk_pll *pll,
+ 	udelay(RK3066_PLL_RESET_DELAY(rate->nr));
+ 
+ 	/* wait for the pll to lock */
+-	ret = rockchip_pll_wait_lock(pll);
++	return rockchip_pll_wait_lock(pll);
++}
++
++static int rockchip_rk3066_pll_set_params(struct rockchip_clk_pll *pll,
++				const struct rockchip_pll_rate_table *rate)
++{
++	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
++	struct clk_mux *pll_mux = &pll->pll_mux;
++	struct rockchip_pll_rate_table cur;
++	int rate_change_remuxed = 0;
++	int ret;
++
++	pr_debug("%s: rate settings for %lu (nr, no, nf): (%d, %d, %d)\n",
++		 __func__, rate->rate, rate->nr, rate->no, rate->nf);
++
++	rockchip_rk3066_pll_get_params(pll, &cur);
++	cur.rate = 0;
++
++	rate_change_remuxed = rockchip_pll_enter_slow_mode(pll);
++
++	ret = rockchip_rk3066_pll_apply_params(pll, rate);
+ 	if (ret) {
+ 		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+ 			__func__);
+-		rockchip_rk3066_pll_set_params(pll, &cur);
++		if (rockchip_rk3066_pll_apply_params(pll, &cur)) {
++			/*
++			 * Do not switch an unlocked pll to normal mode; the
++			 * next rate change that locks does.
++			 */
++			pr_err("%s: %s did not lock with the old params either\n",
++			       __func__, clk_hw_get_name(&pll->hw));
++			return ret;
++		}
+ 	}
+ 
+ 	if (rate_change_remuxed)
+@@ -676,29 +714,10 @@ static unsigned long rockchip_rk3399_pll_recalc_rate(struct clk_hw *hw,
+ 	return (unsigned long)rate64;
+ }
+ 
+-static int rockchip_rk3399_pll_set_params(struct rockchip_clk_pll *pll,
++static int rockchip_rk3399_pll_apply_params(struct rockchip_clk_pll *pll,
+ 				const struct rockchip_pll_rate_table *rate)
+ {
+-	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
+-	struct clk_mux *pll_mux = &pll->pll_mux;
+-	struct rockchip_pll_rate_table cur;
+ 	u32 pllcon;
+-	int rate_change_remuxed = 0;
+-	int cur_parent;
+-	int ret;
+-
+-	pr_debug("%s: rate settings for %lu fbdiv: %d, postdiv1: %d, refdiv: %d, postdiv2: %d, dsmpd: %d, frac: %d\n",
+-		__func__, rate->rate, rate->fbdiv, rate->postdiv1, rate->refdiv,
+-		rate->postdiv2, rate->dsmpd, rate->frac);
+-
+-	rockchip_rk3399_pll_get_params(pll, &cur);
+-	cur.rate = 0;
+-
+-	cur_parent = pll_mux_ops->get_parent(&pll_mux->hw);
+-	if (cur_parent == PLL_MODE_NORM) {
+-		pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_SLOW);
+-		rate_change_remuxed = 1;
+-	}
+ 
+ 	/* update pll values */
+ 	writel_relaxed(HIWORD_UPDATE(rate->fbdiv, RK3399_PLLCON0_FBDIV_MASK,
+@@ -724,11 +743,40 @@ static int rockchip_rk3399_pll_set_params(struct rockchip_clk_pll *pll,
+ 		       pll->reg_base + RK3399_PLLCON(3));
+ 
+ 	/* wait for the pll to lock */
+-	ret = rockchip_rk3399_pll_wait_lock(pll);
++	return rockchip_rk3399_pll_wait_lock(pll);
++}
++
++static int rockchip_rk3399_pll_set_params(struct rockchip_clk_pll *pll,
++				const struct rockchip_pll_rate_table *rate)
++{
++	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
++	struct clk_mux *pll_mux = &pll->pll_mux;
++	struct rockchip_pll_rate_table cur;
++	int rate_change_remuxed = 0;
++	int ret;
++
++	pr_debug("%s: rate settings for %lu fbdiv: %d, postdiv1: %d, refdiv: %d, postdiv2: %d, dsmpd: %d, frac: %d\n",
++		__func__, rate->rate, rate->fbdiv, rate->postdiv1, rate->refdiv,
++		rate->postdiv2, rate->dsmpd, rate->frac);
++
++	rockchip_rk3399_pll_get_params(pll, &cur);
++	cur.rate = 0;
++
++	rate_change_remuxed = rockchip_pll_enter_slow_mode(pll);
++
++	ret = rockchip_rk3399_pll_apply_params(pll, rate);
+ 	if (ret) {
+ 		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+ 			__func__);
+-		rockchip_rk3399_pll_set_params(pll, &cur);
++		if (rockchip_rk3399_pll_apply_params(pll, &cur)) {
++			/*
++			 * Do not switch an unlocked pll to normal mode; the
++			 * next rate change that locks does.
++			 */
++			pr_err("%s: %s did not lock with the old params either\n",
++			       __func__, clk_hw_get_name(&pll->hw));
++			return ret;
++		}
+ 	}
+ 
+ 	if (rate_change_remuxed)
+@@ -935,30 +983,9 @@ static unsigned long rockchip_rk3588_pll_recalc_rate(struct clk_hw *hw, unsigned
+ 		return (unsigned long)rate64;
+ }
+ 
+-static int rockchip_rk3588_pll_set_params(struct rockchip_clk_pll *pll,
+-					  const struct rockchip_pll_rate_table *rate)
++static int rockchip_rk3588_pll_apply_params(struct rockchip_clk_pll *pll,
++					    const struct rockchip_pll_rate_table *rate)
+ {
+-	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
+-	struct clk_mux *pll_mux = &pll->pll_mux;
+-	struct rockchip_pll_rate_table cur;
+-	int rate_change_remuxed = 0;
+-	int cur_parent;
+-	int ret;
+-
+-	pr_debug("%s: rate settings for %lu p: %d, m: %d, s: %d, k: %d\n",
+-		 __func__, rate->rate, rate->p, rate->m, rate->s, rate->k);
+-
+-	rockchip_rk3588_pll_get_params(pll, &cur);
+-	cur.rate = 0;
+-
+-	if (pll->type == pll_rk3588) {
+-		cur_parent = pll_mux_ops->get_parent(&pll_mux->hw);
+-		if (cur_parent == PLL_MODE_NORM) {
+-			pll_mux_ops->set_parent(&pll_mux->hw, PLL_MODE_SLOW);
+-			rate_change_remuxed = 1;
+-		}
+-	}
+-
+ 	/* set pll power down */
+ 	writel(HIWORD_UPDATE(RK3588_PLLCON1_PWRDOWN,
+ 			     RK3588_PLLCON1_PWRDOWN, 0),
+@@ -980,11 +1007,40 @@ static int rockchip_rk3588_pll_set_params(struct rockchip_clk_pll *pll,
+ 	       pll->reg_base + RK3588_PLLCON(1));
+ 
+ 	/* wait for the pll to lock */
+-	ret = rockchip_rk3588_pll_wait_lock(pll);
++	return rockchip_rk3588_pll_wait_lock(pll);
++}
++
++static int rockchip_rk3588_pll_set_params(struct rockchip_clk_pll *pll,
++					  const struct rockchip_pll_rate_table *rate)
++{
++	const struct clk_ops *pll_mux_ops = pll->pll_mux_ops;
++	struct clk_mux *pll_mux = &pll->pll_mux;
++	struct rockchip_pll_rate_table cur;
++	int rate_change_remuxed = 0;
++	int ret;
++
++	pr_debug("%s: rate settings for %lu p: %d, m: %d, s: %d, k: %d\n",
++		 __func__, rate->rate, rate->p, rate->m, rate->s, rate->k);
++
++	rockchip_rk3588_pll_get_params(pll, &cur);
++	cur.rate = 0;
++
++	if (pll->type == pll_rk3588)
++		rate_change_remuxed = rockchip_pll_enter_slow_mode(pll);
++
++	ret = rockchip_rk3588_pll_apply_params(pll, rate);
+ 	if (ret) {
+ 		pr_warn("%s: pll update unsuccessful, trying to restore old params\n",
+ 			__func__);
+-		rockchip_rk3588_pll_set_params(pll, &cur);
++		if (rockchip_rk3588_pll_apply_params(pll, &cur)) {
++			/*
++			 * Do not switch an unlocked pll to normal mode; the
++			 * next rate change that locks does.
++			 */
++			pr_err("%s: %s did not lock with the old params either\n",
++			       __func__, clk_hw_get_name(&pll->hw));
++			return ret;
++		}
+ 	}
+ 
+ 	if ((pll->type == pll_rk3588) && rate_change_remuxed)

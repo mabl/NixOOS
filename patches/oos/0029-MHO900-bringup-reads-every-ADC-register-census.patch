@@ -1,0 +1,1030 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 08:42:47 +0100
+Subject: [PATCH] MHO900: bringup reads every ADC register (census)
+
+The first writes of the stock start to the ADCs are a fixed table of
+the stock software, and what most of its entries do is not known.
+Before OOS writes the ADCs it has to know what their registers read
+without them: a register that already reads an entry's word is a
+candidate for leaving the write out (to be confirmed at the bench,
+as the read alone tells nothing about the write's timing or order).
+The `adc` step reads only registers 0x00 to 0x0f.
+
+`oos-fpgad bringup --until census` adds a step `census`, which runs
+only when named, on hardware code 3 only (as `cycle`): read transfers
+through the FPGA's bridge for every register 0x00 to 0x7f of both
+ADCs, nothing written, each register read twice back to back, printed
+as its raw word in the `adc` step's form, 16 a line (`census <pass>
+ADC <n>: rr=vvvv ...`, both reads as `rr=vvvv/vvvv` when they differ,
+`-(word)` for a read not valid). Census 0 is read before the supply
+cycle, before anything is switched; then the cycle of the `cycle`
+step (the step runs its own, so `--until census` leaves the separate
+`cycle` step out), then census 1. Every census read must be valid.
+
+Not every register reads the same from one census to the next. On an
+MHO984 9 to 11 registers per census, all within 0x69 to 0x7a, read
+differently in two reads back to back; ADC 0's 0x37 reads the same in
+both reads of a census and another, slightly different value after
+each supply cycle, while ADC 1's 0x37 and the other registers of 0x00
+to 0x5e, and 0x66, hold. So a register whose two back-to-back reads
+differ is live: it reads something that changes on its own, and is
+compared with no other census; each census names its live registers
+(no data) and how many are left to compare. The bits the stock
+software reads as status, not as a setting, are named by role
+(`STATUS_BITS`): bit 1 of 0x07, which its SYNC-delay scan reads as
+feedback, and bit 6 of 0x16 + 8k, which its QADC calibration polls as
+done. No other register is named a status, a feedback or a measurement
+by the stock software (0x0f is read whole by its status query, but
+only settings are named in it, so it is compared whole). A register
+that settles at each power-up is labelled by that role in a small table
+of (ADC, register, role), `ADC_ROLES` (ADC 0's 0x37, per ADC since the
+other ADC's register holds; later findings can add entries); registers
+in it are left out between censuses, named in the log, and count as
+the cycle's evidence. Why ADC 0's 0x37 settles is not known (the stock
+software names no meaning for it).
+
+Census 1 against census 0, over the registers live in neither and
+whole words, is reported as the cycle's evidence: reads that differ
+say the cycle reached the ADCs (not that their supplies discharged),
+none differing is inconclusive. With `--census-twice` (only with
+`--until census`) it then cycles again and reads census 2, and fails
+unless census 2 reads the same as census 1 in every register live in
+neither, by the valid bit and the 16 data bits without the status
+bits and the registers by role; the registers that differ are named, without their
+data, and a comparison left with no register (all live) fails as
+saying nothing. A register that holds between its two reads but differs from
+one census to the next still fails it. Census 1 and 2 are the state
+after the stock-shaped supply cycle with the FPGA configured, not the
+ADCs' reset state, and the docs call it so.
+
+The group 0x5f to 0x65 is never read and is printed as not read: the
+stock software's OTP and fuse helpers work on it and write its control
+registers on their way to a read, stock's start reads none of it, and
+whether a bare read there has a side effect is not known.
+
+The raw words are the unit's and go to the owner's terminal or log
+only, as the `adc` step's do; nothing is written to a file. The pure
+parts are in hal::mho::bringup: ADC_REGS, OTP_FUSE_REGS, STATUS_BITS,
+ADC_ROLES, census_regs, CensusRead (live, token), census_lines, check_census,
+census_live, census_differences, census_evidence, compare_census.
+
+Tests (synthetic words): the census reads 121 registers per ADC,
+none of 0x5f to 0x65, 0x5e and 0x66 and both ends included, every one
+a read transfer of the bridge; the lines hold every register, 16 a
+line, in the `adc` step's form, both reads of a live one; a census
+with a read not valid (first or second) fails naming the registers,
+one of other registers fails; two reads that differ by data or the
+valid bit make a register live, bits above the data do not; two
+censuses that differ in data or in the valid bit only fail naming
+each register and ADC without its data; a register live in either
+census is left out, while one that holds between its reads but
+differs between the censuses still fails; the status bits by role do
+not fail the comparison, the other bits of their registers do, and
+they count as the cycle's evidence; ADC 0's 0x37 reading another value
+after a cycle does not fail the comparison and is named (its change
+counts as evidence), ADC 1's 0x37 doing so still fails it; two censuses with every register
+live fail; with a recording board (fpgad):
+each register read twice in a row, census 0 before the first switch,
+two cycles with no bus access while the supplies are off, the second
+switching the supply lines the first took (the test GPIO chip refuses
+a held line as the kernel does), `--until census` without the
+separate cycle step, a counter register passes as live, and a census
+2 that reads other data fails, also beside a live register.
+
+Behaviour: on the MHO900 `oos-fpgad bringup --hw-code 3 --until
+census --yes` reads every ADC register of both ADCs but 0x5f to 0x65
+twice before and after the supply cycle, names the live ones and
+fails unless every read is valid; with `--census-twice` it cycles
+again and fails unless the second census reads the same in every
+register live in neither, without the status bits and the registers
+by role (ADC 0's 0x37). Without
+`--until census` the bring-up is unchanged. The DHO800/DHO900 are
+unchanged.
+---
+ changelog.d/mho-adc-census.md     |   7 +
+ docs/mho.md                       |   8 +-
+ docs/protocols/mho-acquisition.md |  22 ++
+ fpgad/src/mho/bringup.rs          | 211 +++++++++++--
+ fpgad/src/mho/mod.rs              |  10 +-
+ hal/src/mho/bringup.rs            | 476 ++++++++++++++++++++++++++++++
+ 6 files changed, 709 insertions(+), 25 deletions(-)
+ create mode 100644 changelog.d/mho-adc-census.md
+
+diff --git a/changelog.d/mho-adc-census.md b/changelog.d/mho-adc-census.md
+new file mode 100644
+index 00000000..b053f57b
+--- /dev/null
++++ b/changelog.d/mho-adc-census.md
+@@ -0,0 +1,7 @@
++Added:
++
++- MHO900 bring-up: `--until census` reads every ADC register of both ADCs twice before and after the supply cycle, all
++  but the OTP/fuse group 0x5f to 0x65, which is never read, and names the registers whose two reads differ (live); it
++  fails unless every read is valid, and with `--census-twice` unless a second cycle and census read the same in every
++  register live in neither, without the bits the stock software reads as status and ADC 0's register 0x37, which settles
++  at each power-up ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index 1d2e7537..22e8f63b 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -206,10 +206,12 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210, a meter of two of the FPGA's clocks (protocols/mho-acquisition.md, section 4), with what it says; then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set. The step fails when the meter never latched (0), has a bit above its 16-bit count set, or, on hardware code 3 and up, reads outside 49999 ± 5 (the DHO800/DHO900's 62500 is not the MHO900's count), or when no read came back valid; `mho-start` stops on the same verdict before it sets or arms anything |
+ | `cycle` (only with `--until cycle`, hardware code 3 only) | the ADCs' and front ends' supplies off and on again as the stock system's low-power mode switches them (protocols/mho-acquisition.md, section 4): both lines taken at 1 (requested once a run and held: a later cycle of the run switches the lines the first took), 100 ms, `afe_power` = 0, `adc_power` = 0, 1 s, `adc_power` = 1, `afe_power` = 1, 100 ms, the `clock` step again (ID, pulse, table, ID, lock), 100 ms; `fpga_power` and the FPGA are left as they are; nothing is written to an ADC, and nothing is read or sent while the supplies are off | before anything is switched: DONE high, registers 0x00 to 0x0f of both ADCs every read valid, and the acquisition stopped (0x4030 and 0x4034 through the stock status decoder with the run bit clear: nothing in the bring-up armed one), else it refuses with the supplies on. A supply that does not switch after another has stops the step with "power the whole unit off now". After it the clock meter as in `adc`, and the same reads, every one valid; reads that differ from those before are evidence that the cycle reached the ADCs (not that their supplies discharged), none differing is reported as inconclusive |
++| `census` (only with `--until census`, hardware code 3 only) | nothing is written to an ADC: two read transfers back to back for every register 0x00 to 0x7f of both ADCs but the OTP/fuse group 0x5f to 0x65, which is never read (protocols/mho-acquisition.md, section 4): a census before the cycle (pass 0), then `cycle`, then census 1; with `--census-twice` then `cycle` again and census 2. `--until census` runs no separate `cycle` step: the census runs its own | each register's raw word as in `adc`, 16 a line (`census <pass> ADC <n>: ...`), both words (`rr=vvvv/vvvv`) when its two reads differ, the group named as not read; per census the live registers (their two reads differ) by name and how many are left to compare; the status bits by role (bit 1 of 0x07, bit 6 of 0x16 + 8k, which the stock software reads as status) and the registers by role of one ADC (`bringup::ADC_ROLES`: ADC 0's 0x37, which settles at each power-up) named once. The step fails unless every census read comes back valid (pass 0 before anything is switched), and with `--census-twice` unless census 2 reads the same as census 1 (valid bit and data) in every register live in neither, the status bits and registers by role left out (and with none left to compare it fails); the registers that differ are named. Census 1 against census 0 over the registers live in neither: reads that differ are evidence that the cycle reached the ADCs, none is inconclusive |
+ 
+-`--until power|clock|fpga|pcie|adc|cycle` ends after that step (`adc` without it: `cycle` goes beyond the stock start
+-and runs only when named); without `--yes` it only says what it would do and reads the
+-hardware-code straps. With OOS's own clock table it first compares the unit's table with it, register by register and
++`--until power|clock|fpga|pcie|adc|cycle|census` ends after that step (`adc` without it: `cycle` and `census` go
++beyond the stock start and run only when named; `--census-twice` only with `--until census`); without `--yes` it only
++says what it would do and reads the hardware-code straps. The census's raw words are the unit's: like the `adc` step's,
++they stay on the owner's terminal or log. With OOS's own clock table it first compares the unit's table with it, register by register and
+ without values (as `oos-fpgad clock-table --compare` does), prints the counts, and stops before anything is switched
+ on when the unit's table is missing, unreadable or malformed, or differs beyond the per-field differences documented
+ in `lmk04826::DIFFERENCES`; `--clock-table
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index 7b5f8e4e..040980d2 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -291,6 +291,28 @@ state stock never makes: the step stops and says to power the whole unit off. Th
+ cycle is **the state after this supply cycle, not their power-on reset state**: the FPGA stays configured, and nothing
+ joins the cycle to the ADCs' own reset. **Verified on the unit** (an MHO984, hardware code 3).
+ 
++**The census of the ADC registers.** The bring-up's `census` step reads every ADC register, 0x00 to 0x7f, of both
++ADCs, before anything is written to an ADC, each with the bridge's valid bit: once before that cycle (census 0, the
++state after the bring-up's own power-on) and once after it (census 1), and fails unless every read is valid. It reads
++each register twice, the second read right after the first: a register whose two reads differ is **live**, it reads
++something that changes on its own (a counter, a measurement, a status) and not only a setting, and it is compared with
++no other census. Two bits are status by the stock software's reading and are not compared between censuses either:
++bit 1 of register 0x07, which the stock start's SYNC-delay scan reads as its feedback, and bit 6 of 0x16 + 8k (core k
++of eight), which the stock QADC calibration polls as done. Stock reads register 0x0f whole as a status, but names only
++settings in it, so 0x0f is compared whole. One register is left out by a role found at the bench: ADC 0's 0x37, which
++on an MHO984 read the same in both reads of each census and another value after each supply cycle (ADC 1's held); it
++**settles at each power-up**, for a reason not known, and the stock software names no meaning for it. Such roles are
++per ADC, in a small table later findings add to. Census 1 against census 0, over the registers live in neither, is evidence
++that the cycle reached the ADCs where reads differ, and inconclusive where none does. With `--census-twice` it cycles
++the supplies again and fails unless census 2 reads the same as census 1 in every register live in neither, without
++the status bits and the registers by role, and when no register is left to compare. A register that holds between its two reads but differs between the censuses fails it: reading twice
++finds what changes within a census, not what settles otherwise after each cycle. It leaves out the group 0x5f to 0x65: the stock software's OTP and fuse helpers work on it and write its control
++registers on their way to a read, stock's start reads none of it, and whether a bare read there has a side effect is
++not known, so OOS never reads it. A census tells what the registers read in the state after the cycle; it does not
++tell their reset values, and it does not tell whether one of the words the stock start writes to the ADCs first (below)
++is needed (a register that already reads that word may still need the write's timing or order). It is the input of a
++comparison with those words made off the scope by the owner; its words stay on the owner's computer.
++
+ The stock system XORs the data with a fixed mask per register before it writes it, as it does for the DHO's ADC
+ (adc-spu-init.md). The masks and the words its start writes to the ADCs first are fixed tables of the stock software,
+ the same on every unit: they hold nothing of the unit's own. What they mean is not known yet.
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 8c4a0056..0080ad9e 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -8,9 +8,12 @@
+ //! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the FPGA's clock
+ //! meter and the ADCs through the FPGA's SPI bridge, read only. Each step says
+ //! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition.
+-//! **Verified on the unit** (an MHO984, hardware code 3). Only when named with `--until`, a step beyond the stock start follows: `cycle` switches the
++//! **Verified on the unit** (an MHO984, hardware code 3).
++//! Only when named with `--until`, steps beyond the stock start follow: `cycle` switches the
+ //! ADCs' and front ends' supplies off and on again as the stock system's low-power mode does (hardware code 3 only),
+-//! with nothing read while they are off, and compares reads before and after.
++//! with nothing read while they are off, and compares reads before and after; `census` reads every ADC register but
++//! the OTP/fuse group twice back to back before and after such a cycle, read only, and with `--census-twice` cycles
++//! again and checks that a second census reads the same in every register that is not live (its two reads agreed).
+ 
+ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, bringup as b};
+@@ -21,9 +24,16 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ 
+ /// The steps in order; `--until` ends after the named one. Without it the run ends after `adc` (`DEFAULT_UNTIL`): the
+ /// steps after it go beyond the stock start and run only when named.
+-const STEPS: [&str; 6] = ["power", "clock", "fpga", "pcie", "adc", "cycle"];
++const STEPS: [&str; 7] = ["power", "clock", "fpga", "pcie", "adc", "cycle", "census"];
+ const DEFAULT_UNTIL: &str = "adc";
+ 
++/// The steps `--until until` runs, in order: those up to the named one, but `census` runs its own supply cycles, so
++/// with it the `cycle` step is left out. None for a name that is no step.
++fn steps_for(until: &str) -> Option<Vec<&'static str>> {
++    let last = STEPS.iter().position(|s| *s == until)?;
++    Some(STEPS[..=last].iter().copied().filter(|s| !(until == "census" && *s == "cycle")).collect())
++}
++
+ pub(super) fn run(args: &[String]) -> i32 {
+     let Some(code) = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()) else {
+         eprintln!(
+@@ -33,10 +43,15 @@ pub(super) fn run(args: &[String]) -> i32 {
+         return 2;
+     };
+     let until = super::opt(args, "--until").unwrap_or(DEFAULT_UNTIL);
+-    let Some(last) = STEPS.iter().position(|s| *s == until) else {
++    let Some(plan) = steps_for(until) else {
+         eprintln!("oos-fpgad bringup: --until takes one of {:?}", STEPS);
+         return 2;
+     };
++    let twice = args.iter().any(|a| a == "--census-twice");
++    if twice && until != "census" {
++        eprintln!("oos-fpgad bringup: --census-twice needs --until census");
++        return 2;
++    }
+     let (Some(table), Some(image)) = (b::clock_table(code), acq::fpga_image(code)) else {
+         eprintln!("oos-fpgad bringup: no clock table or FPGA image is known for hardware code {}", code);
+         return 2;
+@@ -50,7 +65,8 @@ pub(super) fn run(args: &[String]) -> i32 {
+         }
+     };
+     let straps = straps();
+-    if STEPS[..=last].contains(&"cycle") {
++    let cycles = plan.contains(&"cycle") || plan.contains(&"census");
++    if cycles {
+         if let Err(e) = b::check_cycle_code(code, straps) {
+             println!("bringup: the supply cycle is refused: {}; nothing switched on or written", e);
+             return 2;
+@@ -60,24 +76,25 @@ pub(super) fn run(args: &[String]) -> i32 {
+         println!(
+             "bringup: this switches on the acquisition board's supplies and writes its clock chip and FPGA (volatile: \
+              all of it is gone at power-off){}. Run again with --yes to go on.",
+-            if STEPS[..=last].contains(&"cycle") {
++            if cycles {
+                 ", then switches the ADCs' and front ends' supplies off for 1 s and on again, as the stock low-power mode \
+-                 does, and writes the clock chip again"
++                 does, and writes the clock chip again (twice with --census-twice)"
+             } else {
+                 ""
+             }
+         );
+         return 0;
+     }
+-    let steps: [Stage; 6] = [
++    let steps: [Stage; 7] = [
+         ("power", &|| power(&[b::line::ADC_POWER, b::line::AFE_POWER])),
+         ("clock", &|| clock(&words, &source)),
+         ("fpga", &|| power(&[b::line::FPGA_POWER]).and_then(|_| fpga(image))),
+         ("pcie", &pcie),
+         ("adc", &|| adc(code)),
+         ("cycle", &|| cycle(&mut Hw::open(&words, &source)?, code).map(|_| ())),
++        ("census", &|| census(&mut Hw::open(&words, &source)?, twice, code)),
+     ];
+-    for (name, step) in steps.iter().take(last + 1) {
++    for (name, step) in steps.iter().filter(|(n, _)| plan.contains(n)) {
+         println!("---- {}", name);
+         if let Err(e) = step() {
+             println!("bringup: {} FAILED: {}", name, e);
+@@ -419,16 +436,17 @@ fn read_regs(
+     adc: u32,
+     regs: impl IntoIterator<Item = u32>,
+ ) -> Result<Vec<(u32, u32)>, String> {
+-    let mut v = Vec::new();
+-    for r in regs {
+-        let words = acq::adc_read(adc, r).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", adc, r))?;
+-        for (off, w) in words {
+-            bar.wr(off, w);
+-            std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
+-        }
+-        v.push((r, bar.rd(acq::ADC_SPI_READ)));
++    regs.into_iter().map(|r| Ok((r, read_reg(bar, adc, r)?))).collect()
++}
++
++/// One read transfer through the FPGA's SPI bridge for register `reg` of ADC `adc`: the bridge's whole answer word.
++fn read_reg(bar: &mut impl oos_hal::dho::bus::Bus, adc: u32, reg: u32) -> Result<u32, String> {
++    let words = acq::adc_read(adc, reg).ok_or_else(|| format!("no read transfer for ADC {} register {:#04x}", adc, reg))?;
++    for (off, w) in words {
++        bar.wr(off, w);
++        std::thread::sleep(Duration::from_micros(acq::ADC_SPI_WAIT_US));
+     }
+-    Ok(v)
++    Ok(bar.rd(acq::ADC_SPI_READ))
+ }
+ 
+ /// What the supply cycle drives besides the FPGA's registers, so that its order can be checked off the scope.
+@@ -587,6 +605,70 @@ fn cycle(io: &mut impl CycleIo, code: u32) -> Result<String, String> {
+     Ok(evidence)
+ }
+ 
++/// The census: every ADC register of both ADCs (`bringup::census_regs`) read twice back to back through the bridge,
++/// nothing written, every read valid (`bringup::check_census`); a register whose two reads differ is live
++/// (`bringup::CensusRead::live`) and is compared with no other census. Census 0 before the supply cycle (before
++/// anything is switched), then `cycle`, census 1, compared with census 0 (`bringup::census_evidence`: differences are
++/// evidence that the cycle reached the ADCs, none is inconclusive). With `twice` then `cycle` again and census 2,
++/// which must read the same as census 1 in every register live in neither, the status bits by role
++/// (`bringup::STATUS_BITS`) and the registers by role (`bringup::ADC_ROLES`) left out (`bringup::compare_census`).
++/// Census 1 and 2 are the state after the cycle; census 0 is the state after the bring-up's own power-on.
++fn census(io: &mut impl CycleIo, twice: bool, code: u32) -> Result<(), String> {
++    println!("bringup: {}", b::status_bits_line());
++    println!("bringup: {}", b::adc_roles_line());
++    let before = census_pass(io, 0, "before the cycle")?;
++    println!("---- cycle (census 1 follows)");
++    cycle(io, code)?;
++    let first = census_pass(io, 1, "after the cycle")?;
++    println!("bringup: census 1 against census 0: {}", b::census_evidence(&before, &first)?);
++    if !twice {
++        return Ok(());
++    }
++    println!("---- cycle (census 2 follows)");
++    cycle(io, code)?;
++    let second = census_pass(io, 2, "after the second cycle")?;
++    println!("bringup: census 2 against census 1: {}", b::compare_census(&first, &second)?);
++    Ok(())
++}
++
++/// One census of both ADCs, `what` saying when, printed as `census <pass> ADC <n>: ...` lines (raw words, for the
++/// owner's terminal or log only), with the OTP/fuse group named as not read and the live registers named; Err when a
++/// read came back not valid.
++fn census_pass(bar: &mut impl oos_hal::dho::bus::Bus, pass: u32, what: &str) -> Result<[b::CensusReads; 2], String> {
++    println!(
++        "bringup: census {} ({}): registers {:#04x} to {:#04x} of both ADCs, each read twice back to back; {:#04x} to \
++         {:#04x} not read (the OTP/fuse group)",
++        pass,
++        what,
++        b::ADC_REGS.start,
++        b::ADC_REGS.end - 1,
++        b::OTP_FUSE_REGS.start(),
++        b::OTP_FUSE_REGS.end()
++    );
++    let reads = [read_census(bar, 0)?, read_census(bar, 1)?];
++    for (a, r) in reads.iter().enumerate() {
++        for l in b::census_lines(pass, a as u32, r) {
++            println!("bringup: {}", l);
++        }
++    }
++    let n = 2 * (reads[0].len() + reads[1].len());
++    let errs: Vec<String> =
++        [b::check_census(0, &reads[0]), b::check_census(1, &reads[1])].into_iter().filter_map(Result::err).collect();
++    if !errs.is_empty() {
++        return Err(format!("census {}: {}", pass, errs.join("; ")));
++    }
++    println!("bringup: census {}: {} of {} reads valid (every register read twice, back to back)", pass, n, n);
++    println!("bringup: census {}: {}", pass, b::census_live(&reads));
++    Ok(reads)
++}
++
++/// The census of ADC `adc`: each register of `bringup::census_regs` read twice, the second read right after the first.
++fn read_census(bar: &mut impl oos_hal::dho::bus::Bus, adc: u32) -> Result<b::CensusReads, String> {
++    b::census_regs()
++        .map(|r| Ok(b::CensusRead { reg: r, words: [read_reg(bar, adc, r)?, read_reg(bar, adc, r)?] }))
++        .collect()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -659,6 +741,18 @@ mod tests {
+         fail_supply: Option<usize>,
+         switches: usize,
+         cycled: bool,
++        /// the data change with every cycle, not only with the first
++        drift: bool,
++        ons: u32,
++        /// the (ADC, register) the last bridge transfer addressed
++        last: (u32, u32),
++        /// an (ADC, register) that reads another value at every read (a counter)
++        counter: Option<(u32, u32)>,
++        reads: u32,
++        /// an (ADC, register) that holds its value between reads but changes with every cycle
++        settles: Option<(u32, u32)>,
++        /// the (ADC, register) of every bridge answer read, in order
++        answered: Vec<(u32, u32)>,
+     }
+ 
+     impl Recorder {
+@@ -673,6 +767,13 @@ mod tests {
+                 fail_supply: None,
+                 switches: 0,
+                 cycled: false,
++                drift: false,
++                ons: 0,
++                last: (0, 0),
++                counter: None,
++                reads: 0,
++                settles: None,
++                answered: Vec::new(),
+             }
+         }
+         fn supplies(&self) -> Vec<&Ev> {
+@@ -681,13 +782,24 @@ mod tests {
+     }
+ 
+     impl Bus for Recorder {
+-        fn wr(&mut self, _off: u32, _v: u32) {
++        fn wr(&mut self, off: u32, v: u32) {
+             self.ev.push(Ev::Bus);
++            if off == acq::ADC_SPI {
++                self.last = ((v >> 25) & 1, (v >> 16) & 0x7f);
++            }
+         }
+         fn rd(&mut self, off: u32) -> u32 {
+             self.ev.push(Ev::Bus);
++            if off == acq::ADC_SPI_READ {
++                self.answered.push(self.last);
++            }
+             match off {
+                 acq::ADC_SPI_READ if self.invalid => 0x1234,
++                acq::ADC_SPI_READ if self.counter == Some(self.last) => {
++                    self.reads += 1;
++                    acq::ADC_SPI_VALID | self.reads
++                }
++                acq::ADC_SPI_READ if self.drift || self.settles == Some(self.last) => acq::ADC_SPI_VALID | self.ons,
+                 acq::ADC_SPI_READ => acq::ADC_SPI_VALID | (self.cycled && self.changes) as u32,
+                 acq::scu::STATUS => self.status,
+                 b::ADC_CLOCK_COUNT => b::CLOCK_METER_COUNT,
+@@ -713,6 +825,7 @@ mod tests {
+             self.lines.set(line, on)?;
+             self.ev.push(Ev::Supply(line.into(), on));
+             self.cycled |= on;
++            self.ons += on as u32;
+             Ok(())
+         }
+         fn sleep_ms(&mut self, ms: u64) {
+@@ -812,4 +925,64 @@ mod tests {
+         assert!(fresh.supplies().iter().all(|e| !matches!(e, Ev::Supply(..))));
+         drop(held);
+     }
++
++    // Break it catches: the census run without a census before the cycle, a second cycle not run or with bus accesses
++    // while the supplies are off, the second cycle refused its supply lines (EBUSY: the first cycle holds them), the
++    // separate cycle step run besides the census's own.
++    #[test]
++    fn the_census_reads_before_and_after_each_cycle_and_never_while_off() {
++        let mut r = Recorder::new();
++        census(&mut r, true, 3).unwrap();
++        assert_eq!(r.chip.requests(), 2, "the second cycle switches the lines the first took");
++        let offs: Vec<usize> =
++            r.ev.iter().enumerate().filter(|(_, e)| matches!(e, Ev::Supply(n, false) if n == b::line::AFE_POWER)).map(|(i, _)| i).collect();
++        let clocks: Vec<usize> = r.ev.iter().enumerate().filter(|(_, e)| **e == Ev::Clock).map(|(i, _)| i).collect();
++        assert_eq!((offs.len(), clocks.len()), (2, 2), "two cycles");
++        for (o, c) in offs.iter().zip(&clocks) {
++            assert!(r.ev[*o..*c].iter().all(|e| *e != Ev::Bus));
++        }
++        let reads_before = r.ev[..offs[0]].iter().filter(|e| **e == Ev::Bus).count();
++        assert!(reads_before > 2 * 3 * 121, "census 0 before the first switch: {}", reads_before);
++        assert_eq!(steps_for("census").unwrap(), ["power", "clock", "fpga", "pcie", "adc", "census"]);
++        assert_eq!(steps_for("cycle").unwrap(), ["power", "clock", "fpga", "pcie", "adc", "cycle"]);
++        assert_eq!(steps_for("adc").unwrap().len(), 5);
++        assert!(steps_for("off").is_none());
++    }
++
++    // Break it catches: a second census that reads other data passed as the same.
++    #[test]
++    fn a_second_census_that_differs_fails() {
++        let mut r = Recorder::new();
++        r.drift = true;
++        let e = census(&mut r, true, 3).unwrap_err();
++        assert!(e.contains("241 of 241 compared registers differ between the two censuses"), "{}", e);
++        assert!(e.contains("1 by role not compared: ADC 0 0x37"), "{}", e);
++    }
++
++    // Break it catches: the census reading each register once (or its two reads apart, another register between),
++    // a register that changes between back-to-back reads failing the comparison of the censuses, a register that holds
++    // between reads but differs between the censuses passed because another one is live.
++    #[test]
++    fn a_live_register_is_left_out_and_a_settled_one_still_fails() {
++        let mut r = Recorder::new();
++        r.counter = Some((0, 0x6d));
++        census(&mut r, true, 3).unwrap();
++        let mut rec = Recorder::new();
++        let c = read_census(&mut rec, 1).unwrap();
++        let want: Vec<(u32, u32)> = b::census_regs().flat_map(|r| [(1, r), (1, r)]).collect();
++        assert_eq!(rec.answered, want, "each register read twice, the second read right after the first");
++        assert!(c.iter().all(|c| !c.live()));
++        let mut r = Recorder::new();
++        r.counter = Some((0, 0x6d));
++        r.settles = Some((1, 0x7a));
++        let e = census(&mut r, true, 3).unwrap_err();
++        assert!(
++            e.ends_with(
++                "1 of 240 compared registers differ between the two censuses (1 live in either census left out; 1 \
++                 by role not compared: ADC 0 0x37): ADC 1 0x7a"
++            ),
++            "{}",
++            e
++        );
++    }
+ }
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index cd5daf0f..372309fc 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -4,13 +4,17 @@
+ //! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+ //! the first two commands below are run by hand by owners who test them, the last two only read files.
+ //!
+-//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle] [--clock-table FILE] [--yes]
++//!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle|census] [--census-twice]
++//!                     [--clock-table FILE] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+ //!       supplies, the sample clock from OOS's own table (hardware code 3 and up, compared with the unit's table first;
+ //!       the unit's table on codes 1 and 2; FILE with `--clock-table`; it goes on only when the clock chip reads as an
+ //!       LMK04826 before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile:
+ //!       lost at power-off), PCIe, and a read of the first registers; with `--until cycle` (hardware code 3) then the
+-//!       ADCs' and front ends' supplies off and on again as the stock low-power mode switches them. Run on an MHO984 (hardware code 3).
++//!       ADCs' and front ends' supplies off and on again as the stock low-power mode switches them, with `--until
++//!       census` every ADC register but the OTP/fuse group read twice back to back before and after such a cycle
++//!       (`--census-twice`: a second cycle and census that must read the same in every register whose two reads agreed
++//!       in both). Run on an MHO984 (hardware code 3).
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+ //!                       [--no-bringup] [--dry] [--yes]
+@@ -82,7 +86,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+     match cmd {
+         "help" | "--help" | "-h" => {
+             println!(
+-                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle] \
++                "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc|cycle|census] [--census-twice] \
+                  [--clock-table FILE] [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+                  the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index 45029c74..0f86b65c 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -438,6 +438,266 @@ pub fn cycle_evidence(before: &[(u32, u32)], after: &[(u32, u32)]) -> Result<Str
+     })
+ }
+ 
++/// The ADC's register addresses: the bridge's transfer has 7 address bits (`acq::adc_read`).
++pub const ADC_REGS: std::ops::Range<u32> = 0x00..0x80;
++/// The registers the census never reads: the group the stock software's OTP and fuse helpers work on. Those helpers
++/// write control registers of the group on their way to a read, so a read there is not known to be free of side
++/// effects, and stock's start reads none of them. The census lists them as not read.
++pub const OTP_FUSE_REGS: std::ops::RangeInclusive<u32> = 0x5f..=0x65;
++/// Reads per census line, for the log.
++pub const CENSUS_LINE_REGS: usize = 16;
++
++/// The registers the census reads from each ADC, in ascending order: `ADC_REGS` without `OTP_FUSE_REGS`.
++pub fn census_regs() -> impl Iterator<Item = u32> + Clone {
++    ADC_REGS.filter(|r| !OTP_FUSE_REGS.contains(r))
++}
++
++/// Bits of ADC registers that the stock software reads as a status or feedback, not as a setting it wrote: (register,
++/// bits, role). Bit 1 of 0x07: the stock start's SYNC-delay scan steps the delay field of register 0x06 and reads this
++/// bit after each step as its feedback. Bit 6 of 0x16 + 8k (core k of 8): the stock QADC calibration enables the core
++/// and polls this bit, taking 1 as done (that it is a completion flag is the stock software's reading; nothing has
++/// shown it read 0). Stock reads register 0x0f whole (`GetStatus`), but its named fields there are settings and no bit
++/// is named a status, so 0x0f is compared whole. Two censuses are compared without these bits (`compare_census`): a
++/// status may read otherwise after a cycle while the settings read the same. No other register is named a status, a
++/// feedback or a measurement by the stock software; a register that changes on its own is found by reading it twice
++/// (`CensusRead::live`).
++pub const STATUS_BITS: [(u32, u16, &str); 9] = [
++    (0x07, 1 << 1, "SYNC feedback"),
++    (0x16, 1 << 6, "core 0 done"),
++    (0x1e, 1 << 6, "core 1 done"),
++    (0x26, 1 << 6, "core 2 done"),
++    (0x2e, 1 << 6, "core 3 done"),
++    (0x36, 1 << 6, "core 4 done"),
++    (0x3e, 1 << 6, "core 5 done"),
++    (0x46, 1 << 6, "core 6 done"),
++    (0x4e, 1 << 6, "core 7 done"),
++];
++
++/// The bits of register `reg` in `STATUS_BITS`, 0 for a register with none.
++pub fn status_mask(reg: u32) -> u16 {
++    STATUS_BITS.iter().filter(|s| s.0 == reg).fold(0, |m, s| m | s.1)
++}
++
++/// `STATUS_BITS` for the log: each register, its bits and its role.
++pub fn status_bits_line() -> String {
++    let each: Vec<String> = STATUS_BITS
++        .iter()
++        .map(|&(r, m, role)| {
++            let bits: Vec<String> = (0..16).filter(|b| m & (1 << b) != 0).map(|b| b.to_string()).collect();
++            format!("{:#04x} bit {} ({})", r, bits.join(","), role)
++        })
++        .collect();
++    format!(
++        "status bits by role (the stock software reads them as status), not compared between censuses, both ADCs: {}",
++        each.join(", ")
++    )
++}
++
++/// The role of a register that holds between two reads of a census but reads another value after every supply cycle.
++pub const SETTLES: &str = "settles at each power-up";
++
++/// Registers of one ADC (not of both) with a role found at the bench, not named by the stock software: (ADC, register,
++/// role). Two censuses are compared without them (`compare_census`); they count as a cycle's evidence. ADC 0's 0x37
++/// (`SETTLES`): on an MHO984 it read the same in both reads of each census and another, slightly different value
++/// after each of three supply cycles, while ADC 1's 0x37 read the same throughout; the stock software names no meaning
++/// for it (0x37 is the `0x17 + 8k` slot of core 4 in its per-core block), and why it settles is an open question
++/// (G-ACQ-13). Later findings add entries here.
++pub const ADC_ROLES: [(u32, u32, &str); 1] = [(0, 0x37, SETTLES)];
++
++/// The role of register `reg` of ADC `adc` in `ADC_ROLES`, None for a register with none.
++pub fn adc_role(adc: u32, reg: u32) -> Option<&'static str> {
++    ADC_ROLES.iter().find(|r| r.0 == adc && r.1 == reg).map(|r| r.2)
++}
++
++/// `ADC_ROLES` for the log: each ADC, register and role.
++pub fn adc_roles_line() -> String {
++    let each: Vec<String> = ADC_ROLES.iter().map(|&(a, r, role)| format!("ADC {} {:#04x} ({})", a, r, role)).collect();
++    format!("registers by role, not compared between censuses: {}", each.join(", "))
++}
++
++/// One register of a census: its address and the bridge's answer words of two read transfers made back to back.
++#[derive(Clone, Debug, PartialEq)]
++pub struct CensusRead {
++    pub reg: u32,
++    pub words: [u32; 2],
++}
++
++impl CensusRead {
++    /// Whether the register is live: its two back-to-back reads differ (by the valid bit or the data), so it reads
++    /// something that changes on its own (a counter, a measurement, a status), not only a setting that holds. A live
++    /// register is not compared with another census.
++    pub fn live(&self) -> bool {
++        bridge_value(self.words[0]) != bridge_value(self.words[1])
++    }
++
++    /// The read for the log: `rr=vvvv` when both reads came back valid with the same data, else both reads, each as
++    /// `vvvv` or `-(word)` (`read_token`), `rr=vvvv/vvvv` for a live register.
++    pub fn token(&self) -> String {
++        let [a, b] = self.words;
++        match (bridge_value(a), bridge_value(b)) {
++            (Some(x), Some(y)) if x == y => read_token(self.reg, a),
++            _ => format!("{}/{}", read_token(self.reg, a), &read_token(self.reg, b)[3..]),
++        }
++    }
++}
++
++/// The census of one ADC: each register of `census_regs`, read twice.
++pub type CensusReads = Vec<CensusRead>;
++
++/// The census lines of ADC `adc` in pass `pass`: `census <pass> ADC <adc>: ` and up to `CENSUS_LINE_REGS` reads in
++/// `CensusRead::token`'s form. The raw words go to the owner's terminal or log only, as the `adc` step's do.
++pub fn census_lines(pass: u32, adc: u32, reads: &[CensusRead]) -> Vec<String> {
++    reads
++        .chunks(CENSUS_LINE_REGS)
++        .map(|c| {
++            let t: Vec<String> = c.iter().map(CensusRead::token).collect();
++            format!("census {} ADC {}: {}", pass, adc, t.join(" "))
++        })
++        .collect()
++}
++
++/// The census of ADC `adc` checked: exactly the registers of `census_regs`, in order, and both reads of each valid.
++/// Err names the registers with a read that came back not valid (no data).
++pub fn check_census(adc: u32, reads: &[CensusRead]) -> Result<(), String> {
++    if !reads.iter().map(|r| r.reg).eq(census_regs()) {
++        return Err(format!("ADC {}: the census does not hold the registers it reads", adc));
++    }
++    let bad: Vec<String> = reads
++        .iter()
++        .filter(|r| r.words.iter().any(|w| bridge_value(*w).is_none()))
++        .map(|r| format!("{:#04x}", r.reg))
++        .collect();
++    if bad.is_empty() {
++        Ok(())
++    } else {
++        Err(format!("ADC {}: {} of {} registers with a read not valid: {}", adc, bad.len(), reads.len(), bad.join(" ")))
++    }
++}
++
++/// The live registers of a census of both ADCs (`[ADC 0, ADC 1]`), and how many are left to compare, for the log:
++/// `<n> live (...): ADC <a> <reg>, ...; <m> compared` (registers only, no data).
++pub fn census_live(reads: &[CensusReads; 2]) -> String {
++    let live: Vec<String> = reads
++        .iter()
++        .enumerate()
++        .flat_map(|(a, r)| r.iter().filter(|c| c.live()).map(move |c| format!("ADC {} {:#04x}", a, c.reg)))
++        .collect();
++    let n = reads[0].len() + reads[1].len();
++    if live.is_empty() {
++        format!("0 live (every register read the same twice back to back); {} compared", n)
++    } else {
++        format!(
++            "{} live (the two reads differ, not compared): {}; {} compared",
++            live.len(),
++            live.join(", "),
++            n - live.len()
++        )
++    }
++}
++
++/// Two censuses of both ADCs compared: how many registers were compared, how many left out as live in either census,
++/// which were left out by their role (`ADC_ROLES`, named as `ADC <a> <reg>`), and which differ (named so).
++#[derive(Debug, Default)]
++pub struct CensusDifferences {
++    pub compared: usize,
++    pub live: usize,
++    pub by_role: Vec<String>,
++    pub differ: Vec<String>,
++}
++
++/// Two censuses of both ADCs (`[ADC 0, ADC 1]`) compared register by register, over the registers live in neither,
++/// by the valid bit and the 16 data bits of the first read; when `settings_only`, the bits of `STATUS_BITS` and the
++/// registers of `ADC_ROLES` are left out. Err when the censuses do not hold the same registers.
++pub fn census_differences(
++    first: &[CensusReads; 2],
++    second: &[CensusReads; 2],
++    settings_only: bool,
++) -> Result<CensusDifferences, String> {
++    let mut d = CensusDifferences::default();
++    for (a, (x, y)) in first.iter().zip(second).enumerate() {
++        if x.len() != y.len() || !x.iter().zip(y).all(|(p, q)| p.reg == q.reg) {
++            return Err(format!("ADC {}: the two censuses do not hold the same registers", a));
++        }
++        for (p, q) in x.iter().zip(y) {
++            if p.live() || q.live() {
++                d.live += 1;
++                continue;
++            }
++            if settings_only && adc_role(a as u32, p.reg).is_some() {
++                d.by_role.push(format!("ADC {} {:#04x}", a, p.reg));
++                continue;
++            }
++            d.compared += 1;
++            let mask = if settings_only { !status_mask(p.reg) } else { 0xffff };
++            let same = match (bridge_value(p.words[0]), bridge_value(q.words[0])) {
++                (Some(u), Some(v)) => (u ^ v) & mask == 0,
++                (u, v) => u.is_none() && v.is_none(),
++            };
++            if !same {
++                d.differ.push(format!("ADC {} {:#04x}", a, p.reg));
++            }
++        }
++    }
++    Ok(d)
++}
++
++/// Census `after` (after a cycle) against census `before`, as the cycle's evidence: over the registers live in
++/// neither, whole words (a status or a register of `ADC_ROLES` that changed counts), reads that differ are evidence
++/// that the cycle reached the ADCs, not proof that their supplies discharged; none differing is inconclusive.
++pub fn census_evidence(before: &[CensusReads; 2], after: &[CensusReads; 2]) -> Result<String, String> {
++    let CensusDifferences { compared: m, live, differ, .. } = census_differences(before, after, false)?;
++    Ok(if differ.is_empty() {
++        format!(
++            "all {} compared registers read the same before and after the cycle ({} live in either census left out): \
++             inconclusive (the cycle may not have reached the ADCs, or they came back to the same values)",
++            m, live
++        )
++    } else {
++        format!(
++            "{} of {} compared registers differ before and after the cycle ({} live in either census left out): \
++             evidence that it reached the ADCs, not proof that their supplies discharged",
++            differ.len(),
++            m,
++            live
++        )
++    })
++}
++
++/// Two censuses after a cycle each, which must read the same: over the registers live in neither, by the valid bit
++/// and the data without `STATUS_BITS`, the registers of `ADC_ROLES` left out. Ok says how many were compared and how
++/// many left out; Err names each register (and ADC) that differs, without its data, or says that no register was left
++/// to compare.
++pub fn compare_census(first: &[CensusReads; 2], second: &[CensusReads; 2]) -> Result<String, String> {
++    let CensusDifferences { compared: m, live, by_role, differ } = census_differences(first, second, true)?;
++    let roles = if by_role.is_empty() {
++        String::new()
++    } else {
++        format!("; {} by role not compared: {}", by_role.len(), by_role.join(", "))
++    };
++    if m == 0 {
++        return Err(format!(
++            "no register to compare: {} are live in either census{}, so the two censuses say nothing",
++            live, roles
++        ));
++    }
++    if differ.is_empty() {
++        Ok(format!(
++            "{} of {} compared registers read the same ({} live in either census not comparable{}; the status bits by \
++             role not compared)",
++            m, m, live, roles
++        ))
++    } else {
++        Err(format!(
++            "{} of {} compared registers differ between the two censuses ({} live in either census left out{}): {}",
++            differ.len(),
++            m,
++            live,
++            roles,
++            differ.join(", ")
++        ))
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -649,6 +909,222 @@ mod tests {
+         assert!(cycle_evidence(&before, &[(0, 0x1_0700), (2, 0x1_0000), (1, 0x1_8080)]).is_err());
+     }
+ 
++    // Break it catches: a register of the OTP/fuse group read, a register next to it left out, a register of the ADC
++    // left out at either end, an address the bridge cannot send.
++    #[test]
++    fn the_census_reads_every_register_but_the_otp_fuse_group() {
++        let regs: Vec<u32> = census_regs().collect();
++        assert_eq!(regs.len(), 128 - 7);
++        assert!(regs.iter().all(|r| !(0x5f..=0x65).contains(r)));
++        for r in [0x00, 0x5e, 0x66, 0x7f] {
++            assert!(regs.contains(&r), "{:#04x}", r);
++        }
++        assert!(regs.windows(2).all(|w| w[0] < w[1]));
++        assert!(regs.iter().all(|&r| (0..2).all(|a| crate::mho::acq::adc_read(a, r).is_some())));
++        assert!(crate::mho::acq::adc_read(0, ADC_REGS.end).is_none(), "ADC_REGS is the bridge's whole range");
++    }
++
++    const VALID: u32 = crate::mho::acq::ADC_SPI_VALID;
++
++    fn synthetic(seed: u32) -> CensusReads {
++        census_regs()
++            .map(|r| {
++                let w = VALID | (((r * 0x0101) ^ seed) & 0xffff);
++                CensusRead { reg: r, words: [w, w] }
++            })
++            .collect()
++    }
++
++    /// The index of register `r` in a census.
++    fn idx(r: u32) -> usize {
++        census_regs().position(|x| x == r).unwrap()
++    }
++
++    /// Both reads of entry `i` set to `word`: a register that reads otherwise, not live.
++    fn set(reads: &mut CensusReads, i: usize, word: u32) {
++        reads[i].words = [word, word];
++    }
++
++    // Break it catches: a line that drops a read, reads of another ADC or pass mixed in, the census printed in another
++    // form than the adc step's reads (the host tool parses it), a live register printed with one read only.
++    #[test]
++    fn the_census_prints_every_read_in_lines_of_sixteen() {
++        let reads = synthetic(0);
++        let lines = census_lines(2, 1, &reads);
++        assert_eq!(lines.len(), 121usize.div_ceil(CENSUS_LINE_REGS));
++        assert!(lines.iter().all(|l| l.starts_with("census 2 ADC 1: ")));
++        let tokens: Vec<&str> = lines.iter().flat_map(|l| l["census 2 ADC 1: ".len()..].split(' ')).collect();
++        assert_eq!(tokens.len(), 121);
++        assert_eq!(tokens[0], "00=0000");
++        assert_eq!(tokens[0x5f], "66=6666", "0x5f..=0x65 are not in the census");
++        let mut bad = reads.clone();
++        set(&mut bad, 3, 0x1234);
++        bad[4].words[1] = 0x1234;
++        bad[5].words[1] ^= 0x0100;
++        bad[6].words[1] |= 0x8000_0000;
++        let line = &census_lines(1, 0, &bad)[0];
++        assert!(line.contains(" 03=-(0x1234)/-(0x1234) "), "{}", line);
++        assert!(line.contains(" 04=0404/-(0x1234) "), "{}", line);
++        assert!(line.contains(" 05=0505/0405 "), "a live register shows both reads: {}", line);
++        assert!(line.contains(" 06=0606 "), "bits above the data do not count: {}", line);
++    }
++
++    // Break it catches: a census with a read not valid passed (the first or the second read of a register), the
++    // registers not named, a census of other registers (one left out, the OTP/fuse group read) passed.
++    #[test]
++    fn every_census_read_must_be_valid() {
++        let reads = synthetic(0x5a5a);
++        assert_eq!(check_census(0, &reads), Ok(()));
++        let mut bad = reads.clone();
++        bad[0].words[0] = 0;
++        bad[120].words[1] &= !VALID;
++        let e = check_census(1, &bad).unwrap_err();
++        assert!(e.contains("ADC 1: 2 of 121 registers with a read not valid: 0x00 0x7f"), "{}", e);
++        assert!(check_census(0, &reads[1..]).is_err());
++        let mut otp = reads.clone();
++        otp[0x5f].reg = 0x5f;
++        assert!(check_census(0, &otp).is_err());
++    }
++
++    // Break it catches: two reads back to back that differ (by data or the valid bit) not marked live, a register
++    // whose reads differ only above the data marked live, the live registers not named or their data printed.
++    #[test]
++    fn a_register_whose_two_reads_differ_is_live() {
++        let mut one = [synthetic(1), synthetic(2)];
++        assert!(one.iter().flatten().all(|c| !c.live()));
++        assert_eq!(census_live(&one), "0 live (every register read the same twice back to back); 242 compared");
++        one[0][0x37].words[1] ^= 0x0040;
++        one[1][idx(0x6a)].words[1] &= !VALID;
++        one[1][0x10].words[1] |= 0x8000_0000;
++        assert!(one[0][0x37].live() && one[1][idx(0x6a)].live() && !one[1][0x10].live());
++        let s = census_live(&one);
++        assert_eq!(s, "2 live (the two reads differ, not compared): ADC 0 0x37, ADC 1 0x6a; 240 compared");
++        assert!(!s.contains(&format!("{:04x}", one[0][0x37].words[1] & 0xffff)), "no data: {}", s);
++    }
++
++    // Break it catches: two censuses with different data passed as the same, a change of the valid bit only missed,
++    // the differing data printed, bits above the data compared (they are not the ADC's), ADC 1 not compared.
++    #[test]
++    fn a_second_census_must_read_the_same() {
++        let one = [synthetic(1), synthetic(2)];
++        let ok = compare_census(&one, &one.clone()).unwrap();
++        assert!(ok.starts_with("241 of 241 compared registers read the same"), "{}", ok);
++        let mut high = one.clone();
++        let w = high[0][5].words[0] | 0x8000_0000;
++        set(&mut high[0], 5, w);
++        assert!(compare_census(&one, &high).is_ok(), "only the valid bit and the data count");
++        let mut two = one.clone();
++        let w = two[1][0x10].words[0] ^ 0x0004;
++        set(&mut two[1], 0x10, w);
++        let w = two[0][2].words[0] & !VALID;
++        set(&mut two[0], 2, w);
++        let e = compare_census(&one, &two).unwrap_err();
++        assert!(
++            e.starts_with("2 of 241 compared registers differ between the two censuses")
++                && e.contains("ADC 0 0x02")
++                && e.contains("ADC 1 0x10"),
++            "{}",
++            e
++        );
++        let data = format!("{:04x}", w & 0xffff);
++        assert!(!e.contains(&data), "no data in the message: {}", e);
++        let mut short = one.clone();
++        short[1].pop();
++        assert!(compare_census(&one, &short).unwrap_err().contains("same registers"));
++    }
++
++    // Break it catches: a register that changes between back-to-back reads compared across censuses (and failing them),
++    // a register live in only one of the two censuses compared, a register stable in both censuses but differing
++    // between them passed because another one is live, two censuses passed with nothing left to compare.
++    #[test]
++    fn a_live_register_is_left_out_and_a_settled_one_still_fails() {
++        let one = [synthetic(1), synthetic(2)];
++        let mut two = one.clone();
++        two[0][0x37].words = [VALID | 0x0001, VALID | 0x0002];
++        let mut first = one.clone();
++        first[1][idx(0x66)].words[1] ^= 0x2000;
++        let w = two[1][idx(0x66)].words[0] ^ 0x4000;
++        set(&mut two[1], idx(0x66), w);
++        let ok = compare_census(&first, &two).unwrap();
++        assert_eq!(
++            ok,
++            "240 of 240 compared registers read the same (2 live in either census not comparable; the status bits by \
++             role not compared)"
++        );
++        let w = two[1][idx(0x7a)].words[0] ^ 0x4000;
++        set(&mut two[1], idx(0x7a), w);
++        let e = compare_census(&first, &two).unwrap_err();
++        assert_eq!(
++            e,
++            "1 of 240 compared registers differ between the two censuses (2 live in either census left out): ADC 1 0x7a"
++        );
++        let mut all = one.clone();
++        all.iter_mut().flatten().for_each(|c| c.words[1] ^= 1);
++        let e = compare_census(&all, &one).unwrap_err();
++        assert!(e.starts_with("no register to compare: 242 are live"), "{}", e);
++    }
++
++    // Break it catches: ADC 0's 0x37 failing two censuses when it reads another value after a cycle, the role taken for
++    // both ADCs (ADC 1's 0x37 holds and is compared), the register not named, its change not counted as evidence.
++    #[test]
++    fn a_register_that_settles_at_each_power_up_is_left_out_on_its_adc_only() {
++        assert_eq!(ADC_ROLES, [(0, 0x37, SETTLES)]);
++        assert_eq!(adc_role(0, 0x37), Some("settles at each power-up"));
++        assert_eq!(adc_role(1, 0x37), None);
++        assert_eq!(
++            adc_roles_line(),
++            "registers by role, not compared between censuses: ADC 0 0x37 (settles at each power-up)"
++        );
++        let one = [synthetic(1), synthetic(2)];
++        let mut two = one.clone();
++        let w = two[0][0x37].words[0] ^ 0x01a0;
++        set(&mut two[0], 0x37, w);
++        let ok = compare_census(&one, &two).unwrap();
++        assert_eq!(
++            ok,
++            "241 of 241 compared registers read the same (0 live in either census not comparable; 1 by role not \
++             compared: ADC 0 0x37; the status bits by role not compared)"
++        );
++        assert!(census_evidence(&one, &two).unwrap().starts_with("1 of 242 compared registers differ"));
++        let mut three = one.clone();
++        let w = three[1][0x37].words[0] ^ 0x01a0;
++        set(&mut three[1], 0x37, w);
++        let e = compare_census(&one, &three).unwrap_err();
++        assert!(
++            e.ends_with("(0 live in either census left out; 1 by role not compared: ADC 0 0x37): ADC 1 0x37"),
++            "{}",
++            e
++        );
++    }
++
++    // Break it catches: a status bit by role failing the comparison of two censuses, a setting bit of the same register
++    // left out with it, the status bits not counted as the cycle's evidence, the roles not those of the stock software
++    // (0x07 bit 1, bit 6 of 0x16 + 8k for the eight cores).
++    #[test]
++    fn status_bits_by_role_are_not_compared_but_count_as_evidence() {
++        let regs: Vec<u32> = STATUS_BITS.iter().map(|s| s.0).collect();
++        assert_eq!(regs, [0x07, 0x16, 0x1e, 0x26, 0x2e, 0x36, 0x3e, 0x46, 0x4e]);
++        assert_eq!(status_mask(0x07), 0x0002);
++        assert!((0..8).all(|k| status_mask(0x16 + 8 * k) == 0x0040));
++        assert_eq!(status_mask(0x0f), 0, "0x0f has no bit named a status");
++        assert_eq!(status_mask(0x37), 0);
++        let line = status_bits_line();
++        assert!(line.contains("0x07 bit 1 (SYNC feedback)") && line.contains("0x4e bit 6 (core 7 done)"), "{}", line);
++        let one = [synthetic(1), synthetic(2)];
++        let mut two = one.clone();
++        let w = two[1][0x07].words[0] ^ 0x0002;
++        set(&mut two[1], 0x07, w);
++        let w = two[0][0x36].words[0] ^ 0x0040;
++        set(&mut two[0], 0x36, w);
++        assert!(compare_census(&one, &two).is_ok());
++        let ev = census_evidence(&one, &two).unwrap();
++        assert!(ev.starts_with("2 of 242 compared registers differ before and after the cycle"), "{}", ev);
++        assert!(census_evidence(&one, &one).unwrap().contains("inconclusive"));
++        let w = two[1][0x07].words[0] ^ 0x0001;
++        set(&mut two[1], 0x07, w);
++        assert!(compare_census(&one, &two).unwrap_err().contains("ADC 1 0x07"));
++    }
++
+     #[test]
+     fn the_first_reads_stay_in_the_mapped_window() {
+         assert!(FIRST_READS.iter().all(|(o, _)| *o < 0x8000 && o % 4 == 0));

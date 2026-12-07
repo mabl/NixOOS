@@ -1,0 +1,333 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 11:44:21 +0100
+Subject: [PATCH] clk: rockchip: rk3399: power a PLL down while its parameters
+ change
+
+rkclk_set_pll() writes the new parameters into a PLL that is still
+powered, never clears a power-down bit an earlier owner left set, and
+waits for the lock without a bound: a PLL that does not lock hangs the
+boot without a word, and a PLL found powered down cannot lock at all.
+
+Change the parameters in the sequence Rockchip gives for its PLLs: with
+the PLL in slow mode, set the power-down bit (PLL_CON3 bit 0), write the
+parameters, keep it powered down for at least 1 us, clear the bit, wait
+for the lock and switch to normal mode. The power down also clears a
+power-down bit left by an earlier stage. U-Boot's generic Rockchip PLL
+code does this for the rk3036, rk3328 and rk3588 types
+(rk3036_pll_set_rate(), rk3588_pll_set_rate() in clk_pll.c); Rockchip's
+kernel has done it for the RK3399 since 2016, against the same failure
+to lock ("clk: rockchip: rk3399: add pll up and down when change pll
+freq", commit 89fdf6df2855 in https://github.com/rockchip-linux/kernel,
+posted to linux-rockchip in 2016 and again in 2019-2020 but not merged).
+The RK3399 TRM allows on-the-fly changes; the power down costs a few
+microseconds and is what Rockchip's vendor code and the other PLL types
+rely on.
+
+Wait at most 10 ms for the lock. Rockchip gives at most 500 cycles of
+the reference after REFDIV, which is 1.3 ms at the largest REFDIV
+pll_para_config() can choose; Linux waits 1 ms for this PLL type. On a
+timeout the PLL is left in slow mode, so its consumers keep the 24 MHz
+oscillator rather than an unlocked VCO, its registers are logged and the
+error is returned. rk3399_configure_cpu_l(), rk3399_configure_cpu_b(),
+rkclk_init(), pmuclk_init() and the set_rate paths for the VOP's pixel
+clock and the DRAM clock now pass it on, so the CRU or PMU CRU probe,
+clk_set_rate() of DCLK_VOPx and of SCLK_DDRC fail instead of hanging.
+rk3399_ddr_set_clk() now also refuses an unsupported rate with -EINVAL
+instead of programming DPLL from an uninitialised divider set.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ .../include/asm/arch-rockchip/cru_rk3399.h    |   8 +-
+ drivers/clk/rockchip/clk_rk3399.c             | 108 ++++++++++++++----
+ 2 files changed, 91 insertions(+), 25 deletions(-)
+
+diff --git a/arch/arm/include/asm/arch-rockchip/cru_rk3399.h b/arch/arm/include/asm/arch-rockchip/cru_rk3399.h
+index d941a129..588487c7 100644
+--- a/arch/arm/include/asm/arch-rockchip/cru_rk3399.h
++++ b/arch/arm/include/asm/arch-rockchip/cru_rk3399.h
+@@ -104,9 +104,9 @@ enum apll_b_frequencies {
+ 	APLL_B_600_MHZ,
+ };
+ 
+-void rk3399_configure_cpu_l(struct rockchip_cru *cru,
+-			    enum apll_l_frequencies apll_l_freq);
+-void rk3399_configure_cpu_b(struct rockchip_cru *cru,
+-			    enum apll_b_frequencies apll_b_freq);
++int rk3399_configure_cpu_l(struct rockchip_cru *cru,
++			   enum apll_l_frequencies apll_l_freq);
++int rk3399_configure_cpu_b(struct rockchip_cru *cru,
++			   enum apll_b_frequencies apll_b_freq);
+ 
+ #endif	/* __ASM_ARCH_CRU_RK3399_H_ */
+diff --git a/drivers/clk/rockchip/clk_rk3399.c b/drivers/clk/rockchip/clk_rk3399.c
+index 1f5fc8a9..05eacfe5 100644
+--- a/drivers/clk/rockchip/clk_rk3399.c
++++ b/drivers/clk/rockchip/clk_rk3399.c
+@@ -22,6 +22,7 @@
+ #include <dt-bindings/clock/rk3399-cru.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ #include <linux/math64.h>
+ #include <linux/printk.h>
+ 
+@@ -395,11 +396,21 @@ static ulong rk3399_pll_get_rate(struct rockchip_cru *cru, ulong clk_id)
+ 	}
+ }
+ 
+-static void rkclk_set_pll(u32 *pll_con, const struct pll_div *div)
++/*
++ * Rockchip gives the lock time as typically 250 and at most 500 cycles of
++ * the PLL's reference after REFDIV (Linux's rockchip_rk3399_pll_wait_lock(),
++ * which waits 1 ms); at the largest REFDIV pll_para_config() can choose, 62,
++ * 500 cycles take 1.3 ms. Wait up to 10 ms before giving up.
++ */
++#define PLL_LOCK_TIMEOUT_US	10000
++
++static int rkclk_set_pll(u32 *pll_con, const struct pll_div *div)
+ {
+ 	/* All 8 PLLs have same VCO and output frequency range restrictions. */
+ 	u32 vco_khz = OSC_HZ / 1000 * div->fbdiv / div->refdiv;
+ 	u32 output_khz = vco_khz / div->postdiv1 / div->postdiv2;
++	u32 con2;
++	int ret;
+ 
+ 	debug("PLL at %p: fbdiv=%d, refdiv=%d, postdiv1=%d, "
+ 			   "postdiv2=%d, vco=%u khz, output=%u khz\n",
+@@ -416,6 +427,13 @@ static void rkclk_set_pll(u32 *pll_con, const struct pll_div *div)
+ 	rk_clrsetreg(&pll_con[3], PLL_MODE_MASK,
+ 		     PLL_MODE_SLOW << PLL_MODE_SHIFT);
+ 
++	/*
++	 * Power the PLL down while its parameters change and up again before
++	 * waiting for the lock, the sequence Rockchip gives for its PLLs. This
++	 * also powers up a PLL that an earlier stage left powered down.
++	 */
++	rk_setreg(&pll_con[3], PLL_POWER_DOWN_MASK);
++
+ 	/* use integer mode */
+ 	rk_clrsetreg(&pll_con[3], PLL_DSMPD_MASK,
+ 		     PLL_INTEGER_MODE << PLL_DSMPD_SHIFT);
+@@ -429,13 +447,27 @@ static void rkclk_set_pll(u32 *pll_con, const struct pll_div *div)
+ 		     (div->postdiv1 << PLL_POSTDIV1_SHIFT) |
+ 		     (div->refdiv << PLL_REFDIV_SHIFT));
+ 
++	/* keep the PLL powered down for at least 1 us */
++	udelay(1);
++	rk_clrreg(&pll_con[3], PLL_POWER_DOWN_MASK);
++
+ 	/* waiting for pll lock */
+-	while (!(readl(&pll_con[2]) & (1 << PLL_LOCK_STATUS_SHIFT)))
+-		udelay(1);
++	ret = readl_poll_timeout(&pll_con[2], con2,
++				 con2 & PLL_LOCK_STATUS_MASK,
++				 PLL_LOCK_TIMEOUT_US);
++	if (ret) {
++		/* the PLL stays in slow mode: its consumers get the oscillator */
++		log_err("PLL at %p did not lock: CON0..3 %08x %08x %08x %08x\n",
++			pll_con, readl(&pll_con[0]), readl(&pll_con[1]),
++			readl(&pll_con[2]), readl(&pll_con[3]));
++		return ret;
++	}
+ 
+ 	/* pll enter normal mode */
+ 	rk_clrsetreg(&pll_con[3], PLL_MODE_MASK,
+ 		     PLL_MODE_NORM << PLL_MODE_SHIFT);
++
++	return 0;
+ }
+ 
+ static int pll_para_config(u32 freq_hz, struct pll_div *div)
+@@ -502,15 +534,18 @@ static int pll_para_config(u32 freq_hz, struct pll_div *div)
+ 	return 0;
+ }
+ 
+-void rk3399_configure_cpu_l(struct rockchip_cru *cru,
+-			    enum apll_l_frequencies apll_l_freq)
++int rk3399_configure_cpu_l(struct rockchip_cru *cru,
++			   enum apll_l_frequencies apll_l_freq)
+ {
+ 	u32 aclkm_div;
+ 	u32 pclk_dbg_div;
+ 	u32 atclk_div;
++	int ret;
+ 
+ 	/* Setup cluster L */
+-	rkclk_set_pll(&cru->apll_l_con[0], apll_l_cfgs[apll_l_freq]);
++	ret = rkclk_set_pll(&cru->apll_l_con[0], apll_l_cfgs[apll_l_freq]);
++	if (ret)
++		return ret;
+ 
+ 	aclkm_div = LPLL_HZ / ACLKM_CORE_L_HZ - 1;
+ 	assert((aclkm_div + 1) * ACLKM_CORE_L_HZ == LPLL_HZ &&
+@@ -535,17 +570,22 @@ void rk3399_configure_cpu_l(struct rockchip_cru *cru,
+ 		     PCLK_DBG_L_DIV_MASK | ATCLK_CORE_L_DIV_MASK,
+ 		     pclk_dbg_div << PCLK_DBG_L_DIV_SHIFT |
+ 		     atclk_div << ATCLK_CORE_L_DIV_SHIFT);
++
++	return 0;
+ }
+ 
+-void rk3399_configure_cpu_b(struct rockchip_cru *cru,
+-			    enum apll_b_frequencies apll_b_freq)
++int rk3399_configure_cpu_b(struct rockchip_cru *cru,
++			   enum apll_b_frequencies apll_b_freq)
+ {
+ 	u32 aclkm_div;
+ 	u32 pclk_dbg_div;
+ 	u32 atclk_div;
++	int ret;
+ 
+ 	/* Setup cluster B */
+-	rkclk_set_pll(&cru->apll_b_con[0], apll_b_cfgs[apll_b_freq]);
++	ret = rkclk_set_pll(&cru->apll_b_con[0], apll_b_cfgs[apll_b_freq]);
++	if (ret)
++		return ret;
+ 
+ 	aclkm_div = BPLL_HZ / ACLKM_CORE_B_HZ - 1;
+ 	assert((aclkm_div + 1) * ACLKM_CORE_B_HZ == BPLL_HZ &&
+@@ -570,6 +610,8 @@ void rk3399_configure_cpu_b(struct rockchip_cru *cru,
+ 		     PCLK_DBG_B_DIV_MASK | ATCLK_CORE_B_DIV_MASK,
+ 		     pclk_dbg_div << PCLK_DBG_B_DIV_SHIFT |
+ 		     atclk_div << ATCLK_CORE_B_DIV_SHIFT);
++
++	return 0;
+ }
+ 
+ #define I2C_CLK_REG_MASK(bus) \
+@@ -758,6 +800,7 @@ static ulong rk3399_vop_set_clk(struct rockchip_cru *cru, ulong clk_id, u32 hz)
+ 	int aclk_vop = 198 * MHz;
+ 	void *aclkreg_addr, *dclkreg_addr;
+ 	u32 div;
++	int ret;
+ 
+ 	switch (clk_id) {
+ 	case DCLK_VOP0:
+@@ -784,7 +827,9 @@ static ulong rk3399_vop_set_clk(struct rockchip_cru *cru, ulong clk_id, u32 hz)
+ 	if (pll_para_config(hz, &vpll_config))
+ 		return -1;
+ 
+-	rkclk_set_pll(&cru->vpll_con[0], &vpll_config);
++	ret = rkclk_set_pll(&cru->vpll_con[0], &vpll_config);
++	if (ret)
++		return ret;
+ 
+ 	rk_clrsetreg(dclkreg_addr,
+ 		     DCLK_VOP_DCLK_SEL_MASK | DCLK_VOP_PLL_SEL_MASK |
+@@ -921,6 +966,7 @@ static ulong rk3399_ddr_set_clk(struct rockchip_cru *cru,
+ 				ulong set_rate)
+ {
+ 	struct pll_div dpll_cfg;
++	int ret;
+ 
+ 	/*  IC ECO bug, need to set this register */
+ 	writel(0xc000c000, PMUSGRF_DDR_RGN_CON16);
+@@ -957,8 +1003,11 @@ static ulong rk3399_ddr_set_clk(struct rockchip_cru *cru,
+ 		break;
+ 	default:
+ 		pr_err("Unsupported SDRAM frequency!,%ld\n", set_rate);
++		return -EINVAL;
+ 	}
+-	rkclk_set_pll(&cru->dpll_con[0], &dpll_cfg);
++	ret = rkclk_set_pll(&cru->dpll_con[0], &dpll_cfg);
++	if (ret)
++		return ret;
+ 
+ 	return set_rate;
+ }
+@@ -1453,14 +1502,19 @@ static struct clk_ops rk3399_clk_ops = {
+ 	.disable = rk3399_clk_disable,
+ };
+ 
+-static void rkclk_init(struct rockchip_cru *cru)
++static int rkclk_init(struct rockchip_cru *cru)
+ {
+ 	u32 aclk_div;
+ 	u32 hclk_div;
+ 	u32 pclk_div;
++	int ret;
+ 
+-	rk3399_configure_cpu_l(cru, APLL_L_600_MHZ);
+-	rk3399_configure_cpu_b(cru, APLL_B_600_MHZ);
++	ret = rk3399_configure_cpu_l(cru, APLL_L_600_MHZ);
++	if (ret)
++		return ret;
++	ret = rk3399_configure_cpu_b(cru, APLL_B_600_MHZ);
++	if (ret)
++		return ret;
+ 	/*
+ 	 * some cru registers changed by bootrom, we'd better reset them to
+ 	 * reset/default values described in TRM to avoid confusion in kernel.
+@@ -1471,8 +1525,12 @@ static void rkclk_init(struct rockchip_cru *cru)
+ 	rk_clrsetreg(&cru->clksel_con[56], 0x0003, 0x0003);
+ 
+ 	/* configure gpll cpll */
+-	rkclk_set_pll(&cru->gpll_con[0], &gpll_init_cfg);
+-	rkclk_set_pll(&cru->cpll_con[0], &cpll_init_cfg);
++	ret = rkclk_set_pll(&cru->gpll_con[0], &gpll_init_cfg);
++	if (ret)
++		return ret;
++	ret = rkclk_set_pll(&cru->cpll_con[0], &cpll_init_cfg);
++	if (ret)
++		return ret;
+ 
+ 	/* configure perihp aclk, hclk, pclk */
+ 	aclk_div = GPLL_HZ / PERIHP_ACLK_HZ - 1;
+@@ -1529,6 +1587,8 @@ static void rkclk_init(struct rockchip_cru *cru)
+ 		     pclk_div << PCLK_PERILP1_DIV_CON_SHIFT |
+ 		     hclk_div << HCLK_PERILP1_DIV_CON_SHIFT |
+ 		     HCLK_PERILP1_PLL_SEL_GPLL << HCLK_PERILP1_PLL_SEL_SHIFT);
++
++	return 0;
+ }
+ 
+ static int rk3399_clk_probe(struct udevice *dev)
+@@ -1552,7 +1612,7 @@ static int rk3399_clk_probe(struct udevice *dev)
+ #endif
+ 
+ 	if (init_clocks)
+-		rkclk_init(priv->cru);
++		return rkclk_init(priv->cru);
+ 
+ 	return 0;
+ }
+@@ -1737,18 +1797,23 @@ static struct clk_ops rk3399_pmuclk_ops = {
+ };
+ 
+ #ifndef CONFIG_XPL_BUILD
+-static void pmuclk_init(struct rk3399_pmucru *pmucru)
++static int pmuclk_init(struct rk3399_pmucru *pmucru)
+ {
+ 	u32 pclk_div;
++	int ret;
+ 
+ 	/*  configure pmu pll(ppll) */
+-	rkclk_set_pll(&pmucru->ppll_con[0], &ppll_init_cfg);
++	ret = rkclk_set_pll(&pmucru->ppll_con[0], &ppll_init_cfg);
++	if (ret)
++		return ret;
+ 
+ 	/*  configure pmu pclk */
+ 	pclk_div = PPLL_HZ / PMU_PCLK_HZ - 1;
+ 	rk_clrsetreg(&pmucru->pmucru_clksel[0],
+ 		     PMU_PCLK_DIV_CON_MASK,
+ 		     pclk_div << PMU_PCLK_DIV_CON_SHIFT);
++
++	return 0;
+ }
+ #endif
+ 
+@@ -1765,9 +1830,10 @@ static int rk3399_pmuclk_probe(struct udevice *dev)
+ #endif
+ 
+ #ifndef CONFIG_XPL_BUILD
+-	pmuclk_init(priv->pmucru);
+-#endif
++	return pmuclk_init(priv->pmucru);
++#else
+ 	return 0;
++#endif
+ }
+ 
+ static int rk3399_pmuclk_of_to_plat(struct udevice *dev)

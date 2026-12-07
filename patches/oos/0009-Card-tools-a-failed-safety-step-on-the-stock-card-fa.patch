@@ -1,0 +1,321 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Thu, 3 Dec 2026 20:24:40 +0100
+Subject: [PATCH] Card tools: a failed safety step on the stock card fails the
+ tool
+
+card-install.py read recovery and, with --fallback-stock, boot and the
+start of backup without checking that it got them whole: a card or
+image that ends early read short, a recovery of no bytes passed as
+"zeros", and a 512-byte boot was copied and verified as the fallback.
+switch.py oos looked only at the first four bytes of backup (KRNL), so a
+stale or partial copy passed; with a damaged fallback copy a refused OOS
+image leaves the loader nothing to start.
+
+- card-install.py reads recovery and, with --fallback-stock, boot and
+  the start of backup in full before it writes anything, and stops with
+  "nothing written" otherwise.
+- switch.py oos selects OOS only when the start of backup holds the
+  copy card-install.py --fallback-stock makes: the whole of boot
+  (OOS_BOOT_SECTORS), with KRNL where boot may already have OOSK.
+
+tools/tests/test_card_tools.py runs both scripts on sparse card images:
+a card truncated in recovery or in boot (nothing written, nothing
+saved, no arm), backups that are empty, another image or differ in the
+last sector (switch refused, boot left KRNL), and an install with the
+fallback copy and --arm that switch.py accepts.
+tools/tests/test_boardconf.py gives card-install.py a card that holds
+all of recovery.
+
+Behaviour: switch.py oos refuses a card without an exact stock fallback
+copy, and card-install.py refuses a card smaller than the stock layout.
+---
+ boot/card-install.py                          |   6 +
+ boot/switch.py                                |  24 ++-
+ .../card-tools-fail-on-safety-errors.md       |   5 +
+ docs/boot.md                                  |   5 +-
+ tools/tests/test_boardconf.py                 |   9 +-
+ tools/tests/test_card_tools.py                | 146 ++++++++++++++++++
+ 6 files changed, 188 insertions(+), 7 deletions(-)
+ create mode 100644 changelog.d/card-tools-fail-on-safety-errors.md
+ create mode 100644 tools/tests/test_card_tools.py
+
+diff --git a/boot/card-install.py b/boot/card-install.py
+index afb68005..0e5a2b4d 100755
+--- a/boot/card-install.py
++++ b/boot/card-install.py
+@@ -94,6 +94,12 @@ def main():
+         cur = read(f, RECOVERY_LBA, RECOVERY_SECTORS)
+         stock_boot = read(f, BOOT_LBA, BOOT_SECTORS) if a.fallback_stock else None
+         backup_head = read(f, BACKUP_LBA, BOOT_SECTORS) if a.fallback_stock else None
++    # a card (or image) that ends early reads short: what was not read is neither checked nor saved
++    for name, blob, sectors in (("recovery", cur, RECOVERY_SECTORS), ("boot", stock_boot, BOOT_SECTORS),
++                                ("backup", backup_head, BOOT_SECTORS)):
++        if blob is not None and len(blob) != sectors * SECTOR:
++            sys.exit(f"could read only {len(blob)} of the {sectors * SECTOR} bytes of `{name}`: the card is smaller "
++                     "than the stock layout (a truncated image?); nothing written")
+     what = kind(cur[:4096])
+     print(f"recovery now: {what or 'UNKNOWN content'}")
+     if what is None:
+diff --git a/boot/switch.py b/boot/switch.py
+index ec264516..23157502 100755
+--- a/boot/switch.py
++++ b/boot/switch.py
+@@ -10,7 +10,8 @@ It does NOT read the boot command in `misc` on a normal power-on (tested 2026-11
+     switch.py show  TARGET
+     switch.py oos   TARGET [--execute]     "KRNL" at the start of `boot` (LBA 122880) -> "OOSK"
+     switch.py stock TARGET [--execute]     back to "KRNL"; also re-enables a disabled fallback copy in `backup` ("BAKK" -> "KRNL")
+-`oos` refuses unless `recovery` holds an ANDROID! image and `backup` starts with a KRNL image (the stock fallback).
++`oos` refuses unless `recovery` holds an ANDROID! image and the start of `backup` holds a copy of the stock `boot` image
++(card-install.py --fallback-stock): without it a rejected OOS image would leave the loader nothing to start.
+ """
+ import argparse, os, sys
+ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+@@ -20,6 +21,7 @@ from cardio import open_card, write_checked
+ SECTOR = 512
+ BOARD = boardconf.load()
+ PARM_LBA, BOOT_LBA, RECOVERY_LBA, BACKUP_LBA = (int(BOARD[k]) for k in ("OOS_PARM_LBA", "OOS_BOOT_LBA", "OOS_RECOVERY_LBA", "OOS_BACKUP_LBA"))
++BOOT_SECTORS = int(BOARD["OOS_BOOT_SECTORS"])
+ 
+ 
+ def rd(f, lba, n=1):
+@@ -27,6 +29,14 @@ def rd(f, lba, n=1):
+     return f.read(n * SECTOR)
+ 
+ 
++def fallback_is_copy(f):
++    """The start of `backup` holds `boot` as card-install.py --fallback-stock copies it: the whole partition, with
++    `KRNL` where `boot` may already have `OOSK`."""
++    boot, bak = rd(f, BOOT_LBA, BOOT_SECTORS), rd(f, BACKUP_LBA, BOOT_SECTORS)
++    return (len(boot) == len(bak) == BOOT_SECTORS * SECTOR and boot[:4] in (b"KRNL", b"OOSK") and bak[:4] == b"KRNL"
++            and bak[4:] == boot[4:])
++
++
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("action", choices=["show", "oos", "stock"])
+@@ -45,8 +55,16 @@ def main():
+     want = b"OOSK" if a.action == "oos" else b"KRNL"
+     if boot[:4] not in (b"KRNL", b"OOSK"):
+         sys.exit("unexpected boot content, refusing")
+-    if a.action == "oos" and (rec[:8] != b"ANDROID!" or bak[:4] != b"KRNL"):
+-        sys.exit("refusing: recovery must hold the OOS image and backup the stock fallback copy")
++    if a.action == "oos" and rec[:8] != b"ANDROID!":
++        sys.exit("refusing: recovery must hold the OOS image")
++    if a.action == "oos":
++        with open_card(a.target, "rb") as f:
++            copy = fallback_is_copy(f)
++        if not copy:
++            sys.exit("refusing: the start of backup is not a copy of the stock boot image (the loader's fallback); "
++                     "inspect it (tools/sdcard-layout.py); card-install.py --fallback-stock makes the copy, "
++                     "into an empty backup only")
++        print("backup: copy of the stock boot image")
+     fix_backup = a.action == "stock" and bak[:4] == b"BAKK"
+     if boot[:4] == want and not fix_backup:
+         print("already set")
+diff --git a/changelog.d/card-tools-fail-on-safety-errors.md b/changelog.d/card-tools-fail-on-safety-errors.md
+new file mode 100644
+index 00000000..972b638a
+--- /dev/null
++++ b/changelog.d/card-tools-fail-on-safety-errors.md
+@@ -0,0 +1,5 @@
++Fixed:
++
++- `boot/card-install.py` refuses a card or image that ends before the stock layout does, before anything is written.
++  `switch.py oos` selects OOS only when `backup` holds an exact copy of the stock `boot` image
++  ([Installation](wiki/Installation.md)).
+diff --git a/docs/boot.md b/docs/boot.md
+index be1d6fd0..f262f514 100644
+--- a/docs/boot.md
++++ b/docs/boot.md
+@@ -71,8 +71,9 @@ The `misc` boot request is not on the power-on path.
+ **Switch used by OOS:** replace the magic `KRNL` at the start of `boot` (LBA 122880) with `OOSK`. The loader then
+ boots `recovery`, and if it refuses that image it boots `backup`, which holds a copy of the stock boot image
+ (`card-install.py --fallback-stock`), in its first 32 MiB. Back to stock: write `KRNL` again. `boot/switch.py` does this
+-on a card in a host computer. The OOS initramfs restores `KRNL` at start (one-shot), and `oos-boot-oos-again` sets `OOSK`
+-(on the screen: System > Start OOS again; both run `oos-update arm`, docs/update.md).
++on a card in a host computer; it selects OOS only when `backup` holds that copy (all 32 MiB equal to `boot`). The OOS
++initramfs restores `KRNL` at start (one-shot), and `oos-boot-oos-again` sets `OOSK` (on the screen: System > Start OOS
++again; both run `oos-update arm`, docs/update.md).
+ 
+ All raw writes require a fresh stock-layout check, including the PARM magic, and a named byte range: the four boot
+ selector bytes, `recovery`, the rollback slot or the stock fallback copy. `misc` is never written; `boot/bcb.py`
+diff --git a/tools/tests/test_boardconf.py b/tools/tests/test_boardconf.py
+index 2ecf8208..c2622c21 100644
+--- a/tools/tests/test_boardconf.py
++++ b/tools/tests/test_boardconf.py
+@@ -136,7 +136,9 @@ class Scripts(unittest.TestCase):
+                     "--backup-dir", self.tmp.name, "--fallback-stock", "--execute"]
+             with self.subTest(area=area), mock.patch.object(sys, "argv", argv), \
+                     mock.patch.object(ci, "check_parm"), \
+-                    mock.patch.object(ci, "read", side_effect=[bytes(512), b"KRNL" + bytes(508), bytes(512)]), \
++                    mock.patch.object(ci, "read", side_effect=[bytes(ci.RECOVERY_SECTORS * SECTOR),
++                                                               b"KRNL" + bytes(ci.BOOT_SECTORS * SECTOR - 4),
++                                                               bytes(ci.BOOT_SECTORS * SECTOR)]), \
+                     mock.patch.object(ci, "write_checked", side_effect=write), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                 with self.assertRaises(SystemExit) as error:
+@@ -149,7 +151,10 @@ class Scripts(unittest.TestCase):
+         source = os.path.join(self.tmp.name, "recovery.bin")
+         with open(source, "wb") as f:
+             f.write(b"KRNL" + bytes(508))
+-        argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
++        card = self.card(parm())
++        # card-install.py reads all of recovery before it writes (a card that ends early is refused)
++        os.truncate(card, (ci.RECOVERY_LBA + ci.RECOVERY_SECTORS) * SECTOR)
++        argv = ["card-install.py", "restore", card, "--backup", source,
+                 "--backup-dir", self.tmp.name, "--arm", "--execute"]
+         with mock.patch.object(sys, "argv", argv), mock.patch.object(ci, "write_checked") as write, \
+                 mock.patch.object(ci.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "switch.py")), \
+diff --git a/tools/tests/test_card_tools.py b/tools/tests/test_card_tools.py
+new file mode 100644
+index 00000000..b8669d2e
+--- /dev/null
++++ b/tools/tests/test_card_tools.py
+@@ -0,0 +1,146 @@
++# Copyright (C) 2026 dekajoule
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""The side-install tools on the stock card stop on a failed safety step: card-install.py refuses a card that ends
++before the stock layout does, and switch.py oos refuses a `backup` that is not a copy of the stock `boot`. Offline, on
++sparse card images in a temporary folder; no card, no scope."""
++import contextlib
++import io
++import os
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++from unittest import mock
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++sys.path.insert(0, HERE)
++from test_boardconf import BOARD, ROOT, SECTOR, load_script, parm  # noqa: E402
++
++BOOT_LBA, BOOT_SECTORS = int(BOARD["OOS_BOOT_LBA"]), int(BOARD["OOS_BOOT_SECTORS"])
++RECOVERY_LBA, BACKUP_LBA = int(BOARD["OOS_RECOVERY_LBA"]), int(BOARD["OOS_BACKUP_LBA"])
++SWITCH = os.path.join(ROOT, "boot", "switch.py")
++CARD_INSTALL = os.path.join(ROOT, "boot", "card-install.py")
++
++
++def stock_boot(tag=1):
++    """A stand-in for the stock `boot` partition: `KRNL`, then something in the first and the last sector."""
++    b = bytearray(BOOT_SECTORS * SECTOR)
++    b[:8] = b"KRNL" + struct.pack("<I", 0x1000)
++    b[8:16] = bytes([tag]) * 8
++    b[-8:] = bytes([tag]) * 8
++    return bytes(b)
++
++
++def tiny_dtb():
++    """A device tree with only the root node (no /chosen/bootargs)."""
++    struct_block = struct.pack(">I", 1) + b"\0\0\0\0" + struct.pack(">II", 2, 9)
++    off_struct = 40
++    total = off_struct + len(struct_block)
++    return struct.pack(">10I", 0xd00dfeed, total, off_struct, total, 0, 17, 16, 0, 0, len(struct_block)) + struct_block
++
++
++def oos_image():
++    bi = load_script("oosbootimg", os.path.join(ROOT, "boot", "oos-bootimg.py"))
++    kernel = bytearray(4096)
++    kernel[0x38:0x3c] = b"ARM\x64"
++    with contextlib.redirect_stderr(io.StringIO()):
++        return bi.build(bytes(kernel), tiny_dtb(), bi.mini_ramdisk())
++
++
++class Tools(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.path = os.path.join(self.tmp.name, "card.img")
++        with open(self.path, "wb") as f:
++            f.truncate((BACKUP_LBA + 2 * BOOT_SECTORS) * SECTOR)
++        self.poke(int(BOARD["OOS_PARM_LBA"]), parm())
++        self.poke(BOOT_LBA, stock_boot())
++
++    def poke(self, lba, b):
++        with open(self.path, "r+b") as f:
++            f.seek(lba * SECTOR)
++            f.write(b)
++
++    def peek(self, lba, n):
++        with open(self.path, "rb") as f:
++            f.seek(lba * SECTOR)
++            return f.read(n)
++
++    def run_main(self, path, name, args, patches=()):
++        """main() of the script with these arguments; (exit code, output, the script's module)."""
++        m = load_script(name, path)
++        out = io.StringIO()
++        code = 0
++        with contextlib.ExitStack() as st:
++            for attr, value in patches:
++                st.enter_context(mock.patch.object(m, attr, value))
++            st.enter_context(mock.patch.object(sys, "argv", [path] + args))
++            st.enter_context(contextlib.redirect_stdout(out))
++            try:
++                m.main()
++            except SystemExit as e:
++                code = e.code if isinstance(e.code, int) else 1
++                out.write(str(e.code))
++        return code, out.getvalue(), m
++
++    # ---- switch.py ------------------------------------------------------------------------------------------
++    def switch(self, *args):
++        return subprocess.run([sys.executable, "-I", SWITCH, *args, self.path], capture_output=True, text=True)
++
++    def test_switch_oos_needs_the_stock_copy_in_backup(self):
++        self.poke(RECOVERY_LBA, oos_image())
++        # no copy, a different one, and one that differs only in its last sector: refused, nothing written
++        for name, bak in (("empty", None), ("other", stock_boot(2)), ("last sector", stock_boot()[:-8] + bytes(8))):
++            if bak is not None:
++                self.poke(BACKUP_LBA, bak)
++            r = self.switch("oos", "--execute")
++            self.assertNotEqual(r.returncode, 0, name)
++            self.assertIn("not a copy of the stock boot image", r.stderr, name)
++            self.assertEqual(self.peek(BOOT_LBA, 4), b"KRNL", name)
++        self.poke(BACKUP_LBA, stock_boot())
++        r = self.switch("oos", "--execute")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertIn("written and verified", r.stdout)
++        self.assertEqual(self.peek(BOOT_LBA, 4), b"OOSK")
++        # with OOS selected `boot` differs from the copy in its magic only
++        r = self.switch("oos")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertIn("already set", r.stdout)
++
++    # ---- card-install.py ------------------------------------------------------------------------------------
++    def install(self, *extra, patches=()):
++        img = os.path.join(self.tmp.name, "oos.img")
++        with open(img, "wb") as f:
++            f.write(oos_image())
++        args = ["install", self.path, "--image", img, "--backup-dir", os.path.join(self.tmp.name, "backups"),
++                "--execute", *extra]
++        return self.run_main(CARD_INSTALL, "card_install", args, patches)
++
++    def test_card_install_refuses_a_truncated_card(self):
++        # the card ends one sector into recovery, then one sector into boot: nothing written, nothing saved, no arm
++        for end, extra in ((RECOVERY_LBA + 1, ()), (BOOT_LBA + 1, ("--fallback-stock", "--arm"))):
++            with open(self.path, "r+b") as f:
++                f.truncate(end * SECTOR)
++            with open(self.path, "rb") as f:
++                before = f.read()
++            arm = mock.Mock()
++            code, out, _ = self.install(*extra, patches=[("subprocess", arm)])
++            self.assertNotEqual(code, 0, out)
++            self.assertIn("nothing written", out)
++            with open(self.path, "rb") as f:
++                self.assertEqual(f.read(), before, end)
++            arm.run.assert_not_called()
++            self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "backups")))
++
++    def test_card_install_with_fallback_and_arm(self):
++        code, out, _ = self.install("--fallback-stock", "--arm")
++        self.assertEqual(code, 0, out)
++        self.assertEqual(self.peek(BACKUP_LBA, BOOT_SECTORS * SECTOR), stock_boot())
++        self.assertEqual(self.peek(BOOT_LBA, 4), b"OOSK")
++        self.assertEqual(self.peek(RECOVERY_LBA, 8), b"ANDROID!")
++
++
++if __name__ == "__main__":
++    unittest.main()

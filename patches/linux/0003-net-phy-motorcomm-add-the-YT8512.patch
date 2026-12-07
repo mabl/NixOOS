@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:20:54 +0100
+Subject: [PATCH] net: phy: motorcomm: add the YT8512
+
+The YT8512 (PHY ID 0x00000128) is a 100 Mbit/s PHY. It has no entry, so the
+generic PHY driver binds and leaves its auto sleep on, which stops the
+PLL without a link. In RMII with the reference clock from the PHY that is
+the MAC's clock.
+
+Add it with the set-up of the vendor driver: two extended registers, then
+auto sleep off. Then restart autonegotiation, since genphy_config_aneg()
+does so only when the advertisement changed and the link of the power-on
+settings would otherwise stay; boards were seen to keep 10 Mbit/s from a
+cold start that way.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/net/phy/motorcomm.c | 51 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 51 insertions(+)
+
+diff --git a/drivers/net/phy/motorcomm.c b/drivers/net/phy/motorcomm.c
+index c5a2cda8d..91d602217 100644
+--- a/drivers/net/phy/motorcomm.c
++++ b/drivers/net/phy/motorcomm.c
+@@ -14,6 +14,7 @@
+ #include <linux/property.h>
+ 
+ #define PHY_ID_YT8511		0x0000010a
++#define PHY_ID_YT8512		0x00000128
+ #define PHY_ID_YT8521		0x0000011a
+ #define PHY_ID_YT8522		0x4f51e928
+ #define PHY_ID_YT8531		0x4f51e91b
+@@ -229,6 +230,10 @@
+ #define YT8521_LED_100_ON_EN			BIT(5)
+ #define YT8521_LED_10_ON_EN			BIT(4)
+ 
++/* YT8512 extended registers the vendor driver writes; their meaning is not documented */
++#define YT8512_EXTREG_40C0			0x40c0
++#define YT8512_EXTREG_40C3			0x40c3
++
+ #define YT8522_EXTREG_SLEEP_CONTROL		0x2027
+ #define YT8522_EN_SLEEP_SW			BIT(15)
+ 
+@@ -1863,6 +1868,43 @@ static int yt8531_config_init(struct phy_device *phydev)
+ 	return 0;
+ }
+ 
++/**
++ * yt8512_config_init() - set up the YT8512 (PHY ID 0x00000128)
++ * @phydev: a pointer to a &struct phy_device
++ *
++ * Writes what the vendor's driver writes: two extended registers, then auto
++ * sleep off. Auto sleep switches the PHY's PLL off without a link, which in
++ * RMII with the reference clock from the PHY stops the MAC's clock.
++ *
++ * Then negotiates again: the link the PHY made with its power-on settings
++ * stays otherwise, because genphy_config_aneg() restarts autonegotiation
++ * only when the advertisement changed. Boards were seen to keep a 10 Mbit/s
++ * link from a cold start that way. No soft reset: the MAC may run on the
++ * PHY's clock.
++ *
++ * returns 0 or negative errno code
++ */
++static int yt8512_config_init(struct phy_device *phydev)
++{
++	int ret;
++
++	phy_lock_mdio_bus(phydev);
++	ret = ytphy_modify_ext(phydev, YT8512_EXTREG_40C0, 0x001f, 0x1000);
++	if (!ret)
++		ret = ytphy_modify_ext(phydev, YT8512_EXTREG_40C3, 0x0300, 0x0010);
++	if (!ret)
++		ret = ytphy_modify_ext(phydev, YT8522_EXTREG_SLEEP_CONTROL,
++				       YT8522_EN_SLEEP_SW, 0);
++	phy_unlock_mdio_bus(phydev);
++	if (ret)
++		return ret;
++
++	if (phydev->autoneg == AUTONEG_ENABLE)
++		return genphy_restart_aneg(phydev);
++
++	return 0;
++}
++
+ static int yt8522_config_init(struct phy_device *phydev)
+ {
+ 	struct device *dev = &phydev->mdio.dev;
+@@ -3082,6 +3124,14 @@ static struct phy_driver motorcomm_phy_drvs[] = {
+ 		.read_page	= yt8511_read_page,
+ 		.write_page	= yt8511_write_page,
+ 	},
++	{
++		PHY_ID_MATCH_EXACT(PHY_ID_YT8512),
++		.name		= "YT8512 100 Megabit Ethernet",
++		.config_aneg	= genphy_config_aneg,
++		.config_init	= yt8512_config_init,
++		.suspend	= genphy_suspend,
++		.resume		= genphy_resume,
++	},
+ 	{
+ 		PHY_ID_MATCH_EXACT(PHY_ID_YT8521),
+ 		.name		= "YT8521 Gigabit Ethernet",
+@@ -3169,6 +3219,7 @@ MODULE_LICENSE("GPL");
+ 
+ static const struct mdio_device_id __maybe_unused motorcomm_tbl[] = {
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8511) },
++	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8512) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8521) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8522) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8531) },

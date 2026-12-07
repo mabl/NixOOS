@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 19:39:57 +0100
+Subject: [PATCH] rockchip: rk3399: set up the clocks in SPL when the TPL is
+ external
+
+U-Boot's TPL initialises the PLLs (rkclk_init()) when it probes the clock
+controller. Boards that pack Rockchip's DDR init binary as the TPL
+(ROCKCHIP_EXTERNAL_TPL) rely on SPL doing it instead, and SPL only probes
+the clock controller when a driver asks for a clock. On a boot from the
+SD card the MMC driver does; on a boot from RAM, the mask ROM's USB
+download, nothing does, and U-Boot proper then runs on whatever the ROM
+and the DDR init left behind.
+
+Seen on a Rigol MHO984 (RK3399, rk3399_ddr_800MHz_v1.30.bin as the TPL,
+a 1024x600 MIPI-DSI panel on VOP-lit) booted from RAM: the picture was
+torn by black bands, consistent with the VOP's line FIFO running dry.
+rk3399_vop_set_clk() derives aclk_vop from CPLL assuming the 384 MHz that
+rkclk_init() programs; on the failing boot CPLL's registers still held
+the 768 MHz reset configuration (the output mode was not read). The same
+U-Boot with U-Boot's own TPL showed a clean picture, and so did this
+one with the clock controller probed in spl_board_init().
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/rk3399/rk3399.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm/mach-rockchip/rk3399/rk3399.c b/arch/arm/mach-rockchip/rk3399/rk3399.c
+index 8687a934..2a02d7d1 100644
+--- a/arch/arm/mach-rockchip/rk3399/rk3399.c
++++ b/arch/arm/mach-rockchip/rk3399/rk3399.c
+@@ -232,6 +232,17 @@ void __weak led_setup(void)
+ void spl_board_init(void)
+ {
+ 	led_setup();
++
++	/*
++	 * U-Boot's TPL sets up the PLLs when it probes the clock controller
++	 * (rkclk_init()). With an external TPL that has not happened, and SPL
++	 * probes the controller only when a driver asks for a clock, which a
++	 * boot from RAM (the mask ROM's USB download) never does. Probe it
++	 * here, so the clocks do not depend on which drivers SPL happens to
++	 * use for the boot source.
++	 */
++	if (IS_ENABLED(CONFIG_ROCKCHIP_EXTERNAL_TPL))
++		rockchip_get_cru();
+ }
+ #endif
+ #endif

@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 19:20:25 +0100
+Subject: [PATCH] net: gmac_rockchip: RMII on the RK3399
+
+The RK3399's GMAC drives an RMII PHY as well as an RGMII one, and boards
+use that: the Rigol MHO900 oscilloscope has a 100 Mbit/s Motorcomm
+YT8512 on RMII, with the 50 MHz reference clock coming from the PHY
+(clock_in_out = "input"). The driver's rk3399_gmac_ops know RGMII only:
+probe() refuses phy-mode "rmii" with -EPERM, and fix_mac_speed() would
+write the RGMII clock divider.
+
+Add the RMII path as Linux's dwmac-rk.c has it for this SoC, in the form
+the RK3288 code of this driver already uses:
+
+ - set_to_rmii() writes GRF_SOC_CON5: phy_intf_sel 4 (RMII) and
+   rmii_mode set. set_to_rgmii() now clears rmii_mode too, as Linux
+   does; its reset value is zero, so RGMII boards are unchanged.
+ - fix_mac_speed() branches on the interface: for RMII it sets
+   rmii_clk_sel (2.5 MHz for 10 Mbit/s, 25 MHz for 100 Mbit/s) and
+   mac_speed in GRF_SOC_CON5, for RGMII the gmii_clk_sel divider as
+   before.
+
+The bit positions come from Linux (RK3399_GRF_SOC_CON5: rmii_clk_sel
+bit 3, gmii_clk_sel bits 5:4, rmii_mode bit 6, mac_speed bit 7,
+phy_intf_sel bits 11:9) and are added to grf_rk3399.h beside the RGMII
+ones. The clock side needs nothing new: the clock-controller's
+SCLK_RMII_SRC mux, which clk_set_defaults() switches to clkin_gmac for an
+external clock, serves both interfaces, and the probe sets no rate when
+the clock is an input. A board that wants the RK3399 to generate the
+50 MHz itself still runs into the clock driver's unimplemented internal
+MAC clock, as RGMII boards do.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ .../include/asm/arch-rockchip/grf_rk3399.h    | 14 ++++++
+ drivers/net/gmac_rockchip.c                   | 43 ++++++++++++++++++-
+ 2 files changed, 55 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/include/asm/arch-rockchip/grf_rk3399.h b/arch/arm/include/asm/arch-rockchip/grf_rk3399.h
+index e6125d6b..c45a37f6 100644
+--- a/arch/arm/include/asm/arch-rockchip/grf_rk3399.h
++++ b/arch/arm/include/asm/arch-rockchip/grf_rk3399.h
+@@ -637,11 +637,25 @@ enum {
+ 	RK3399_GMAC_PHY_INTF_SEL_RGMII = (1 << RK3399_GMAC_PHY_INTF_SEL_SHIFT),
+ 	RK3399_GMAC_PHY_INTF_SEL_RMII  = (4 << RK3399_GMAC_PHY_INTF_SEL_SHIFT),
+ 
++	RK3399_GMAC_SPEED_SHIFT = 7,
++	RK3399_GMAC_SPEED_MASK  = (1 << RK3399_GMAC_SPEED_SHIFT),
++	RK3399_GMAC_SPEED_10M   = (0 << RK3399_GMAC_SPEED_SHIFT),
++	RK3399_GMAC_SPEED_100M  = (1 << RK3399_GMAC_SPEED_SHIFT),
++
++	RK3399_RMII_MODE_SHIFT = 6,
++	RK3399_RMII_MODE_MASK  = (1 << RK3399_RMII_MODE_SHIFT),
++	RK3399_RMII_MODE       = (1 << RK3399_RMII_MODE_SHIFT),
++
+ 	RK3399_GMAC_CLK_SEL_SHIFT = 4,
+ 	RK3399_GMAC_CLK_SEL_MASK  = (3 << RK3399_GMAC_CLK_SEL_SHIFT),
+ 	RK3399_GMAC_CLK_SEL_125M  = (0 << RK3399_GMAC_CLK_SEL_SHIFT),
+ 	RK3399_GMAC_CLK_SEL_25M	  = (3 << RK3399_GMAC_CLK_SEL_SHIFT),
+ 	RK3399_GMAC_CLK_SEL_2_5M  = (2 << RK3399_GMAC_CLK_SEL_SHIFT),
++
++	RK3399_RMII_CLK_SEL_SHIFT = 3,
++	RK3399_RMII_CLK_SEL_MASK  = (1 << RK3399_RMII_CLK_SEL_SHIFT),
++	RK3399_RMII_CLK_SEL_2_5M  = (0 << RK3399_RMII_CLK_SEL_SHIFT),
++	RK3399_RMII_CLK_SEL_25M   = (1 << RK3399_RMII_CLK_SEL_SHIFT),
+ };
+ 
+ /* GRF_SOC_CON6 */
+diff --git a/drivers/net/gmac_rockchip.c b/drivers/net/gmac_rockchip.c
+index 2b6080dd..233669e1 100644
+--- a/drivers/net/gmac_rockchip.c
++++ b/drivers/net/gmac_rockchip.c
+@@ -306,9 +306,37 @@ static int rk3368_gmac_fix_mac_speed(struct dw_eth_dev *priv)
+ 
+ static int rk3399_gmac_fix_mac_speed(struct dw_eth_dev *priv)
+ {
++	struct dw_eth_pdata *dw_pdata = dev_get_plat(priv->dev);
++	struct eth_pdata *eth_pdata = &dw_pdata->eth_pdata;
+ 	struct rk3399_grf_regs *grf;
+ 	int clk;
+ 
++	grf = syscon_get_first_range(ROCKCHIP_SYSCON_GRF);
++
++	if (eth_pdata->phy_interface == PHY_INTERFACE_MODE_RMII) {
++		switch (priv->phydev->speed) {
++		case 10:
++			rk_clrsetreg(&grf->soc_con5,
++				     RK3399_RMII_CLK_SEL_MASK |
++				     RK3399_GMAC_SPEED_MASK,
++				     RK3399_RMII_CLK_SEL_2_5M |
++				     RK3399_GMAC_SPEED_10M);
++			break;
++		case 100:
++			rk_clrsetreg(&grf->soc_con5,
++				     RK3399_RMII_CLK_SEL_MASK |
++				     RK3399_GMAC_SPEED_MASK,
++				     RK3399_RMII_CLK_SEL_25M |
++				     RK3399_GMAC_SPEED_100M);
++			break;
++		default:
++			debug("Unknown phy speed: %d\n", priv->phydev->speed);
++			return -EINVAL;
++		}
++
++		return 0;
++	}
++
+ 	switch (priv->phydev->speed) {
+ 	case 10:
+ 		clk = RK3399_GMAC_CLK_SEL_2_5M;
+@@ -324,7 +352,6 @@ static int rk3399_gmac_fix_mac_speed(struct dw_eth_dev *priv)
+ 		return -EINVAL;
+ 	}
+ 
+-	grf = syscon_get_first_range(ROCKCHIP_SYSCON_GRF);
+ 	rk_clrsetreg(&grf->soc_con5, RK3399_GMAC_CLK_SEL_MASK, clk);
+ 
+ 	return 0;
+@@ -550,6 +577,17 @@ static void rk3368_gmac_set_to_rgmii(struct gmac_rockchip_plat *pdata)
+ 		     pdata->tx_delay << RK3368_CLK_TX_DL_CFG_GMAC_SHIFT);
+ }
+ 
++static void rk3399_gmac_set_to_rmii(struct gmac_rockchip_plat *pdata)
++{
++	struct rk3399_grf_regs *grf;
++
++	grf = syscon_get_first_range(ROCKCHIP_SYSCON_GRF);
++
++	rk_clrsetreg(&grf->soc_con5,
++		     RK3399_GMAC_PHY_INTF_SEL_MASK | RK3399_RMII_MODE_MASK,
++		     RK3399_GMAC_PHY_INTF_SEL_RMII | RK3399_RMII_MODE);
++}
++
+ static void rk3399_gmac_set_to_rgmii(struct gmac_rockchip_plat *pdata)
+ {
+ 	struct rk3399_grf_regs *grf;
+@@ -557,7 +595,7 @@ static void rk3399_gmac_set_to_rgmii(struct gmac_rockchip_plat *pdata)
+ 	grf = syscon_get_first_range(ROCKCHIP_SYSCON_GRF);
+ 
+ 	rk_clrsetreg(&grf->soc_con5,
+-		     RK3399_GMAC_PHY_INTF_SEL_MASK,
++		     RK3399_GMAC_PHY_INTF_SEL_MASK | RK3399_RMII_MODE_MASK,
+ 		     RK3399_GMAC_PHY_INTF_SEL_RGMII);
+ 
+ 	rk_clrsetreg(&grf->soc_con6,
+@@ -758,6 +796,7 @@ const struct rk_gmac_ops rk3368_gmac_ops = {
+ const struct rk_gmac_ops rk3399_gmac_ops = {
+ 	.fix_mac_speed = rk3399_gmac_fix_mac_speed,
+ 	.set_to_rgmii = rk3399_gmac_set_to_rgmii,
++	.set_to_rmii = rk3399_gmac_set_to_rmii,
+ };
+ 
+ const struct rk_gmac_ops rv1108_gmac_ops = {

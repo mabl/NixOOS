@@ -1,0 +1,546 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 08:42:17 +0100
+Subject: [PATCH] misc: add a read-only reader for the Rockchip vendor storage
+
+Rockchip's tools and boot loaders keep small per-device records - the
+serial number, the Ethernet, Wi-Fi and Bluetooth addresses - in a vendor
+storage area at sector 7168 (3.5 MiB) of the SD card or eMMC: four
+copies of 64 KiB, each a header (tag 0x524b5644, version), a table of
+126 items (ID, offset, size) and the records' data from offset 0x400,
+with the version repeated in the copy's last word. Every write goes to
+the next copy with the version incremented, so the valid copy with the
+highest version is the current one; a copy is valid if its tag is right
+and both versions are equal. Rockchip's U-Boot, Linux kernel and
+production tools all use this layout, so a device that left the factory
+with Rockchip's software carries its addresses there.
+
+Add rockchip_vendor_read(), which reads one record from the current copy
+on a block device. It checks what the format allows to check: the tag,
+the two versions, the item count against the size of the table and each
+record against the end of the copy's data.
+
+The layout and the choice of the current copy follow Rockchip's U-Boot,
+arch/arm/mach-rockchip/vendor.c (GPL-2.0+, (C) Fuzhou Rockchip; branch
+next-dev of https://github.com/rockchip-linux/u-boot at 1c535d65b850,
+where the file was last changed by 4cb58cb63516 "rockchip: vendor: Add
+vendor_storage_buffer_read()"), whose copyright line is kept. Only its
+read path for MMC is taken, in a form that needs no state: no NAND, SPI
+flash or MTD backends, no RAM cache, no reserved-memory fixup for the
+kernel, no SPL support, no self-test, and no write support - in
+particular, where that file initialises an empty area when no copy is
+valid, this reader reports that there is no record and writes nothing.
+
+Test it with a vendor storage area in memory behind a blkmap device:
+records found and truncated to the buffer, a missing record, the newest
+valid copy chosen over newer ones whose versions differ, whose tag is
+wrong or whose version is 0, and item tables and records outside the
+copy refused; nothing is written to the area.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ configs/sandbox_defconfig              |   1 +
+ drivers/misc/Kconfig                   |   9 +
+ drivers/misc/Makefile                  |   1 +
+ drivers/misc/rockchip-vendor-storage.c | 156 ++++++++++++++++++
+ include/rockchip_vendor_storage.h      |  44 +++++
+ test/dm/Makefile                       |   3 +
+ test/dm/rockchip_vendor_storage.c      | 217 +++++++++++++++++++++++++
+ 7 files changed, 431 insertions(+)
+ create mode 100644 drivers/misc/rockchip-vendor-storage.c
+ create mode 100644 include/rockchip_vendor_storage.h
+ create mode 100644 test/dm/rockchip_vendor_storage.c
+
+diff --git a/configs/sandbox_defconfig b/configs/sandbox_defconfig
+index f3b249ea..2d8b168f 100644
+--- a/configs/sandbox_defconfig
++++ b/configs/sandbox_defconfig
+@@ -249,6 +249,7 @@ CONFIG_LED_GPIO=y
+ CONFIG_SANDBOX_MBOX=y
+ CONFIG_MISC=y
+ CONFIG_NVMEM=y
++CONFIG_ROCKCHIP_VENDOR_STORAGE=y
+ CONFIG_CROS_EC=y
+ CONFIG_CROS_EC_I2C=y
+ CONFIG_CROS_EC_LPC=y
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 44415f24..e521dc2f 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -111,6 +111,15 @@ config ROCKCHIP_OTP
+ 	  addressing and a length or through child-nodes that are generated
+ 	  based on the e-fuse map retrieved from the DTS.
+ 
++config ROCKCHIP_VENDOR_STORAGE
++	bool "Rockchip vendor storage support (read-only)"
++	depends on BLK && (ARCH_ROCKCHIP || SANDBOX)
++	help
++	  Enable reading the vendor storage area that Rockchip's tools and
++	  boot loaders keep at 3.5 MiB on an SD card or eMMC: small records
++	  for the device such as its serial number and its Ethernet, Wi-Fi
++	  and Bluetooth addresses. Nothing is written to the device.
++
+ config ROCKCHIP_IODOMAIN
+ 	bool "Rockchip IO-domain driver support"
+ 	depends on DM_REGULATOR && ARCH_ROCKCHIP
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e2170212..4dde388c 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -68,6 +68,7 @@ endif
+ obj-$(CONFIG_QCOM_GENI) += qcom_geni.o
+ obj-$(CONFIG_$(PHASE_)ROCKCHIP_EFUSE) += rockchip-efuse.o
+ obj-$(CONFIG_$(PHASE_)ROCKCHIP_OTP) += rockchip-otp.o
++obj-$(CONFIG_$(PHASE_)ROCKCHIP_VENDOR_STORAGE) += rockchip-vendor-storage.o
+ obj-$(CONFIG_$(PHASE_)ROCKCHIP_IODOMAIN) += rockchip-io-domain.o
+ obj-$(CONFIG_SANDBOX) += syscon_sandbox.o misc_sandbox.o
+ obj-$(CONFIG_SIFIVE_OTP) += sifive-otp.o
+diff --git a/drivers/misc/rockchip-vendor-storage.c b/drivers/misc/rockchip-vendor-storage.c
+new file mode 100644
+index 00000000..f6a3249a
+--- /dev/null
++++ b/drivers/misc/rockchip-vendor-storage.c
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Read-only access to the Rockchip vendor storage area on an MMC device
++ *
++ * (C) Copyright 2008-2017 Fuzhou Rockchip Electronics Co., Ltd
++ *
++ * The layout and the choice of the current copy follow Rockchip's U-Boot,
++ * arch/arm/mach-rockchip/vendor.c.
++ */
++
++#include <blk.h>
++#include <log.h>
++#include <malloc.h>
++#include <memalign.h>
++#include <rockchip_vendor_storage.h>
++#include <asm/byteorder.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/string.h>
++
++/*
++ * Each copy: the header, a table of VENDOR_ITEM_NUM items, the records'
++ * data, a word reserved for a hash and the version once more.
++ */
++struct vendor_hdr {
++	__le32 tag;
++	__le32 version;
++	__le16 next_index;
++	__le16 item_num;
++	__le16 free_offset;
++	__le16 free_size;
++};
++
++struct vendor_item {
++	__le16 id;
++	__le16 offset;	/* from VENDOR_DATA_OFFSET */
++	__le16 size;
++	__le16 flag;
++};
++
++#define VENDOR_TAG		0x524b5644	/* "DVKR" on the medium */
++#define VENDOR_BLK_SIZE		512
++#define VENDOR_MMC_START	(1024 * 7)	/* in blocks: 3.5 MiB */
++#define VENDOR_COPIES		4
++#define VENDOR_COPY_BLKS	128
++#define VENDOR_COPY_SIZE	(VENDOR_COPY_BLKS * VENDOR_BLK_SIZE)
++#define VENDOR_ITEM_NUM		126
++#define VENDOR_DATA_OFFSET	(sizeof(struct vendor_hdr) + \
++				 VENDOR_ITEM_NUM * sizeof(struct vendor_item))
++#define VENDOR_HASH_OFFSET	(VENDOR_COPY_SIZE - 8)
++#define VENDOR_VERSION2_OFFSET	(VENDOR_COPY_SIZE - 4)
++
++static int vendor_read_copy(struct blk_desc *desc, int index, u8 *copy)
++{
++	lbaint_t start = VENDOR_MMC_START + index * VENDOR_COPY_BLKS;
++
++	if (blk_dread(desc, start, VENDOR_COPY_BLKS, copy) != VENDOR_COPY_BLKS)
++		return -EIO;
++
++	return 0;
++}
++
++/* The version of a valid copy, 0 for one that is not valid */
++static u32 vendor_copy_version(const u8 *copy)
++{
++	const struct vendor_hdr *hdr = (const void *)copy;
++	const __le32 *version2 = (const void *)(copy + VENDOR_VERSION2_OFFSET);
++	u32 version = le32_to_cpu(hdr->version);
++
++	if (le32_to_cpu(hdr->tag) != VENDOR_TAG ||
++	    le32_to_cpu(*version2) != version)
++		return 0;
++
++	return version;
++}
++
++static int vendor_find(const u8 *copy, u16 id, void *buf, u16 size)
++{
++	const struct vendor_hdr *hdr = (const void *)copy;
++	const struct vendor_item *item = (const void *)(hdr + 1);
++	uint num = le16_to_cpu(hdr->item_num);
++	uint i, offset, len;
++
++	if (num > VENDOR_ITEM_NUM) {
++		log_debug("%u items, at most %u fit\n", num, VENDOR_ITEM_NUM);
++		return -EBADMSG;
++	}
++
++	for (i = 0; i < num; i++, item++) {
++		if (le16_to_cpu(item->id) != id)
++			continue;
++
++		offset = le16_to_cpu(item->offset);
++		len = le16_to_cpu(item->size);
++		if (VENDOR_DATA_OFFSET + offset + len > VENDOR_HASH_OFFSET) {
++			log_debug("record %u (%u bytes at %u) outside the copy\n",
++				  id, len, offset);
++			return -EBADMSG;
++		}
++
++		len = min_t(uint, len, size);
++		memcpy(buf, copy + VENDOR_DATA_OFFSET + offset, len);
++
++		return len;
++	}
++
++	log_debug("no record %u\n", id);
++
++	return -ENOENT;
++}
++
++int rockchip_vendor_read(struct blk_desc *desc, u16 id, void *buf, u16 size)
++{
++	u32 version, newest = 0;
++	int i, current = -1;
++	u8 *copy;
++	int ret;
++
++	if (desc->blksz != VENDOR_BLK_SIZE)
++		return -EINVAL;
++
++	copy = malloc_cache_aligned(VENDOR_COPY_SIZE);
++	if (!copy)
++		return -ENOMEM;
++
++	for (i = 0; i < VENDOR_COPIES; i++) {
++		ret = vendor_read_copy(desc, i, copy);
++		if (ret)
++			goto out;
++
++		version = vendor_copy_version(copy);
++		log_debug("copy %d: version %u\n", i, version);
++		if (version > newest) {
++			newest = version;
++			current = i;
++		}
++	}
++
++	if (current < 0) {
++		log_debug("no valid copy\n");
++		ret = -ENOENT;
++		goto out;
++	}
++
++	if (current != VENDOR_COPIES - 1) {
++		ret = vendor_read_copy(desc, current, copy);
++		if (ret)
++			goto out;
++	}
++
++	ret = vendor_find(copy, id, buf, size);
++out:
++	free(copy);
++
++	return ret;
++}
+diff --git a/include/rockchip_vendor_storage.h b/include/rockchip_vendor_storage.h
+new file mode 100644
+index 00000000..db7d956c
+--- /dev/null
++++ b/include/rockchip_vendor_storage.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Rockchip vendor storage: small per-device records that Rockchip's tools
++ * and loaders keep on the boot medium
++ *
++ * (C) Copyright 2008-2017 Fuzhou Rockchip Electronics Co., Ltd
++ */
++
++#ifndef __ROCKCHIP_VENDOR_STORAGE_H
++#define __ROCKCHIP_VENDOR_STORAGE_H
++
++#include <linux/types.h>
++
++struct blk_desc;
++
++/* Record IDs that Rockchip's tools assign */
++#define VENDOR_SN_ID		1	/* serial number */
++#define VENDOR_WIFI_MAC_ID	2	/* Wi-Fi MAC address */
++#define VENDOR_LAN_MAC_ID	3	/* Ethernet MAC address(es) */
++#define VENDOR_BT_MAC_ID	4	/* Bluetooth device address */
++
++/**
++ * rockchip_vendor_read() - read a record from the vendor storage area
++ *
++ * The area on an MMC device (SD card or eMMC) starts at sector 7168
++ * (3.5 MiB) and holds four copies of 64 KiB. Each write by Rockchip's
++ * software goes to the next copy with a higher version, so the valid copy
++ * with the highest version is the current one. A copy is valid if its tag
++ * is right and the version at its start equals the one at its end. Nothing
++ * is written to the device.
++ *
++ * @desc: block device holding the area, with 512-byte blocks
++ * @id: record ID, e.g. VENDOR_LAN_MAC_ID
++ * @buf: buffer for the record's data
++ * @size: size of @buf; at most this much of the record is copied
++ * Return: number of bytes copied, the smaller of @size and the record's
++ *	size; -ENOENT if no copy is valid or the current copy has no such
++ *	record, -EBADMSG if the current copy's item table or the record lies
++ *	outside the copy, -EINVAL if the device's blocks are not 512 bytes,
++ *	-EIO if the device could not be read, -ENOMEM if out of memory
++ */
++int rockchip_vendor_read(struct blk_desc *desc, u16 id, void *buf, u16 size);
++
++#endif /* __ROCKCHIP_VENDOR_STORAGE_H */
+diff --git a/test/dm/Makefile b/test/dm/Makefile
+index cc51fd33..4139b064 100644
+--- a/test/dm/Makefile
++++ b/test/dm/Makefile
+@@ -110,6 +110,9 @@ obj-$(CONFIG_SYSRESET) += sysreset.o
+ obj-$(CONFIG_DM_REGULATOR) += regulator.o
+ obj-$(CONFIG_CMD_RKMTD) += rkmtd.o
+ obj-$(CONFIG_$(PHASE_)DM_RNG) += rng.o
++ifneq ($(CONFIG_BLKMAP),)
++obj-$(CONFIG_ROCKCHIP_VENDOR_STORAGE) += rockchip_vendor_storage.o
++endif
+ obj-$(CONFIG_DM_RTC) += rtc.o
+ obj-$(CONFIG_SCMI_FIRMWARE) += scmi.o
+ obj-$(CONFIG_SCSI) += scsi.o
+diff --git a/test/dm/rockchip_vendor_storage.c b/test/dm/rockchip_vendor_storage.c
+new file mode 100644
+index 00000000..127cb09e
+--- /dev/null
++++ b/test/dm/rockchip_vendor_storage.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Tests for the Rockchip vendor storage reader, over a vendor storage area
++ * in memory mapped by a blkmap device
++ */
++
++#include <blk.h>
++#include <blkmap.h>
++#include <dm.h>
++#include <rockchip_vendor_storage.h>
++#include <asm/unaligned.h>
++#include <dm/test.h>
++#include <test/test.h>
++#include <test/ut.h>
++
++#define AREA_START	(1024 * 7)
++#define COPY_SIZE	0x10000
++#define COPIES		4
++#define DATA_OFFSET	0x400
++
++static u8 area[COPIES * COPY_SIZE];
++static u8 saved[COPIES * COPY_SIZE];
++
++static const u8 mac_a[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x0a };
++static const u8 mac_b[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x0b };
++static const u8 mac_c[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x0c };
++static const u8 mac_d[] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x0d };
++
++/* A copy with no records, its tag and the versions at its start and end */
++static u8 *put_copy(int index, u32 tag, u32 version, u32 version2)
++{
++	u8 *copy = area + index * COPY_SIZE;
++
++	memset(copy, 0, COPY_SIZE);
++	put_unaligned_le32(tag, copy);
++	put_unaligned_le32(version, copy + 4);
++	put_unaligned_le32(version2, copy + COPY_SIZE - 4);
++
++	return copy;
++}
++
++/* Append an item to a copy's table and its data at @offset in the payload */
++static void put_item(u8 *copy, u16 id, u16 offset, u16 size, const void *data)
++{
++	u16 num = get_unaligned_le16(copy + 10);
++	u8 *item = copy + 16 + num * 8;
++
++	put_unaligned_le16(id, item);
++	put_unaligned_le16(offset, item + 2);
++	put_unaligned_le16(size, item + 4);
++	put_unaligned_le16(num + 1, copy + 10);
++	if (data)
++		memcpy(copy + DATA_OFFSET + offset, data, size);
++}
++
++static u8 *put_mac_copy(int index, u32 version, const u8 *mac)
++{
++	u8 *copy = put_copy(index, 0x524b5644, version, version);
++
++	put_item(copy, VENDOR_LAN_MAC_ID, 0, 6, mac);
++
++	return copy;
++}
++
++static int map_area(struct unit_test_state *uts, struct udevice **devp,
++		    struct blk_desc **descp)
++{
++	struct udevice *blk;
++
++	ut_assertok(blkmap_create("vendor", devp));
++	ut_assertok(blkmap_map_mem(*devp, AREA_START, sizeof(area) / 512,
++				   area));
++	ut_assertok(blk_get_from_parent(*devp, &blk));
++	*descp = dev_get_uclass_plat(blk);
++	ut_asserteq(512, (*descp)->blksz);
++
++	return 0;
++}
++
++/* Records of the current copy are found, truncated to the buffer */
++static int dm_test_rockchip_vendor_read(struct unit_test_state *uts)
++{
++	static const u8 bt[] = { 0x22, 0x22, 0x00, 0x00, 0x00, 0x01 };
++	struct blk_desc *desc;
++	struct udevice *dev;
++	u8 buf[12];
++	u8 *copy;
++
++	memset(area, 0, sizeof(area));
++	copy = put_mac_copy(0, 1, mac_a);
++	put_item(copy, VENDOR_BT_MAC_ID, 64, sizeof(bt), bt);
++	memcpy(saved, area, sizeof(area));
++	ut_assertok(map_area(uts, &dev, &desc));
++
++	memset(buf, 0xff, sizeof(buf));
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_a, buf, 6);
++	ut_asserteq(0xff, buf[6]);
++
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_BT_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(bt, buf, 6);
++
++	memset(buf, 0xff, sizeof(buf));
++	ut_asserteq(4, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf, 4));
++	ut_asserteq_mem(mac_a, buf, 4);
++	ut_asserteq(0xff, buf[4]);
++
++	ut_asserteq(-ENOENT, rockchip_vendor_read(desc, VENDOR_SN_ID, buf,
++						  sizeof(buf)));
++
++	/* nothing was written */
++	ut_asserteq_mem(saved, area, sizeof(area));
++
++	ut_assertok(blkmap_destroy(dev));
++
++	return 0;
++}
++DM_TEST(dm_test_rockchip_vendor_read, 0);
++
++/* The valid copy with the highest version is the current one */
++static int dm_test_rockchip_vendor_newest(struct unit_test_state *uts)
++{
++	struct blk_desc *desc;
++	struct udevice *dev;
++	u8 buf[6];
++
++	memset(area, 0, sizeof(area));
++	put_mac_copy(0, 2, mac_a);
++	put_mac_copy(1, 3, mac_b);
++	put_mac_copy(2, 5, mac_c);
++	put_mac_copy(3, 4, mac_d);
++	ut_assertok(map_area(uts, &dev, &desc));
++
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_c, buf, 6);
++
++	/* a copy whose version at the end differs is not valid */
++	put_unaligned_le32(6, area + 2 * COPY_SIZE + COPY_SIZE - 4);
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_d, buf, 6);
++
++	/* nor is one with the wrong tag */
++	put_unaligned_le32(0x524b5645, area + 3 * COPY_SIZE);
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_b, buf, 6);
++
++	/* nor one with version 0 */
++	put_mac_copy(1, 0, mac_b);
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_a, buf, 6);
++
++	/* the current copy decides, even without the record */
++	put_copy(3, 0x524b5644, 7, 7);
++	ut_asserteq(-ENOENT, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID,
++						  buf, sizeof(buf)));
++
++	/* no valid copy */
++	memset(area, 0, sizeof(area));
++	ut_asserteq(-ENOENT, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID,
++						  buf, sizeof(buf)));
++
++	ut_assertok(blkmap_destroy(dev));
++
++	return 0;
++}
++DM_TEST(dm_test_rockchip_vendor_newest, 0);
++
++/* An item table or a record outside the copy is refused */
++static int dm_test_rockchip_vendor_bounds(struct unit_test_state *uts)
++{
++	struct blk_desc *desc;
++	struct udevice *dev;
++	u8 buf[6];
++	u8 *copy;
++
++	memset(area, 0, sizeof(area));
++	ut_assertok(map_area(uts, &dev, &desc));
++
++	/* the last record that fits ends where the hash word starts */
++	copy = put_copy(0, 0x524b5644, 1, 1);
++	put_item(copy, VENDOR_LAN_MAC_ID, COPY_SIZE - 8 - DATA_OFFSET - 6, 6,
++		 mac_a);
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	ut_asserteq_mem(mac_a, buf, 6);
++
++	copy = put_copy(0, 0x524b5644, 1, 1);
++	put_item(copy, VENDOR_LAN_MAC_ID, COPY_SIZE - 8 - DATA_OFFSET - 5, 6,
++		 NULL);
++	ut_asserteq(-EBADMSG, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID,
++						   buf, sizeof(buf)));
++
++	copy = put_copy(0, 0x524b5644, 1, 1);
++	put_item(copy, VENDOR_LAN_MAC_ID, 0xffff, 0xffff, NULL);
++	ut_asserteq(-EBADMSG, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID,
++						   buf, sizeof(buf)));
++
++	/* 126 items fill the table, a 127th would overlap the payload */
++	copy = put_mac_copy(0, 1, mac_a);
++	put_unaligned_le16(126, copy + 10);
++	ut_asserteq(6, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID, buf,
++					    sizeof(buf)));
++	put_unaligned_le16(127, copy + 10);
++	ut_asserteq(-EBADMSG, rockchip_vendor_read(desc, VENDOR_LAN_MAC_ID,
++						   buf, sizeof(buf)));
++
++	ut_assertok(blkmap_destroy(dev));
++
++	return 0;
++}
++DM_TEST(dm_test_rockchip_vendor_bounds, 0);

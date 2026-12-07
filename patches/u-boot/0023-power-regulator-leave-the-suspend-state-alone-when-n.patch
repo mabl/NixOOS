@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 12:15:13 +0100
+Subject: [PATCH] power: regulator: leave the suspend state alone when none is
+ described
+
+regulator_autoset() writes a regulator's suspend configuration before it
+sets the regulator up. With a regulator-state-mem node it applies that
+node. Without one, regulator_pre_probe() makes up a state, on in suspend
+at regulator-max-microvolt, and autoset writes that. No device tree asked
+for it: in the regulator binding a missing regulator-state-mem means that
+the suspend state is not described, and Linux then leaves the hardware's
+suspend configuration as it is (of_get_regulation_constraints() sets no
+suspend state, so suspend_set_state() does nothing).
+
+This matters where the sleep configuration takes effect without a
+software suspend. On the RK808, the only PMIC whose U-Boot driver
+implements the suspend operations, a high SLEEP input selects the sleep
+voltages (the *_SLP_VSEL registers) and the sleep on/off bits
+(SLEEP_SET_OFF1/2). A board that describes its rails for their active
+state only, to leave the sleep registers as an earlier stage or the
+reset left them, gets them rewritten to "every rail on, at its maximum
+voltage" at every start, values that may not fit the board at all.
+
+Only write the suspend configuration when the device tree describes one:
+mark a regulator with a regulator-state-mem node
+(REGULATOR_FLAG_AUTOSET_SUSPEND) and apply its suspend enable and
+voltage in autoset for such regulators alone. Regulators that have the
+node see no change. Regulators without it are no longer given the
+made-up state; a board that relied on it gets it by describing it.
+
+Give the sandbox regulators suspend operations that keep the state in
+their private data and count the writes to it, describe a suspend state
+for two of them, and add a DM test: autoset writes nothing for the
+outputs without regulator-state-mem and applies on and off in suspend
+and the suspend voltage for those with it. The test fails without the
+change (two writes for BUCK1). Note it in the binding text.
+
+Fixes: 11406b8f7e24 ("dm: regulator: support regulator more state")
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/sandbox/dts/sandbox_pmic.dtsi            |  9 +++
+ .../regulator/regulator.txt                   |  4 +-
+ drivers/power/regulator/regulator-uclass.c    | 21 +++---
+ drivers/power/regulator/sandbox.c             | 65 +++++++++++++++++++
+ include/power/regulator.h                     |  1 +
+ include/power/sandbox_pmic.h                  |  5 ++
+ test/dm/regulator.c                           | 33 ++++++++++
+ 7 files changed, 129 insertions(+), 9 deletions(-)
+
+diff --git a/arch/sandbox/dts/sandbox_pmic.dtsi b/arch/sandbox/dts/sandbox_pmic.dtsi
+index d90ab040..f26894b9 100644
+--- a/arch/sandbox/dts/sandbox_pmic.dtsi
++++ b/arch/sandbox/dts/sandbox_pmic.dtsi
+@@ -34,12 +34,21 @@
+ 		regulator-min-microamp = <100000>;
+ 		regulator-max-microamp = <100000>;
+ 		regulator-boot-on;
++
++		regulator-state-mem {
++			regulator-on-in-suspend;
++			regulator-suspend-microvolt = <1800000>;
++		};
+ 	};
+ 
+ 	ldo2 {
+ 		regulator-name = "VDD_LCD_3.3V";
+ 		regulator-min-microvolt = <3300000>;
+ 		regulator-max-microvolt = <3300000>;
++
++		regulator-state-mem {
++			regulator-off-in-suspend;
++		};
+ 	};
+ 
+ 	no_match_by_nodename {
+diff --git a/doc/device-tree-bindings/regulator/regulator.txt b/doc/device-tree-bindings/regulator/regulator.txt
+index ddb02b7a..cc977020 100644
+--- a/doc/device-tree-bindings/regulator/regulator.txt
++++ b/doc/device-tree-bindings/regulator/regulator.txt
+@@ -43,7 +43,9 @@ Optional properties:
+   description:
+     sub-nodes for regulator state in Standby, Suspend-to-RAM, and
+     Suspend-to-DISK modes. Equivalent with standby, mem, and disk Linux
+-    sleep states.
++    sleep states. The regulator uclass applies regulator-state-mem when it
++    sets a regulator up (regulator_autoset()); without that sub-node the
++    regulator's suspend configuration is left as it is.
+ 
+     properties:
+       regulator-on-in-suspend:
+diff --git a/drivers/power/regulator/regulator-uclass.c b/drivers/power/regulator/regulator-uclass.c
+index 0f5ba51a..8cf5e0d4 100644
+--- a/drivers/power/regulator/regulator-uclass.c
++++ b/drivers/power/regulator/regulator-uclass.c
+@@ -328,17 +328,21 @@ int regulator_autoset(struct udevice *dev)
+ 	if (uc_pdata->flags & REGULATOR_FLAG_AUTOSET_DONE)
+ 		return -EALREADY;
+ 
+-	ret = regulator_set_suspend_enable(dev, uc_pdata->suspend_on);
+-	if (ret == -ENOSYS)
+-		ret = 0;
+-
+-	if (!ret && uc_pdata->suspend_on && uc_pdata->suspend_uV != -ENODATA) {
+-		ret = regulator_set_suspend_value(dev, uc_pdata->suspend_uV);
++	if (uc_pdata->flags & REGULATOR_FLAG_AUTOSET_SUSPEND) {
++		ret = regulator_set_suspend_enable(dev, uc_pdata->suspend_on);
+ 		if (ret == -ENOSYS)
+ 			ret = 0;
+ 
+-		if (ret)
+-			return ret;
++		if (!ret && uc_pdata->suspend_on &&
++		    uc_pdata->suspend_uV != -ENODATA) {
++			ret = regulator_set_suspend_value(dev,
++							  uc_pdata->suspend_uV);
++			if (ret == -ENOSYS)
++				ret = 0;
++
++			if (ret)
++				return ret;
++		}
+ 	}
+ 
+ 	if (uc_pdata->force_off) {
+@@ -518,6 +522,7 @@ static int regulator_pre_probe(struct udevice *dev)
+ 
+ 	node = dev_read_subnode(dev, "regulator-state-mem");
+ 	if (ofnode_valid(node)) {
++		uc_pdata->flags |= REGULATOR_FLAG_AUTOSET_SUSPEND;
+ 		uc_pdata->suspend_on = !ofnode_read_bool(node, "regulator-off-in-suspend");
+ 		if (ofnode_read_u32(node, "regulator-suspend-microvolt", &uc_pdata->suspend_uV))
+ 			uc_pdata->suspend_uV = uc_pdata->max_uV;
+diff --git a/drivers/power/regulator/sandbox.c b/drivers/power/regulator/sandbox.c
+index 813ee301..71607136 100644
+--- a/drivers/power/regulator/sandbox.c
++++ b/drivers/power/regulator/sandbox.c
+@@ -76,6 +76,61 @@ static struct dm_regulator_mode sandbox_ldo_modes[] = {
+ 	MODE(LDO_OM_STANDBY, OM2REG(LDO_OM_STANDBY), "STANDBY"),
+ };
+ 
++/*
++ * struct sandbox_regulator_priv - the suspend configuration of an output,
++ * kept by the driver (the emulated PMIC has no registers for it)
++ *
++ * @suspend_enable: output enabled in suspend
++ * @suspend_uV:     output voltage in suspend, 0 until set
++ * @suspend_writes: number of suspend configuration writes since probe
++ */
++struct sandbox_regulator_priv {
++	bool suspend_enable;
++	int suspend_uV;
++	int suspend_writes;
++};
++
++int sandbox_regulator_suspend_writes(struct udevice *dev)
++{
++	struct sandbox_regulator_priv *priv = dev_get_priv(dev);
++
++	return priv->suspend_writes;
++}
++
++static int out_set_suspend_value(struct udevice *dev, int uV)
++{
++	struct sandbox_regulator_priv *priv = dev_get_priv(dev);
++
++	priv->suspend_uV = uV;
++	priv->suspend_writes++;
++
++	return 0;
++}
++
++static int out_get_suspend_value(struct udevice *dev)
++{
++	struct sandbox_regulator_priv *priv = dev_get_priv(dev);
++
++	return priv->suspend_uV;
++}
++
++static int out_set_suspend_enable(struct udevice *dev, bool enable)
++{
++	struct sandbox_regulator_priv *priv = dev_get_priv(dev);
++
++	priv->suspend_enable = enable;
++	priv->suspend_writes++;
++
++	return 0;
++}
++
++static int out_get_suspend_enable(struct udevice *dev)
++{
++	struct sandbox_regulator_priv *priv = dev_get_priv(dev);
++
++	return priv->suspend_enable;
++}
++
+ int out_get_value(struct udevice *dev, int output_count, int reg_type,
+ 		  struct output_range *range)
+ {
+@@ -266,6 +321,10 @@ static const struct dm_regulator_ops sandbox_buck_ops = {
+ 	.set_enable  = buck_set_enable,
+ 	.get_mode    = out_get_mode,
+ 	.set_mode    = out_set_mode,
++	.set_suspend_value  = out_set_suspend_value,
++	.get_suspend_value  = out_get_suspend_value,
++	.set_suspend_enable = out_set_suspend_enable,
++	.get_suspend_enable = out_get_suspend_enable,
+ };
+ 
+ U_BOOT_DRIVER(sandbox_buck) = {
+@@ -273,6 +332,7 @@ U_BOOT_DRIVER(sandbox_buck) = {
+ 	.id = UCLASS_REGULATOR,
+ 	.ops = &sandbox_buck_ops,
+ 	.probe = sandbox_buck_probe,
++	.priv_auto = sizeof(struct sandbox_regulator_priv),
+ };
+ 
+ static int ldo_get_voltage(struct udevice *dev)
+@@ -342,6 +402,10 @@ static const struct dm_regulator_ops sandbox_ldo_ops = {
+ 	.set_enable  = ldo_set_enable,
+ 	.get_mode    = out_get_mode,
+ 	.set_mode    = out_set_mode,
++	.set_suspend_value  = out_set_suspend_value,
++	.get_suspend_value  = out_get_suspend_value,
++	.set_suspend_enable = out_set_suspend_enable,
++	.get_suspend_enable = out_get_suspend_enable,
+ };
+ 
+ U_BOOT_DRIVER(sandbox_ldo) = {
+@@ -349,4 +413,5 @@ U_BOOT_DRIVER(sandbox_ldo) = {
+ 	.id = UCLASS_REGULATOR,
+ 	.ops = &sandbox_ldo_ops,
+ 	.probe = sandbox_ldo_probe,
++	.priv_auto = sizeof(struct sandbox_regulator_priv),
+ };
+diff --git a/include/power/regulator.h b/include/power/regulator.h
+index 8d4d1450..248d2082 100644
+--- a/include/power/regulator.h
++++ b/include/power/regulator.h
+@@ -137,6 +137,7 @@ enum regulator_flag {
+ 	REGULATOR_FLAG_AUTOSET_UV	= 1 << 0,
+ 	REGULATOR_FLAG_AUTOSET_UA	= 1 << 1,
+ 	REGULATOR_FLAG_AUTOSET_DONE	= 1 << 2,
++	REGULATOR_FLAG_AUTOSET_SUSPEND	= 1 << 3,
+ };
+ 
+ /**
+diff --git a/include/power/sandbox_pmic.h b/include/power/sandbox_pmic.h
+index 50ef39b4..9e38e63c 100644
+--- a/include/power/sandbox_pmic.h
++++ b/include/power/sandbox_pmic.h
+@@ -112,6 +112,11 @@ enum {
+ 
+ /* Test data for: test/dm/power.c */
+ 
++struct udevice;
++
++/* Number of suspend configuration writes to a sandbox output since its probe */
++int sandbox_regulator_suspend_writes(struct udevice *dev);
++
+ /* BUCK names */
+ #define SANDBOX_BUCK1_DEVNAME	"buck1"
+ #define SANDBOX_BUCK1_PLATNAME	"SUPPLY_1.2V"
+diff --git a/test/dm/regulator.c b/test/dm/regulator.c
+index 51007d40..ed3c282d 100644
+--- a/test/dm/regulator.c
++++ b/test/dm/regulator.c
+@@ -311,6 +311,39 @@ static int dm_test_power_regulator_set_get_suspend_enable(struct unit_test_state
+ }
+ DM_TEST(dm_test_power_regulator_set_get_suspend_enable, UTF_SCAN_FDT);
+ 
++/*
++ * Test that autoset applies the suspend state of regulator-state-mem and leaves
++ * the suspend configuration alone when the device tree describes none
++ */
++static int dm_test_power_regulator_autoset_suspend(struct unit_test_state *uts)
++{
++	struct udevice *dev;
++
++	/* BUCK1: always-on, set up at probe, no regulator-state-mem */
++	ut_assertok(regulator_get_by_platname(SANDBOX_BUCK1_PLATNAME, &dev));
++	ut_asserteq(0, sandbox_regulator_suspend_writes(dev));
++	ut_asserteq(false, regulator_get_suspend_enable(dev));
++	ut_asserteq(0, regulator_get_suspend_value(dev));
++
++	/* BUCK2: no regulator-state-mem either */
++	ut_assertok(regulator_get_by_platname(SANDBOX_BUCK2_PLATNAME, &dev));
++	ut_asserteq(0, sandbox_regulator_suspend_writes(dev));
++
++	/* LDO1: boot-on, on in suspend at 1.8 V */
++	ut_assertok(regulator_get_by_platname(SANDBOX_LDO1_PLATNAME, &dev));
++	ut_asserteq(2, sandbox_regulator_suspend_writes(dev));
++	ut_asserteq(true, regulator_get_suspend_enable(dev));
++	ut_asserteq(1800000, regulator_get_suspend_value(dev));
++
++	/* LDO2: off in suspend, applied though the output itself is not set up */
++	ut_assertok(regulator_get_by_platname(SANDBOX_LDO2_PLATNAME, &dev));
++	ut_asserteq(1, sandbox_regulator_suspend_writes(dev));
++	ut_asserteq(false, regulator_get_suspend_enable(dev));
++
++	return 0;
++}
++DM_TEST(dm_test_power_regulator_autoset_suspend, UTF_SCAN_FDT);
++
+ /* Test regulator autoset method */
+ static int dm_test_power_regulator_autoset(struct unit_test_state *uts)
+ {

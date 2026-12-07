@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:08:25 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: route the source VOP to the DSI
+ host
+
+On the RK3399 either VOP can feed either DSI host; a GRF bit per host
+(GRF_SOC_CON20 bit 0 for DSI0, bit 4 for DSI1) selects VOP-little when
+set and VOP-big when clear, and resets to VOP-big. The chip data has
+carried the register and both values since the driver was added, but
+nothing writes them, so a panel on VOP-little never gets a picture.
+
+Linux sets the bit when the encoder is enabled, from the input endpoint
+of the CRTC that drives it (drm_of_encoder_active_endpoint_id(): 0 is
+VOP-big, 1 VOP-little). Do the same when the bridge is attached, from
+the input endpoint its source recorded in struct video_bridge_plat; an
+RK3399 host attached without a source is an error rather than left on
+whichever VOP the bit selects.
+
+Hosts without a source mux (RK3568) are not affected.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 42 +++++++++++++++++++
+ 1 file changed, 42 insertions(+)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index 524cb8b5..c9ebbb10 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -711,6 +711,44 @@ static const struct mipi_dsi_phy_ops dsi_rockchip_phy_ops = {
+ 	.post_set_mode = dsi_phy_post_set_mode,
+ };
+ 
++/*
++ * Route the display controller that drives this host to it, from the
++ * input endpoint it drives: endpoint 0 of the input port is VOP-big,
++ * endpoint 1 VOP-little, as in Linux.
++ */
++static int dw_mipi_dsi_rockchip_set_lcdsel(struct udevice *dev)
++{
++	struct video_bridge_plat *plat = dev_get_uclass_plat(dev);
++	struct dw_rockchip_dsi_priv *dsi = dev_get_priv(dev);
++	u32 val;
++
++	if (!dsi->cdata->lcdsel_grf_reg)
++		return 0;
++
++	if (!plat->src_dev) {
++		dev_err(dev, "no display controller drives the host\n");
++		return -EINVAL;
++	}
++
++	switch (plat->source_id) {
++	case 0:
++		val = dsi->cdata->lcdsel_big;
++		break;
++	case 1:
++		val = dsi->cdata->lcdsel_lit;
++		break;
++	default:
++		dev_err(dev, "no display controller on input endpoint %d\n",
++			plat->source_id);
++		return -EINVAL;
++	}
++
++	/* the values carry their write-enable mask */
++	writel(val, dsi->grf + dsi->cdata->lcdsel_grf_reg);
++
++	return 0;
++}
++
+ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ {
+ 	struct dw_rockchip_dsi_priv *priv = dev_get_priv(dev);
+@@ -719,6 +757,10 @@ static int dw_mipi_dsi_rockchip_attach(struct udevice *dev)
+ 	struct display_timing timings;
+ 	int ret;
+ 
++	ret = dw_mipi_dsi_rockchip_set_lcdsel(dev);
++	if (ret)
++		return ret;
++
+ 	ret = uclass_first_device_err(UCLASS_PANEL, &priv->panel);
+ 	if (ret) {
+ 		dev_err(dev, "panel device error %d\n", ret);

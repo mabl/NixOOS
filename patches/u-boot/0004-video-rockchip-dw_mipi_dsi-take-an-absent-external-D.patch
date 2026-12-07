@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Fri, 4 Dec 2026 06:07:16 +0100
+Subject: [PATCH] video: rockchip: dw_mipi_dsi: take an absent external D-PHY
+ as no D-PHY
+
+The RK3399's DSI hosts drive their own D-PHY, so their nodes name no
+"dphy" in phy-names; the RK3568's use an external one. The driver
+accepts -ENODATA from generic_phy_get_by_name() as "no external D-PHY",
+which is what a flat tree returns for a missing phy-names property. A
+live tree (OF_LIVE) returns -ENOENT instead, so with PHY and OF_LIVE
+enabled the probe of an RK3399 host fails and no panel behind it is
+ever set up.
+
+Use generic_phy_get_by_name_optional(), which returns no PHY for a host
+that does not name one on either tree, and still fails the probe when
+a named D-PHY cannot be got.
+
+A patch posted for the same failure (Link below) accepts -ENOENT as
+well; that would also take a named D-PHY whose phys entry is missing
+for no D-PHY at all.
+
+Link: https://lists.u-boot-project.org/pipermail/u-boot/2026-October/634724.html
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/video/rockchip/dw_mipi_dsi_rockchip.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+index 6b3e6568..c82cbd40 100644
+--- a/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
++++ b/drivers/video/rockchip/dw_mipi_dsi_rockchip.c
+@@ -839,11 +839,11 @@ static int dw_mipi_dsi_rockchip_probe(struct udevice *dev)
+ 	}
+ 
+ 	/*
+-	 * Get an optional external dphy. The external dphy stays as
+-	 * NULL if it's not initialized.
++	 * Get an optional external dphy. Without one (the RK3399's hosts
++	 * have their own) the phy stays invalid.
+ 	 */
+-	ret = generic_phy_get_by_name(dev, "dphy", &priv->phy);
+-	if (ret && ret != -ENODATA) {
++	ret = generic_phy_get_by_name_optional(dev, "dphy", &priv->phy);
++	if (ret) {
+ 		dev_err(dev, "failed to get mipi dphy: %d\n", ret);
+ 		return ret;
+ 	}

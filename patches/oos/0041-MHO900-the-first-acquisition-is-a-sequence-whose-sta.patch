@@ -1,0 +1,850 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:15:55 +0100
+Subject: [PATCH] MHO900: the first acquisition is a sequence whose state
+ outlives one run
+
+first_frame::run configures the first target, takes one Single and a
+Run, and stops, all inside one call: the shadows of every word it owns
+(the start's FPGA words, the acquisition's, the trigger's and the
+SCU's) live in a private struct and are gone when it returns. A screen
+that goes on acquiring after the start, or a start that configures the
+board and leaves the captures to another program, needs those shadows:
+the next capture's read-modify-writes are composed from them.
+
+first_frame::Scope holds the shadows, public, plain words. start()
+makes the operations run() makes before its Single (the driver layer's
+tail, CH4's front end, the edge trigger, the scope configuration and
+the SCU words) and returns the Scope and the View; census 4 only when
+asked. Scope::capture, gate, poll, read, stop and sweep are run()'s
+own operations on those shadows: gate is one look at the readable-frame
+gate and the two frame indices (the poll's three reads, its check of
+the armed range, without its wait or limit), sweep is AUTO's enable
+with its interval and timeout. run() is start() with census 4, the
+Single, the Run and the stop.
+
+The sequence is unchanged: a dump of every bus event, front-end write,
+gear code, stream read, report, FPGA shadow and ADC shadow of six
+first-acquisition runs on the test board (NORMAL with 10 frames, AUTO
+with 30 frames across both banks, front-end overrides, no trigger, a
+short read, a gate outside the armed range) is byte-identical before
+and after. A test drives start() and the Scope operations through the
+same Single and Run capture and checks the bus events equal run()'s;
+without census 4 they are run()'s less exactly the census's reads.
+Another pins the sequence that run() and the Scope share, which that
+comparison cannot see: digests (FNV-1a) of the whole record of two runs
+on the test board (NORMAL with 10 frames, AUTO with 30), every bus
+event, front-end write, gear code and stream read, taken from the
+reviewed dump.
+
+Behaviour: none; bringup writes and reads the same. The DHO800/DHO900
+are unchanged.
+---
+ hal/src/mho/first_frame.rs | 539 +++++++++++++++++++++++++------------
+ 1 file changed, 368 insertions(+), 171 deletions(-)
+
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index c8ffa8a0..7315b97d 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -22,6 +22,11 @@
+ //! defaults). Stock writers this setting does not use are left out (G-ACQ-10): the logic analyzer, the mask reset and
+ //! configuration, the generator, Bode, the DVM, the Sinc preload, CH1 to CH3.
+ //!
++//! **The state outlives one run.** `start` configures the first target and arms nothing; the shadows it leaves
++//! (`Scope`, every word the sequence owns) go on with captures, looks at the readable-frame gate, reads, stops and
++//! sweep changes (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), each the same operation `run` makes. `run` is
++//! `start` (with census 4), one Single, the Run and the stop.
++//!
+ //! **What OOS adds** (stop where stock carries on): the inputs are checked before the first write (the record's key
+ //! and selectors, the
+ //! gain, the coefficient, the mode-3 fields); a trigger that does not come within the limit stops the step, and so does
+@@ -1076,31 +1081,40 @@ pub struct Report {
+     pub census: Option<[super::bringup::CensusReads; start::UNITS]>,
+ }
+ 
+-/// The sequence over an `Io`, with every shadow it owns (whole words; the bits no operation assigns stay 0).
++/// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
++/// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
++/// from it with another capture, a stop or another sweep (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), in this
++/// process or, handed over, in another.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Scope {
++    pub fpga: Fpga,
++    pub s1004: u32,
++    pub s1080: u32,
++    pub s1084: u32,
++    pub s1098: u32,
++    pub s1154: u32,
++    pub s1328: u32,
++    pub s201c: u32,
++    pub s2034: u32,
++    pub s205c: u32,
++    pub s2088: u32,
++    pub s208c: u32,
++    pub s2264: u32,
++    pub s226c: u32,
++    pub s4008: u32,
++    pub s400c: u32,
++    pub s4020: u32,
++    pub s4034: u32,
++    pub s4080: u32,
++    pub s611c: u32,
++    pub delay: u32,
++}
++
++/// The sequence over an `Io`: the shadows (`Scope`) and the report of what it did.
+ struct Seq<'a, I: Io> {
+     io: &'a mut I,
+     r: Report,
+-    fpga: Fpga,
+-    s1004: u32,
+-    s1080: u32,
+-    s1084: u32,
+-    s1098: u32,
+-    s1154: u32,
+-    s1328: u32,
+-    s201c: u32,
+-    s2034: u32,
+-    s205c: u32,
+-    s2088: u32,
+-    s208c: u32,
+-    s2264: u32,
+-    s226c: u32,
+-    s4008: u32,
+-    s400c: u32,
+-    s4020: u32,
+-    s4034: u32,
+-    s4080: u32,
+-    s611c: u32,
+-    delay: u32,
++    s: Scope,
+ }
+ 
+ impl<I: Io> Seq<'_, I> {
+@@ -1113,31 +1127,31 @@ impl<I: Io> Seq<'_, I> {
+         self.io.rd(off)
+     }
+     fn w1000(&mut self, v: u32) {
+-        self.fpga.s1000 = v;
++        self.s.fpga.s1000 = v;
+         self.w(start::SYNC, v);
+     }
+     fn w1004(&mut self, v: u32) {
+-        self.s1004 = v;
++        self.s.s1004 = v;
+         self.w(spu::ACQUISITION, v);
+     }
+     fn w4008(&mut self, v: u32) {
+-        self.s4008 = v;
++        self.s.s4008 = v;
+         self.w(acq::scu::MODE, v);
+     }
+     fn w400c(&mut self, v: u32) {
+-        self.s400c = v;
++        self.s.s400c = v;
+         self.w(acq::scu::RECORD, v);
+     }
+     fn w4004(&mut self, v: u32) {
+-        self.fpga.s4004 = v;
++        self.s.fpga.s4004 = v;
+         self.w(acq::scu::CTRL, v);
+     }
+     fn w1154(&mut self, v: u32) {
+-        self.s1154 = v;
++        self.s.s1154 = v;
+         self.w(spu::INTERPOLATION, v);
+     }
+     fn w1574(&mut self, v: u32) {
+-        self.fpga.adjust = v;
++        self.s.fpga.adjust = v;
+         self.w(start::ADJUST, v);
+     }
+ 
+@@ -1150,16 +1164,16 @@ impl<I: Io> Seq<'_, I> {
+         for k in 0..4 {
+             self.w(spu::AFE_OFFSETS + 4 * k, spu::AFE_OFFSET_MIDSCALE);
+         }
+-        self.fpga.select = (self.fpga.select & start::BIT_RANGE_KEEP) | start::BIT_RANGE;
+-        self.w(super::datalines::SELECT, self.fpga.select);
+-        self.w4008(self.s4008 & !LA_ACQUISITION);
+-        self.w4008(self.s4008 & !LA_PROCESSING);
+-        self.w4008(self.s4008 | ANALOG_PROCESSING);
++        self.s.fpga.select = (self.s.fpga.select & start::BIT_RANGE_KEEP) | start::BIT_RANGE;
++        self.w(super::datalines::SELECT, self.s.fpga.select);
++        self.w4008(self.s.s4008 & !LA_ACQUISITION);
++        self.w4008(self.s.s4008 & !LA_PROCESSING);
++        self.w4008(self.s.s4008 | ANALOG_PROCESSING);
+     }
+ 
+     /// CH4's front end: the operations of `afe_ch4`, the brackets on the one 0x1000 shadow.
+     fn front_end(&mut self, ops: &[AfeOp]) -> Result<(), String> {
+-        if self.fpga.s1000 & BRACKET != 0 {
++        if self.s.fpga.s1000 & BRACKET != 0 {
+             return Err("0x1000 bit 8 is set before the front end's bracket".into());
+         }
+         for op in ops {
+@@ -1169,7 +1183,7 @@ impl<I: Io> Seq<'_, I> {
+                     self.r.afe_writes += 1;
+                 }
+                 AfeOp::Bracket(on) => {
+-                    let v = if on { self.fpga.s1000 | BRACKET } else { self.fpga.s1000 & !BRACKET };
++                    let v = if on { self.s.fpga.s1000 | BRACKET } else { self.s.fpga.s1000 & !BRACKET };
+                     self.w1000(v);
+                 }
+                 AfeOp::Gear(code) => self.io.gear(CHANNEL, code).map_err(|e| format!("CH4 gear: {}", e))?,
+@@ -1194,47 +1208,47 @@ impl<I: Io> Seq<'_, I> {
+     fn trigger(&mut self, a: u32, b: u32, sweep: Sweep) {
+         self.w(trig::LEVEL_A_CH4, a);
+         self.w(trig::LEVEL_B_CH4, b);
+-        self.w1004(self.s1004 | spu::TRIGGER_PEAK_RISING);
+-        self.s201c &= !trig::EVENT;
+-        self.w(trig::ENGINE_A, self.s201c);
++        self.w1004(self.s.s1004 | spu::TRIGGER_PEAK_RISING);
++        self.s.s201c &= !trig::EVENT;
++        self.w(trig::ENGINE_A, self.s.s201c);
+         for o in trig::ENGINE_A_TIMES {
+             self.w(o, 0);
+         }
+-        self.s2034 &= !trig::EVENT;
+-        self.w(trig::ENGINE_B, self.s2034);
++        self.s.s2034 &= !trig::EVENT;
++        self.w(trig::ENGINE_B, self.s.s2034);
+         for o in trig::ENGINE_B_TIMES {
+             self.w(o, 0);
+         }
+-        self.s205c &= !trig::PROCESSING_BYPASS;
+-        self.w(trig::MODE, self.s205c);
++        self.s.s205c &= !trig::PROCESSING_BYPASS;
++        self.w(trig::MODE, self.s.s205c);
+         let (ca, cb) = (2 * CHANNEL as u32, 2 * CHANNEL as u32 + 1);
+         let route = trig::source(ca, trig::BANK_A_QUALIFIER, cb, trig::BANK_B_QUALIFIER);
+-        self.s201c = (self.s201c & !trig::SOURCE) | route;
+-        self.w(trig::ENGINE_A, self.s201c);
+-        self.s201c = (self.s201c & !trig::PATTERN) | trig::EDGE_PATTERN;
+-        self.w(trig::ENGINE_A, self.s201c);
++        self.s.s201c = (self.s.s201c & !trig::SOURCE) | route;
++        self.w(trig::ENGINE_A, self.s.s201c);
++        self.s.s201c = (self.s.s201c & !trig::PATTERN) | trig::EDGE_PATTERN;
++        self.w(trig::ENGINE_A, self.s.s201c);
+         let _ = self.rd(trig::ENGINE_A);
+-        self.s205c &= !trig::TRIGGER_MODE;
+-        self.w(trig::MODE, self.s205c);
+-        self.w(trig::MODE, self.s205c);
+-        self.s208c = (self.s208c & trig::IIR_KEEP) | trig::iir(trig::IIR_DC, CHANNEL as u32, trig::IIR_COEFFICIENT);
+-        self.w(trig::IIR, self.s208c);
+-        self.s2088 = (self.s2088 & !trig::HOLDOFF_TYPE_FIELD) | HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
+-        self.w(trig::HOLDOFF, self.s2088);
++        self.s.s205c &= !trig::TRIGGER_MODE;
++        self.w(trig::MODE, self.s.s205c);
++        self.w(trig::MODE, self.s.s205c);
++        self.s.s208c = (self.s.s208c & trig::IIR_KEEP) | trig::iir(trig::IIR_DC, CHANNEL as u32, trig::IIR_COEFFICIENT);
++        self.w(trig::IIR, self.s.s208c);
++        self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_TYPE_FIELD) | HOLDOFF_TYPE << trig::HOLDOFF_TYPE_SHIFT;
++        self.w(trig::HOLDOFF, self.s.s2088);
+         let q = HOLDOFF_FS / CLOCK_CYCLE_FS;
+-        self.s2088 = (self.s2088 & !trig::HOLDOFF_HIGH) | ((q >> 32) as u32 & trig::HOLDOFF_HIGH);
++        self.s.s2088 = (self.s.s2088 & !trig::HOLDOFF_HIGH) | ((q >> 32) as u32 & trig::HOLDOFF_HIGH);
+         self.w(trig::HOLDOFF_LOW, q as u32);
+-        self.w(trig::HOLDOFF, self.s2088);
+-        self.s2264 &= !trig::EXTERNAL_HYSTERESIS;
+-        self.w(trig::EXTERNAL, self.s2264);
++        self.w(trig::HOLDOFF, self.s.s2088);
++        self.s.s2264 &= !trig::EXTERNAL_HYSTERESIS;
++        self.w(trig::EXTERNAL, self.s.s2264);
+         self.auto(sweep);
+     }
+ 
+     /// AUTO's enable (bit 0 of 0x226c for sweep AUTO, bit 4 = 0) and its interval and timeout.
+     fn auto(&mut self, sweep: Sweep) {
+         let enable = if sweep == Sweep::Auto { trig::AUTO_ENABLE } else { 0 };
+-        self.s226c = (self.s226c & !(trig::AUTO_ENABLE | trig::AUTO_AUXILIARY)) | enable;
+-        self.w(trig::AUTO, self.s226c);
++        self.s.s226c = (self.s.s226c & !(trig::AUTO_ENABLE | trig::AUTO_AUXILIARY)) | enable;
++        self.w(trig::AUTO, self.s.s226c);
+         let (interval, timeout) = auto_ticks(TIMEBASE_FS, HOLDOFF_FS);
+         self.w(trig::AUTO_INTERVAL, interval);
+         self.w(trig::AUTO_TIMEOUT, timeout);
+@@ -1243,34 +1257,36 @@ impl<I: Io> Seq<'_, I> {
+     /// The scope configuration: ADC channel mode 3 (`adc_start::apply_mode3`), the acquisition, the horizontal words,
+     /// the waveform gain, the mask unit off and the system words, in the stock order (timing preparation, acquisition
+     /// control, sample processing).
+-    fn configure(&mut self, v: &View, w: &Wpu, s: &mut Shadows, m3: &Mode0) -> Result<(), String> {
++    fn configure(&mut self, v: &View, w: &Wpu, s: &mut Shadows, m3: &Mode0, census: bool) -> Result<(), String> {
+         // the ADC configuration: the mask from 0 to 0x8: ADC channel mode 3 at the prepared rate (bypass branch)
+-        let mut fpga = self.fpga;
++        let mut fpga = self.s.fpga;
+         let done = start::apply_mode3(&mut *self.io, s, &mut fpga, m3)?;
+-        self.fpga = fpga;
++        self.s.fpga = fpga;
+         self.r.fpga_writes += done.fpga_writes;
+         self.r.mode3 = Some(done);
+         // census 4 (OOS's addition, read only): the ADCs as the channel mode leaves them, before anything is armed
+-        self.r.census = Some(start::census(&mut *self.io, CENSUS)?);
++        if census {
++            self.r.census = Some(start::census(&mut *self.io, CENSUS)?);
++        }
+         // the acquisition: ADC ordering, analog processing on and LA processing off, Average/Sinc rate selection,
+         // channel delays and the preprocessing reset, inversion, filter flags, rate, the Stray step again, the
+         // acquisition delay, the mode, the Average parameter and its companion, pre-sample compensation, anti-alias
+         // off, depth, pre and post, allocation
+-        self.w1004(self.s1004 | spu::ADC_ORDERING);
+-        self.w4008(self.s4008 | ANALOG_PROCESSING);
+-        self.w4008(self.s4008 & !LA_PROCESSING);
++        self.w1004(self.s.s1004 | spu::ADC_ORDERING);
++        self.w4008(self.s.s4008 | ANALOG_PROCESSING);
++        self.w4008(self.s.s4008 & !LA_PROCESSING);
+         let average_sinc = if v.rate < LANE_MAX_RATE / 8 { spu::AVERAGE_SINC_RATE } else { 0 };
+-        self.w1004((self.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
++        self.w1004((self.s.s1004 & !spu::AVERAGE_SINC_RATE) | average_sinc);
+         let (coarse, _) = residuals();
+         let delay_code_ch4 = channel_delay_code(coarse[CHANNEL]) << spu::CHANNEL_DELAY_HIGH_SHIFT;
+-        self.s1080 = (self.s1080 & spu::CHANNEL_DELAY_LOW) | delay_code_ch4;
+-        self.w(spu::CHANNEL_DELAY[0], self.s1080);
+-        self.w(spu::CHANNEL_DELAY[1], self.s1084);
+-        self.w1000(self.fpga.s1000 | PREPROCESSING_RESET);
+-        self.w1000(self.fpga.s1000 & !PREPROCESSING_RESET);
++        self.s.s1080 = (self.s.s1080 & spu::CHANNEL_DELAY_LOW) | delay_code_ch4;
++        self.w(spu::CHANNEL_DELAY[0], self.s.s1080);
++        self.w(spu::CHANNEL_DELAY[1], self.s.s1084);
++        self.w1000(self.s.fpga.s1000 | PREPROCESSING_RESET);
++        self.w1000(self.s.fpga.s1000 & !PREPROCESSING_RESET);
+         let inversion = if self.r.hw_version == spu::INVERTING_VERSION { 0xf } else { 0 };
+-        self.w1004((self.s1004 & !spu::INVERSION) | inversion << spu::INVERSION_SHIFT);
+-        self.w1004(self.s1004 & !spu::FILTER_FLAGS);
++        self.w1004((self.s.s1004 & !spu::INVERSION) | inversion << spu::INVERSION_SHIFT);
++        self.w1004(self.s.s1004 & !spu::FILTER_FLAGS);
+         let (control, low) = if v.rate > spu::LOW_RATE_BASE {
+             (spu::HIGH_RATE_PATH | (LANE_MAX_RATE / v.rate) as u32 & spu::HIGH_RATE_DIVIDER, 1)
+         } else {
+@@ -1279,14 +1295,14 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::RATE, control);
+         self.w(spu::RATE_LOW, low);
+         self.w(spu::RATE_COMPANION, 0);
+-        self.w1574(self.fpga.adjust | start::OFFSET_BYPASS);
++        self.w1574(self.s.fpga.adjust | start::OFFSET_BYPASS);
+         self.io.sleep_us(start::BYPASS_WAIT_US);
+         let code = delay_code(v.rate);
+         let enable = if code != 0 { spu::ACQUISITION_DELAY_ENABLE } else { 0 };
+         let code_field = (code & spu::ACQUISITION_DELAY_CODE) << spu::ACQUISITION_DELAY_SHIFT;
+-        self.s1328 = (self.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
+-        self.w(spu::ACQUISITION_DELAY, self.s1328);
+-        self.w1004(self.s1004 & !(spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE));
++        self.s.s1328 = (self.s.s1328 & spu::ACQUISITION_DELAY_KEEP) | enable | code_field;
++        self.w(spu::ACQUISITION_DELAY, self.s.s1328);
++        self.w1004(self.s.s1004 & !(spu::MODE_UNNAMED | spu::PEAK | spu::AVERAGE));
+         self.w(spu::AVERAGE_PARAMETER, AVERAGE_COUNT.wrapping_sub(1).max(1));
+         self.w(spu::AVERAGE_COMPANION_WORD, AVERAGE_COMPANION);
+         self.w(spu::PRE_SAMPLE_COMPENSATION, spu::PRE_SAMPLE_COMPENSATION_NORMAL);
+@@ -1305,44 +1321,44 @@ impl<I: Io> Seq<'_, I> {
+         // 2: the FIR bypassed for the four channels (each request off), each control write followed by its output
+         // count
+         for _ in 0..4 {
+-            self.s1098 = (self.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | spu::FIR_BYPASS;
+-            self.w(spu::FIR, self.s1098);
++            self.s.s1098 = (self.s.s1098 & !(spu::FIR_BYPASS | spu::FIR_LOAD)) | spu::FIR_BYPASS;
++            self.w(spu::FIR, self.s.s1098);
+             self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
+         }
+         // 3: the Sinc input length and control of zoom, then main: factor 1, off, no coefficients
+         for (len, ctl) in [(spu::SINC_LENGTH_ZOOM, spu::SINC_ZOOM), (spu::SINC_LENGTH_MAIN, spu::SINC_MAIN)] {
+             self.w(len, v.memory_length + spu::SINC_INPUT_EXTRA);
+-            self.w1154(self.s1154 & !spu::SINC_ENABLE);
++            self.w1154(self.s.s1154 & !spu::SINC_ENABLE);
+             self.w(ctl, spu::sinc_control(false, 1));
+         }
+         // 4: linear interpolation of main, then zoom: off (bypass = 1), the ratio all ones
+         for (bypass, [a, b]) in
+             [(spu::MAIN_LINEAR_BYPASS, spu::LINEAR_MAIN), (spu::ZOOM_LINEAR_BYPASS, spu::LINEAR_ZOOM)]
+         {
+-            self.w1154(self.s1154 | bypass);
++            self.w1154(self.s.s1154 | bypass);
+             self.w(a, 0);
+             self.w(b, spu::LINEAR_OFF_RATIO);
+         }
+         // 5: Intx2 off for both views; 6: Sinc selector 2 at factor 200, off, no load
+-        self.w1154(self.s1154 & !spu::INTX2);
+-        self.w1154(self.s1154 & !spu::SINC_ENABLE);
++        self.w1154(self.s.s1154 & !spu::INTX2);
++        self.w1154(self.s.s1154 & !spu::SINC_ENABLE);
+         self.w(spu::SINC_23, spu::sinc_control(false, spu::SINC_23_FACTOR));
+         // 7: early control (both codes 8), the FIR output count, the main coarse and fine delays
+         self.w(spu::EARLY, EARLY_HIGH | spu::early(spu::EARLY_CODE, spu::EARLY_CODE));
+         self.w(spu::FIR_OUTPUT, spu::FIR_OUTPUT_COUNT);
+         let all_lanes = spu::ALL_LANES << spu::DELAY_SELECTOR_SHIFT;
+-        self.delay = (self.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION | all_lanes;
+-        self.w(spu::COARSE_DELAY_MAIN, self.delay);
+-        self.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
+-        self.w(spu::COARSE_DELAY_MAIN, self.delay);
+-        self.delay = (self.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | MASK << spu::DELAY_SELECTOR_SHIFT;
+-        self.w(spu::COARSE_DELAY_MAIN, self.delay);
++        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION | all_lanes;
++        self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
++        self.s.delay &= !(spu::DELAY_ENABLE | spu::DELAY_SELECTOR | spu::DELAY_CODE);
++        self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
++        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | MASK << spu::DELAY_SELECTOR_SHIFT;
++        self.w(spu::COARSE_DELAY_MAIN, self.s.delay);
+         let (_, residual) = residuals();
+-        self.delay = (self.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
+-        self.w(spu::FINE_DELAY_MAIN, self.delay);
++        self.s.delay = (self.s.delay & spu::DELAY_KEEP) | spu::DELAY_ENABLE | DELAY_OPTION;
++        self.w(spu::FINE_DELAY_MAIN, self.s.delay);
+         let fine = spu::FINE_LANE << spu::DELAY_SELECTOR_SHIFT | (fine_code(v, residual[CHANNEL]) & spu::DELAY_CODE);
+-        self.delay = (self.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | fine;
+-        self.w(spu::FINE_DELAY_MAIN, self.delay);
++        self.s.delay = (self.s.delay & !(spu::DELAY_SELECTOR | spu::DELAY_CODE)) | fine;
++        self.w(spu::FINE_DELAY_MAIN, self.s.delay);
+         // 8: compression off (factor 1) for main and zoom, the transmit counts, the multiplier word
+         self.w(spu::COMPRESSION_MAIN, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
+         self.w(spu::COMPRESSION_ZOOM, COMPRESSION_FIXED | spu::COMPRESSION_OFF);
+@@ -1351,8 +1367,8 @@ impl<I: Io> Seq<'_, I> {
+         self.w(spu::TRANSMIT_ZOOM, tx8(v.points));
+         self.w(spu::MULTIPLIER, spu::multipliers(false, 1, 1));
+         // the waveform gain: the coarse gain, then main gains, main offsets, zoom gains, zoom offsets on all four lanes
+-        self.fpga.s105c = coarse_gain_word(w.code);
+-        self.w(start::COARSE_GAIN, self.fpga.s105c);
++        self.s.fpga.s105c = coarse_gain_word(w.code);
++        self.w(start::COARSE_GAIN, self.s.fpga.s105c);
+         for (regs, word) in [
+             (spu::MAIN_GAINS, w.gain_word),
+             (spu::MAIN_OFFSETS, w.offset_word),
+@@ -1366,27 +1382,27 @@ impl<I: Io> Seq<'_, I> {
+         // the mask unit, testing off: compression factor 1 off, the reset time, mask disabled, output selection clear
+         self.w(spu::MASK_COMPRESSION, MASK_COMPRESSION_FIXED | spu::MASK_COMPRESSION_OFF);
+         self.w(SCU_INTERVAL, (MASK_OFF_RESET_FS / CLOCK_CYCLE_FS) as u32);
+-        self.s4020 = (self.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
+-        self.w(spu::SCU_MASK, self.s4020);
+-        self.s611c &= !spu::MASK_OUTPUT_SELECT;
+-        self.w(spu::MASK_OUTPUT, self.s611c);
++        self.s.s4020 = (self.s.s4020 & !spu::SCU_MASK_ENABLE) | spu::SCU_MASK_OFF;
++        self.w(spu::SCU_MASK, self.s.s4020);
++        self.s.s611c &= !spu::MASK_OUTPUT_SELECT;
++        self.w(spu::MASK_OUTPUT, self.s.s611c);
+         // system: zoom off, AUTO, the fine-trigger enable in 0x4080 and 0x1154
+-        self.w4008(self.s4008 & !ZOOM);
++        self.w4008(self.s.s4008 & !ZOOM);
+         Ok(())
+     }
+ 
+     fn scu(&mut self, sweep: Sweep) {
+         self.auto(sweep);
+-        self.s4080 |= FINE_TRIGGER;
+-        self.w(PLAY_CONTROL, self.s4080);
+-        self.w1154(self.s1154 | spu::FINE_TRIGGER_ENABLE);
++        self.s.s4080 |= FINE_TRIGGER;
++        self.w(PLAY_CONTROL, self.s.s4080);
++        self.w1154(self.s.s1154 | spu::FINE_TRIGGER_ENABLE);
+     }
+ 
+     /// The stop operation: bits 31 and 0 cleared, bit 31 to `level`, bits 31 and 2 cleared; a write each.
+     fn stop_op(&mut self, level: bool) {
+-        self.w4004(self.fpga.s4004 & !(start::SCU_INIT | 1));
+-        self.w4004(self.fpga.s4004 | if level { start::SCU_INIT } else { 0 });
+-        self.w4004(self.fpga.s4004 & !(start::SCU_INIT | start::PLAY_LAST));
++        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | 1));
++        self.w4004(self.s.fpga.s4004 | if level { start::SCU_INIT } else { 0 });
++        self.w4004(self.s.fpga.s4004 & !(start::SCU_INIT | start::PLAY_LAST));
+     }
+ 
+     /// The full stop sequence.
+@@ -1401,16 +1417,16 @@ impl<I: Io> Seq<'_, I> {
+         self.io.sleep_us(1);
+         self.stop_op(true);
+         self.io.sleep_us(1);
+-        for v in [self.s4080 & !PLAYINFO_CLEAR, self.s4080 | PLAYINFO_CLEAR, self.s4080 & !PLAYINFO_CLEAR] {
+-            self.s4080 = v;
++        for v in [self.s.s4080 & !PLAYINFO_CLEAR, self.s.s4080 | PLAYINFO_CLEAR, self.s.s4080 & !PLAYINFO_CLEAR] {
++            self.s.s4080 = v;
+             self.w(PLAY_CONTROL, v);
+         }
+-        self.w1000(self.fpga.s1000 | start::RESET);
+-        self.w1000(self.fpga.s1000 & !start::RESET);
++        self.w1000(self.s.fpga.s1000 | start::RESET);
++        self.w1000(self.s.fpga.s1000 & !start::RESET);
+         self.io.sleep_us(1);
+-        self.w1000(self.fpga.s1000 & !start::TX_RESET);
+-        self.w1000(self.fpga.s1000 | start::TX_RESET);
+-        self.w1000(self.fpga.s1000 & !start::TX_RESET);
++        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
++        self.w1000(self.s.fpga.s1000 | start::TX_RESET);
++        self.w1000(self.s.fpga.s1000 & !start::TX_RESET);
+         self.io.sleep_us(1);
+         self.stop_op(false);
+         self.io.sleep_us(1);
+@@ -1419,28 +1435,28 @@ impl<I: Io> Seq<'_, I> {
+     /// The range programming of 0x400c and the frame indices, with `last` the final selection's bits set and `clear`
+     /// cleared.
+     fn range(&mut self, current: u32, base: u32, upper: u32, set: u32, clear: u32) {
+-        self.w400c((self.s400c | RANGE_WRITE | RANGE_SELECT) & !(RECORD_SEQUENCE | BIT26 | PLAYBACK));
++        self.w400c((self.s.s400c | RANGE_WRITE | RANGE_SELECT) & !(RECORD_SEQUENCE | BIT26 | PLAYBACK));
+         self.w(acq::scu::WINDOW[0], current);
+         self.w(acq::scu::WINDOW[1], base);
+         self.w(acq::scu::WINDOW[2], upper);
+-        self.w400c(self.s400c & !RANGE_WRITE);
+-        self.w400c((self.s400c | set) & !clear);
++        self.w400c(self.s.s400c & !RANGE_WRITE);
++        self.w400c((self.s.s400c | set) & !clear);
+     }
+ 
+     /// The dispatcher around a capture or a playback: Roll and Scan off (a write each), the operation, the mask, run.
+     fn dispatch(&mut self, op: impl FnOnce(&mut Self)) {
+-        self.w4008(self.s4008 & !ROLL);
+-        self.w4008(self.s4008 & !SCAN);
++        self.w4008(self.s.s4008 & !ROLL);
++        self.w4008(self.s.s4008 & !SCAN);
+         op(self);
+-        self.w4008((self.s4008 & !CHANNEL_MASK) | MASK);
+-        self.w4004(self.fpga.s4004 | 1);
++        self.w4008((self.s.s4008 & !CHANNEL_MASK) | MASK);
++        self.w4004(self.s.fpga.s4004 | 1);
+     }
+ 
+     /// A capture of `frames` from frame index `base` (run code 2 or 3: record sequence, timeout 0, interval 0), after
+     /// the status clear and the full stop.
+     fn capture(&mut self, base: u32, frames: u32) {
+-        self.w(acq::scu::STATUS, self.s4034 | STATUS_CLEAR);
+-        self.w(acq::scu::STATUS, self.s4034);
++        self.w(acq::scu::STATUS, self.s.s4034 | STATUS_CLEAR);
++        self.w(acq::scu::STATUS, self.s.s4034);
+         self.stop();
+         self.dispatch(|s| {
+             s.w(SCU_TIMEOUT, 0);
+@@ -1456,20 +1472,10 @@ impl<I: Io> Seq<'_, I> {
+     fn poll(&mut self, base: u32, frames: u32) -> Result<(u32, u64), String> {
+         let t0 = self.io.now_us();
+         loop {
+-            let gate = self.rd(PLAY_CONTROL) & GATE != 0;
+-            let current = self.rd(acq::scu::WINDOW[0]);
+-            let seen = self.rd(acq::scu::WINDOW[1]);
++            let g = self.gate_read();
+             let us = self.io.now_us().saturating_sub(t0);
+-            if gate && us <= TRIGGER_LIMIT_US {
+-                let upper = base.wrapping_add(frames - 1);
+-                if seen != base || current < base || current > upper {
+-                    return Err(format!(
+-                        "the readable-frame gate is set with indices outside the armed range (base {:#x}, current \
+-                         {:#x}; armed {:#x} to {:#x})",
+-                        seen, current, base, upper
+-                    ));
+-                }
+-                return Ok((current - base + 1, us));
++            if g.0 && us <= TRIGGER_LIMIT_US {
++                return Ok((self.readable(base, frames, g)?.unwrap_or(0), us));
+             }
+             if us > TRIGGER_LIMIT_US {
+                 return Err(format!(
+@@ -1482,6 +1488,32 @@ impl<I: Io> Seq<'_, I> {
+         }
+     }
+ 
++    /// The readable-frame gate (0x4080 bit 30), then the current and the base frame index.
++    fn gate_read(&mut self) -> (bool, u32, u32) {
++        let gate = self.rd(PLAY_CONTROL) & GATE != 0;
++        let current = self.rd(acq::scu::WINDOW[0]);
++        let seen = self.rd(acq::scu::WINDOW[1]);
++        (gate, current, seen)
++    }
++
++    /// The frames readable for the capture armed at `base` with `frames` from a look at the gate `(gate, current,
++    /// base read)`: None while the gate is clear; Err when the base read is not `base` or the current index lies outside
++    /// the armed range (a gate of another capture).
++    fn readable(&self, base: u32, frames: u32, (gate, current, seen): (bool, u32, u32)) -> Result<Option<u32>, String> {
++        if !gate {
++            return Ok(None);
++        }
++        let upper = base.wrapping_add(frames - 1);
++        if seen != base || current < base || current > upper {
++            return Err(format!(
++                "the readable-frame gate is set with indices outside the armed range (base {:#x}, current {:#x}; armed \
++                 {:#x} to {:#x})",
++                seen, current, base, upper
++            ));
++        }
++        Ok(Some(current - base + 1))
++    }
++
+     /// The full stop and the playback of frames `base` to `base + n - 1` (run code 4: bit 26 clear, bit 29 set), then
+     /// one read of the n frames.
+     fn read(&mut self, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
+@@ -1506,9 +1538,10 @@ pub struct Acquired {
+ 
+ /// The first acquisition after the ADC start, from the shadows and FPGA words the start left (`shadows`, `fpga`,
+ /// updated as it goes) and CH4's front-end shadows `afe` (`afe_init::shadows_after` of its efuse words): the driver
+-/// layer's tail, CH4's front end, the edge trigger, the scope configuration, one Single (one frame from frame 0), then
+-/// continuous Run until `run_frames` frames are read (each capture `View::run_frames` frames, the banks alternating at
+-/// the frame cap). The report so far and the frames, or Err with the reason after a failure.
++/// layer's tail, CH4's front end, the edge trigger, the scope configuration (`start`, with census 4), one Single (one
++/// frame from frame 0), then continuous Run until `run_frames` frames are read (each capture `View::run_frames`
++/// frames, the banks alternating at the frame cap), then the stop. The report so far and the frames, or Err with the
++/// reason after a failure.
+ pub fn run(
+     io: &mut impl Io,
+     cal: &Cal,
+@@ -1519,45 +1552,90 @@ pub fn run(
+     run_frames: usize,
+     overrides: &Overrides,
+ ) -> (Report, Result<Acquired, String>) {
+-    let mut seq = Seq {
+-        io,
+-        r: Report::default(),
+-        fpga: *fpga,
+-        s1004: 0,
+-        s1080: 0,
+-        s1084: 0,
+-        s1098: 0,
+-        s1154: 0,
+-        s1328: 0,
+-        s201c: 0,
+-        s2034: 0,
+-        s205c: 0,
+-        s2088: 0,
+-        s208c: 0,
+-        s2264: 0,
+-        s226c: 0,
+-        s4008: 0,
+-        s400c: 0,
+-        s4020: 0,
+-        s4034: 0,
+-        s4080: 0,
+-        s611c: 0,
+-        delay: 0,
+-    };
++    let mut seq = Seq { io, r: Report::default(), s: Scope { fpga: *fpga, ..Scope::default() } };
+     let res = acquire(&mut seq, cal, settings, shadows, afe, run_frames, overrides);
+-    *fpga = seq.fpga;
++    *fpga = seq.s.fpga;
+     (seq.r, res)
+ }
+ 
+-fn acquire<I: Io>(
++/// The first target configured and nothing armed: the driver layer's tail, CH4's front end, the edge trigger and the
++/// scope configuration, the same operations `run` makes before its Single (census 4 only with `census`). The report,
++/// and the shadows with the view to go on from (`Scope`), or Err with the reason after a failure. `fpga` follows the
++/// start's words as `run` updates them.
++pub fn start(
++    io: &mut impl Io,
++    cal: &Cal,
++    settings: &Settings,
++    shadows: &mut Shadows,
++    fpga: &mut Fpga,
++    afe: &[(u8, u16)],
++    overrides: &Overrides,
++    census: bool,
++) -> (Report, Result<(Scope, View), String>) {
++    let mut seq = Seq { io, r: Report::default(), s: Scope { fpga: *fpga, ..Scope::default() } };
++    let res = configure_first_target(&mut seq, cal, settings, shadows, afe, overrides, census);
++    *fpga = seq.s.fpga;
++    let s = seq.s;
++    (seq.r, res.map(|v| (s, v)))
++}
++
++impl Scope {
++    /// One operation of the sequence over `io` from these shadows, which it updates.
++    fn with<I: Io, T>(&mut self, io: &mut I, op: impl FnOnce(&mut Seq<I>) -> T) -> T {
++        let mut seq = Seq { io, r: Report::default(), s: *self };
++        let out = op(&mut seq);
++        *self = seq.s;
++        out
++    }
++
++    /// A capture of `frames` from frame index `base` (the status clear, the full stop, then the record sequence and
++    /// run), as each capture of `run`.
++    pub fn capture(&mut self, io: &mut impl Io, base: u32, frames: u32) {
++        self.with(io, |s| s.capture(base, frames))
++    }
++
++    /// One look at the readable-frame gate for the capture armed at `base` with `frames`: the frames readable (Some,
++    /// at most `frames`), None while the gate is clear, Err for a gate with indices outside the armed range (`poll`'s
++    /// check, without its wait or limit).
++    pub fn gate(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<Option<u32>, String> {
++        self.with(io, |s| {
++            let g = s.gate_read();
++            s.readable(base, frames, g)
++        })
++    }
++
++    /// The poll of `run`: the gate looked at every `POLL_WAIT_US` until frames are readable, Err after
++    /// `TRIGGER_LIMIT_US`.
++    pub fn poll(&mut self, io: &mut impl Io, base: u32, frames: u32) -> Result<(u32, u64), String> {
++        self.with(io, |s| s.poll(base, frames))
++    }
++
++    /// The full stop, the playback of frames `base` to `base + n - 1` and one read of them, as `run` reads.
++    pub fn read(&mut self, io: &mut impl Io, base: u32, n: u32, points: u32) -> Result<Vec<Frame>, String> {
++        self.with(io, |s| s.read(base, n, points))
++    }
++
++    /// The full stop sequence.
++    pub fn stop(&mut self, io: &mut impl Io) {
++        self.with(io, |s| s.stop())
++    }
++
++    /// The sweep: AUTO's enable (0x226c bit 0) and its interval and timeout, as the configuration writes them before
++    /// an arm.
++    pub fn sweep(&mut self, io: &mut impl Io, sweep: Sweep) {
++        self.with(io, |s| s.auto(sweep))
++    }
++}
++
++fn configure_first_target<I: Io>(
+     seq: &mut Seq<I>,
+     cal: &Cal,
+     settings: &Settings,
+     shadows: &mut Shadows,
+     afe: &[(u8, u16)],
+-    run_frames: usize,
+     overrides: &Overrides,
+-) -> Result<Acquired, String> {
++    census: bool,
++) -> Result<View, String> {
+     let v = view()?;
+     if settings.offset_nv.abs() > OFFSET_LIMIT_NV {
+         return Err(format!("the offset is beyond ±{} mV at 50 mV/div", OFFSET_LIMIT_NV / 1_000_000));
+@@ -1578,12 +1656,25 @@ fn acquire<I: Io>(
+     let ops = afe_ch4_with(&mut s, cal, dac, overrides)?;
+     seq.r.overrides = overrides.writes();
+     seq.r.afe_ch4 = [6u8, 7].into_iter().chain(0x20..=0x37).map(|r| (r, s[r as usize])).collect();
+-    check_before(&seq.fpga, &ops)?;
++    check_before(&seq.s.fpga, &ops)?;
+     seq.tail();
+     seq.front_end(&ops)?;
+     seq.trigger(levels.0, levels.1, settings.sweep);
+-    seq.configure(&v, &w, shadows, &cal.mode3)?;
++    seq.configure(&v, &w, shadows, &cal.mode3, census)?;
+     seq.scu(settings.sweep);
++    Ok(v)
++}
++
++fn acquire<I: Io>(
++    seq: &mut Seq<I>,
++    cal: &Cal,
++    settings: &Settings,
++    shadows: &mut Shadows,
++    afe: &[(u8, u16)],
++    run_frames: usize,
++    overrides: &Overrides,
++) -> Result<Acquired, String> {
++    let v = configure_first_target(seq, cal, settings, shadows, afe, overrides, true)?;
+     // Single: one frame from frame 0
+     seq.capture(0, 1);
+     let (n, us) = seq.poll(0, 1)?;
+@@ -2182,6 +2273,70 @@ mod tests {
+         assert!(report_lines(&r, true).join("\n").contains("gain word 0x00000500"));
+     }
+ 
++    // Break it catches: the configured first target not the operations `run` makes before its Single, a capture, poll,
++    // read or stop from the handed shadows that differs from `run`'s, census 4 made without being asked, the gate's
++    // look not the poll's three reads, a sweep change without its interval and timeout.
++    #[test]
++    fn the_first_target_goes_on_from_its_shadows() {
++        let mut whole = Board { gate_after: 2, frames: 3, ..Default::default() };
++        let (_, res, _) = go(&mut whole, 1);
++        res.unwrap();
++        let mut board = Board { gate_after: 2, frames: 3, ..Default::default() };
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++        let (r, res) =
++            start(&mut board, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, &Overrides::default(), true);
++        let (mut scope, v) = res.unwrap();
++        assert!(r.census.is_some() && r.captures.is_empty());
++        assert_eq!(scope.fpga, fpga);
++        scope.capture(&mut board, 0, 1);
++        let (n, _) = scope.poll(&mut board, 0, 1).unwrap();
++        assert_eq!(scope.read(&mut board, 0, n, v.points).unwrap().len(), 1);
++        scope.capture(&mut board, 0, v.run_frames);
++        let before = board.log.len();
++        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
++        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), None);
++        assert_eq!(scope.gate(&mut board, 0, v.run_frames).unwrap(), Some(3));
++        let looks: Vec<u32> = board.log[before..].iter().map(|x| x.1).collect();
++        assert_eq!(looks, [0x4080, 0x4010, 0x4014].repeat(3), "three reads a look, nothing written");
++        // the same reads as `run`'s poll makes, with its waits, for the comparison below
++        board.log.truncate(before);
++        board.polls = 0;
++        scope.poll(&mut board, 0, v.run_frames).unwrap();
++        assert_eq!(scope.read(&mut board, 0, 3, v.points).unwrap().len(), 3);
++        scope.stop(&mut board);
++        assert_eq!(board.log, whole.log, "the same bus events as the whole run");
++        // without census 4: the whole run's events less the census's bridge transfers
++        let mut quiet = Board { gate_after: 2, frames: 3, ..Default::default() };
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let (r, res) =
++            start(&mut quiet, &test_cal(), &settings(), &mut shadows, &mut fpga, &afe, &Overrides::default(), false);
++        let (mut s2, _) = res.unwrap();
++        assert!(r.census.is_none());
++        let configured = whole.log.iter().position(|x| x.0 == 'w' && x.1 == 0x4034).unwrap();
++        let i = quiet.log.iter().zip(&whole.log).position(|(a, b)| a != b).unwrap();
++        let d = configured - quiet.log.len();
++        assert_eq!(quiet.log[i..], whole.log[i + d..configured]);
++        let reads = whole.log[i..i + d].iter().filter(|x| x.0 == 'w' && x.1 == 0x3000).count();
++        let regs = crate::mho::bringup::census_regs().count();
++        assert_eq!(
++            reads,
++            2 * 2 * 2 * regs,
++            "the census's reads (two transfers a read, two reads a register), nothing else"
++        );
++        assert!(whole.log[i..i + d].iter().all(|x| (x.0 == 'w' && x.1 == 0x3000 && x.2 & 1 << 23 != 0)
++            || (x.0 == 'r' && x.1 == 0x3004)
++            || x.0 == 's'));
++        // a sweep change: AUTO's enable, then its interval and timeout
++        let at = quiet.log.len();
++        s2.sweep(&mut quiet, Sweep::Auto);
++        let w: Vec<(u32, u32)> = quiet.log[at..].iter().map(|x| (x.1, x.2)).collect();
++        assert_eq!(w, [(0x226c, 1), (0x2274, 0x1312d0), (0x2270, 0x2faf080)]);
++        assert_eq!(s2.s226c, 1);
++    }
++
+     // Break it catches: a sweep bit of 0x4020 (7 or 11, which no stock write sets), the SCU's own auto trigger, the
+     // zone trigger or the mask's stop written, or the save bits lost, with either sweep.
+     #[test]
+@@ -2208,6 +2363,48 @@ mod tests {
+         }
+     }
+ 
++    /// FNV-1a over a board's whole record: every bus event, front-end write, gear code and stream read.
++    fn digest(b: &Board) -> u64 {
++        let mut h = 0xcbf2_9ce4_8422_2325u64;
++        let mut eat = |x: u64| {
++            for byte in x.to_le_bytes() {
++                h = (h ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3);
++            }
++        };
++        for e in &b.log {
++            eat(e.0 as u64);
++            eat(e.1 as u64);
++            eat(e.2 as u64);
++        }
++        b.afe.iter().for_each(|a| eat((a.0 as u64) << 32 | (a.1 as u64) << 16 | a.2 as u64));
++        b.gears.iter().for_each(|g| eat((g.0 as u64) << 8 | g.1 as u64));
++        b.reads.iter().for_each(|&r| eat(r as u64));
++        h
++    }
++
++    // Break it catches: any change of the first acquisition's bus sequence, also one in an operation `run` and the
++    // `Scope` share (`the_first_target_goes_on_from_its_shadows` compares the two, this one pins both): the digests of
++    // two runs on the test board, pinned when the sequence was dumped and reviewed. A deliberate change of the sequence
++    // changes them in the same commit, with the dump's difference named in its message.
++    #[test]
++    fn the_bus_sequence_is_the_reviewed_one() {
++        let mut normal = Board { gate_after: 2, frames: 3, ..Default::default() };
++        go(&mut normal, 10).1.unwrap();
++        let mut auto = Board { gate_after: 1, frames: 9, ..Default::default() };
++        let mut shadows = Shadows { logical: [[0; 0x80]; start::UNITS], written: [[None; 0x80]; start::UNITS] };
++        let mut fpga = Fpga { select: start::SELECT_START | 0x1400_0000, adjust: 1, ..Default::default() };
++        let s = Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto };
++        let afe = afe_shadows(&[1, 2, 3, 4, 5, 6]);
++        run(&mut auto, &test_cal(), &s, &mut shadows, &mut fpga, &afe, 30, &Overrides::default()).1.unwrap();
++        assert_eq!(
++            (digest(&normal), digest(&auto)),
++            (0x2cef_31a8_63db_e0cb, 0x38d3_ebe7_5885_5843),
++            "{:#x} {:#x}",
++            digest(&normal),
++            digest(&auto)
++        );
++    }
++
+     // Break it catches: census 4 not right after the channel mode's last bridge write (before the acquisition words,
+     // the arm), a register read once, a read of the OTP group, a write to an ADC in it, a read not valid let through.
+     #[test]

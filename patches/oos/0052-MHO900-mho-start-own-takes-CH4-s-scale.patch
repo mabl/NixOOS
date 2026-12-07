@@ -1,0 +1,656 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 13:02:10 +0100
+Subject: [PATCH] MHO900: mho-start --own takes CH4's scale
+
+The own start configures CH4 at 50 mV/div only; a known signal of
+another amplitude needs another scale from the start, and the screen
+that goes on from it needs the start's scale in the hand-over.
+
+mho-start --own takes --scale-mv MV, CH4's scale at its input in whole
+mV/div, a key of the 1 MOhm grid (1 to 10000), 50 when not given, once.
+Before the lock (and with --check) it checks the scale and the offset
+and level against the scale's limits, the offset within the data sheet's
+range of the scale (nominal_offset_limit_nv); after reading the
+calibration the scale's record (Book::cal: its key, selectors, pairing,
+gain, coefficient, DAC codes at the limit) and the offset within the
+stock limit of the record's input gain. The first target's words are
+first_frame::start's at that record, the gear code of its input gain is
+handed over, and the RESULT line names the scale: RESULT: acquiring CH4
+at 1 MOhm, DC, <scale> mV/div, 200 us/div, 10k points, edge trigger on
+CH4 (own start <serial>); handover::serial_of takes the line only
+exactly so, at a scale of the grid, and the hand-over is taken only when
+the line names its scale. --scale-mv without a value is refused like
+every valued option.
+
+oos-mho-live passes --scale-mv as it passes --offset-mv and --level-mv
+(by hand and from /oos/mho-start-settings at boot: whole millivolts, a
+positive scale without a leading zero, each option once, anything else
+refused with nothing switched on), and takes the RESULT line only at the
+scale it asked for (50 when not given). bringup's first-frame step reads
+its calibration for the first target as before.
+
+Tests: the scale's parse and refusals (0, beyond 10 V, a fraction, a
+negative or overflowing value, twice), the offset limits at both sides
+of 65/66 mV/div, the level at another scale, the data sheet's ranges at
+their ends; the RESULT line at a fine and a large scale and off the
+grid, a hand-over whose RESULT line names another scale; oos-mho-live's
+option and file with the scale, its refusals, a RESULT line of another
+scale not taken.
+
+Behaviour: mho-start --own and oos-mho-live take --scale-mv; without it
+they start at 50 mV/div as before. oos-ui still takes only a start at
+the first target's vertical setting (a start at another scale leaves it
+with its reason). The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-own-start-scale.md |  5 ++
+ docs/mho.md                        | 24 ++++++----
+ fpgad/src/mho/bringup.rs           | 22 +++++----
+ fpgad/src/mho/mod.rs               |  7 ++-
+ fpgad/src/mho/own.rs               | 77 +++++++++++++++++++++++-------
+ hal/src/mho/acq.rs                 |  7 ++-
+ hal/src/mho/handover.rs            | 38 ++++++++++-----
+ rootfs/board/mho/bin/oos-mho-live  | 41 ++++++++++------
+ tools/tests/test_mho_board.py      | 31 +++++++++---
+ 9 files changed, 177 insertions(+), 75 deletions(-)
+ create mode 100644 changelog.d/mho-own-start-scale.md
+
+diff --git a/changelog.d/mho-own-start-scale.md b/changelog.d/mho-own-start-scale.md
+new file mode 100644
+index 00000000..030d31b6
+--- /dev/null
++++ b/changelog.d/mho-own-start-scale.md
+@@ -0,0 +1,5 @@
++Added:
++
++- MHO900: OOS's own start of the acquisition board takes CH4's scale, `oos-mho-live --scale-mv MV` (a scale of the
++  1 MOhm grid, 1 mV/div to 10 V/div) and in `/oos/mho-start-settings`, with the offset within that scale's range
++  ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index d58f6fac..534819eb 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -327,17 +327,21 @@ not yet verified on hardware. `oos-mho-live` without arguments runs OOS's own st
+ `oos-fpgad mho-start --own --yes`, which needs no recording of the stock system: the steps of `bringup --until
+ first-frame` ("Bring-up, step 1"), from the straps' hardware code (3 only), OOS's clock table compared with the unit's
+ and the unit's calibration files, with a check after PCIe that the FPGA's thermal zone (`fpga-thermal`) is there with a
+-reading, enabled and below its hot trip (the fan follows it), then the first target: CH4 at 1 MOhm, DC, 50 mV/div,
+-200 us/div, 10k points, an edge trigger on CH4, rising, the sweep AUTO, and one frame as a self-test (AUTO triggers
+-without a signal). CH4's offset and the trigger level are 0 V, or `oos-mho-live --offset-mv MV --level-mv MV` (whole mV
+-at CH4's input, passed to `mho-start --own`) for a known signal; at boot they come from `/oos/mho-start-settings` when
+-the owner put the same options there (a regular file, one line of at most 256 bytes). `mho-start` refuses, before it
+-takes the board's lock, an option given twice, an offset beyond ±1 V (the stock limit at 50 mV/div) or a level more
+-than 4.5 divisions from the screen's centre (`-4.5 x scale - offset` to `4.5 x scale - offset`, the MHO900
+-Programming Guide's range); `oos-mho-live` refuses a file or argument that holds anything but the two options with
+-whole millivolts, and runs `mho-start --own --check` with them before it takes the board from a screen acquiring on
++reading, enabled and below its hot trip (the fan follows it), then the first target: CH4 at 1 MOhm, DC, 50 mV/div
++(or the scale `--scale-mv` gives), 200 us/div, 10k points, an edge trigger on CH4, rising, the sweep AUTO, and one
++frame as a self-test (AUTO triggers without a signal). CH4's offset and the trigger level are 0 V, or `oos-mho-live
++--scale-mv MV --offset-mv MV --level-mv MV` (the scale in whole mV/div, a scale of the 1 MOhm grid from 1 to 10000; the
++offset and level in whole mV at CH4's input; passed to `mho-start --own`) for a known signal; at boot they come from
++`/oos/mho-start-settings` when the owner put the same options there (a regular file, one line of at most 256 bytes).
++`mho-start` refuses, before it takes the board's lock, an option given twice, a scale off the grid, an offset beyond
++the data sheet's range of the scale (±1 V up to 65 mV/div, ±10 V up to 274 mV/div, ±20 V up to 2.79 V/div, ±100 V
++above) or a level more than 4.5 divisions from the screen's centre (`-4.5 x scale - offset` to `4.5 x scale - offset`,
++the MHO900 Programming Guide's range), and after it read the calibration an offset beyond the stock limit of the
++scale's record (by its input gain: the same ranges on the stock records); `oos-mho-live` refuses a file or argument
++that holds anything but the three options with whole millivolts (the scale's positive), and runs `mho-start --own
++--check` with them before it takes the board from a screen acquiring on
+ it, which a refusal leaves acquiring. It then hands the board's state over in RAM (`/run/oos-mho/start.state`, root's alone: it
+-holds unit data) and prints `RESULT: acquiring CH4 ... (own start <serial>)`; `oos-mho-live` restarts oos-ui with
++holds unit data) and prints `RESULT: acquiring CH4 at 1 MOhm, DC, <scale> mV/div, ... (own start <serial>)`; `oos-mho-live` restarts oos-ui with
+ `--hw`, whose thread (`ui/src/board/mho/own.rs`) takes the state once, in the same boot and only from that start, and
+ acquires at the first target with the stock capture cycle. RUN, STOP, the sweep (AUTO, NORMAL, SINGLE), CH4's offset
+ and the trigger level follow the screen, which starts from the start's offset and level; the offset and level go to
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 99c1f744..384232b7 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -857,13 +857,14 @@ fn first_frame_settings(args: &[String], acquires: bool) -> Result<Option<(ff::S
+         Some(_) => return Err("--frames takes 1 to 100".into()),
+     };
+     let sweep = if args.iter().any(|a| a == "--auto-sweep") { ff::Sweep::Auto } else { ff::Sweep::Normal };
+-    Ok(Some((offset_level(args, sweep)?, frames)))
++    Ok(Some((offset_level(args, sweep, ff::FIRST)?, frames)))
+ }
+ 
+ /// CH4's offset and the trigger level from `--offset-mv` and `--level-mv` (whole mV at CH4's input, 0 when not given,
+-/// each at most once), with the sweep `sweep`; Err for a value that is not whole millivolts, an option given twice or
+-/// a setting outside the first target's limits (`first_frame::check_settings`).
+-pub(super) fn offset_level(args: &[String], sweep: ff::Sweep) -> Result<ff::Settings, String> {
++/// each at most once), with the sweep `sweep` and CH4's vertical setting `vertical`; Err for a value that is not whole
++/// millivolts, an option given twice or a setting outside its limits (`first_frame::check_settings` with the data
++/// sheet's offset range of the scale, `nominal_offset_limit_nv`: the record's own limit is checked when it is read).
++pub(super) fn offset_level(args: &[String], sweep: ff::Sweep, vertical: ff::Vertical) -> Result<ff::Settings, String> {
+     let nv = |k: &str| -> Result<i64, String> {
+         if args.iter().filter(|a| *a == k).count() > 1 {
+             return Err(format!("{} given twice", k));
+@@ -872,7 +873,7 @@ pub(super) fn offset_level(args: &[String], sweep: ff::Sweep) -> Result<ff::Sett
+             v.parse::<i64>().map(|mv| mv.saturating_mul(1_000_000)).map_err(|_| format!("{} takes whole millivolts", k))
+         })
+     };
+-    let s = ff::Settings { offset_nv: nv("--offset-mv")?, level_nv: nv("--level-mv")?, sweep, vertical: ff::FIRST };
++    let s = ff::Settings { offset_nv: nv("--offset-mv")?, level_nv: nv("--level-mv")?, sweep, vertical };
+     ff::check_settings(&s, ff::nominal_offset_limit_nv(s.vertical.scale_nv))?;
+     Ok(s)
+ }
+@@ -933,13 +934,15 @@ fn save_frames(base: &str, single: &[ff::Frame], run: &[ff::Frame]) -> Result<St
+ /// where it passes its checks, for the model given (`--model`) or the unit's from vendor.bin (refused when only
+ /// assumed): the inputs and where they came from. Err names each file and why it failed, never a value.
+ pub(super) fn first_frame_inputs(model: Option<&str>, dirs: &[&str]) -> Result<(ff::Cal, String), String> {
+-    first_frame_files(model, dirs).map(|(c, what, _, _)| (c, what))
++    first_frame_files(model, dirs, &ff::FIRST).map(|(c, what, _, _)| (c, what))
+ }
+ 
+-/// `first_frame_inputs` with the model's name and the files read beside what it says.
++/// `first_frame_inputs` for CH4's vertical setting `vertical`, with the model's name and the files read beside what it
++/// says.
+ pub(super) fn first_frame_files(
+     model: Option<&str>,
+     dirs: &[&str],
++    vertical: &ff::Vertical,
+ ) -> Result<(ff::Cal, String, String, Vec<String>), String> {
+     let (name, mhz) = match model {
+         Some(m) => oos_hal::mho::target::MODEL_TABLE
+@@ -980,11 +983,12 @@ pub(super) fn first_frame_files(
+     let z = load("cal_afe_zero.hex")?;
+     let b = load("cal_afe_bandwidth.hex")?;
+     let a = load("cal_adc.hex")?;
+-    let c = ff::cal(&v, &l, &z, &b, &a, selector, &ff::FIRST)?;
++    let c = ff::cal(&v, &l, &z, &b, &a, selector, vertical)?;
+     let what = format!(
+-        "model {}, {} (CH4 50 mV/div: bank {} record {})",
++        "model {}, {} (CH4 {} mV/div: bank {} record {})",
+         name,
+         from.join(", "),
++        vertical.scale_nv as f64 / 1e6,
+         c.selection.bank,
+         c.selection.slot
+     );
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 3b2017ec..7e0eb00d 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -116,10 +116,11 @@ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+ }
+ 
+ /// The options of the commands here that take a value.
+-const VALUED: [&str; 17] = [
++const VALUED: [&str; 18] = [
+     "--hw-code",
+     "--repeat",
+     "--line-check-seconds",
++    "--scale-mv",
+     "--offset-mv",
+     "--level-mv",
+     "--frames",
+@@ -157,7 +158,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+         "help" | "--help" | "-h" => {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+-                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--offset-mv MV] [--level-mv MV] [--check] [--yes]` OOS's own start of the board for the screen \
++                 [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--scale-mv MV] [--offset-mv MV] [--level-mv MV] [--check] [--yes]` OOS's own start of the board for the screen \
+                  (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
+                  first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+@@ -204,5 +205,7 @@ mod tests {
+         assert_eq!(super::missing_value(&a(&["--compare", "--yes"])), Some("--compare"));
+         assert_eq!(super::missing_value(&a(&["--hw-code", "3", "--clock-table", "f", "--yes"])), None);
+         assert_eq!(super::missing_value(&a(&["--values"])), None);
++        assert_eq!(super::missing_value(&a(&["--own", "--check", "--scale-mv"])), Some("--scale-mv"));
++        assert_eq!(super::missing_value(&a(&["--own", "--scale-mv", "--offset-mv", "5"])), Some("--scale-mv"));
+     }
+ }
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+index 441ef151..bf248e2c 100644
+--- a/fpgad/src/mho/own.rs
++++ b/fpgad/src/mho/own.rs
+@@ -4,8 +4,10 @@
+ //! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board, without a recording of the stock
+ //! system (docs/mho.md, "Acquisition at boot"). `oos-mho-live` runs it at boot in an image that starts acquisition,
+ //! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, without census 4 and with one frame,
+-//! at CH4's offset `--offset-mv` and the trigger level `--level-mv` (whole mV at CH4's input, default 0, within the
+-//! first target's limits: `first_frame::check_settings`): the supplies, the clock (OOS's table, compared with the
++//! at CH4's scale `--scale-mv` (whole mV/div at CH4's input, a key of the 1 MOhm grid, 1 to 10000, default 50: the
++//! first target's), CH4's offset `--offset-mv` and the trigger level `--level-mv` (whole mV at CH4's input, default 0,
++//! within the scale's limits: `first_frame::check_settings`, the offset within the data sheet's range of the scale
++//! and then within the stock limit of its record's input gain): the supplies, the clock (OOS's table, compared with the
+ //! unit's first), the FPGA, PCIe, then a
+ //! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads of
+ //! both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is a
+@@ -14,7 +16,7 @@
+ //! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
+ //! that names it, from which `oos-mho-live` restarts the screen on the board.
+ //!
+-//! It checks the offset and level first (`--check` does only that, with no lock and nothing touched: `oos-mho-live`
++//! It checks the scale, offset and level first (`--check` does only that, with no lock and nothing touched: `oos-mho-live`
+ //! runs it before it takes the board from the screen), then takes the board's lock, before any line is requested.
+ //! Before anything is switched on it checks: the hardware code (the straps; 3 only, the one code OOS's start covers),
+ //! the calibration files, the clock table; then, with `--yes`, it deletes an earlier start's hand-over. A refusal there switches nothing on. The FPGA's zone must be
+@@ -26,8 +28,8 @@
+ //! that died without a RESULT line. Its report is quiet (`bringup::QUIET`): `oos-mho-live` keeps it in /oos, where a
+ //! report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
+ //! or efuse word; the margin report's narrowest runs and warnings are its only training results. Ran on an MHO984
+-//! (hardware code 3) once at boot with the offset and level 0; the options, `--check` and the failure paths have not
+-//! run on hardware.
++//! (hardware code 3) at boot with the offset and level 0, by hand with `--offset-mv` and `--level-mv`, and `--check`
++//! refused a level beyond its limit; `--scale-mv` and the failure paths have not run on hardware.
+ 
+ use super::bringup as bu;
+ use oos_hal::dho::bus::Bus;
+@@ -40,11 +42,24 @@ use std::time::{Duration, Instant};
+ const ZONE_LIMIT_MS: u64 = 5000;
+ const ZONE_POLL_MS: u64 = 100;
+ 
+-/// The first target's setting from `--offset-mv` and `--level-mv` (`bringup::offset_level`: CH4's offset and the
+-/// trigger level at its input, whole mV, 0 when not given, each once, within the first target's limits), the sweep AUTO
+-/// (the self-test needs no signal).
++/// The start's setting from `--scale-mv` (CH4's scale at its input, whole mV/div, once, a key of the 1 MOhm grid; 50
++/// when not given), DC, full bandwidth, `--offset-mv` and `--level-mv` (`bringup::offset_level`: CH4's offset and the
++/// trigger level at its input, whole mV, 0 when not given, each once, within the scale's limits), the sweep AUTO (the
++/// self-test needs no signal).
+ fn settings(args: &[String]) -> Result<ff::Settings, String> {
+-    bu::offset_level(args, ff::Sweep::Auto)
++    if args.iter().filter(|a| *a == "--scale-mv").count() > 1 {
++        return Err("--scale-mv given twice".into());
++    }
++    let scale_nv = match super::opt(args, "--scale-mv") {
++        None => ff::SCALE_NV,
++        Some(v) => v
++            .parse::<i64>()
++            .ok()
++            .and_then(|mv| mv.checked_mul(1_000_000))
++            .filter(|&nv| ff::on_grid(nv))
++            .ok_or("--scale-mv takes whole millivolts per division of the 1 MOhm grid, 1 to 10000")?,
++    };
++    bu::offset_level(args, ff::Sweep::Auto, ff::Vertical { scale_nv, ..ff::FIRST })
+ }
+ 
+ /// What the start needs, read and checked before anything is switched on.
+@@ -65,8 +80,8 @@ struct Inputs {
+ pub(super) fn run(args: &[String]) -> i32 {
+     bu::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+     println!(
+-        "mho-start --own: OOS's own start of the acquisition board, without a recording: CH4 at 1 MOhm, DC, 50 mV/div, \
+-         200 us/div, 10k points, edge trigger on CH4, sweep AUTO"
++        "mho-start --own: OOS's own start of the acquisition board, without a recording: CH4 at 1 MOhm, DC, 200 us/div, \
++         10k points, edge trigger on CH4, sweep AUTO"
+     );
+     let settings = match settings(args) {
+         Ok(s) => s,
+@@ -76,12 +91,16 @@ pub(super) fn run(args: &[String]) -> i32 {
+         }
+     };
+     println!(
+-        "mho-start: CH4's offset {} mV, the trigger level {} mV",
++        "mho-start: CH4 at {} mV/div, its offset {} mV, the trigger level {} mV",
++        settings.vertical.scale_nv / 1_000_000,
+         settings.offset_nv / 1_000_000,
+         settings.level_nv / 1_000_000
+     );
+     if args.iter().any(|a| a == "--check") {
+-        println!("mho-start --own --check: within the first target's limits; nothing taken or touched");
++        println!(
++            "mho-start --own --check: within the scale's limits (the offset within the data sheet's range; the record's \
++             own limit is checked when the calibration is read); nothing taken or touched"
++        );
+         return 0;
+     }
+     // the board's lock before the first line is requested (the straps), held for the run
+@@ -112,7 +131,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+     let mut configured: Option<(ff::Scope, bu::FirstIo)> = None;
+     match start(&inputs, &mut powered, &mut configured) {
+         Ok(()) => {
+-            println!("{}", handover::result_line(inputs.serial));
++            println!("{}", handover::result_line(inputs.serial, inputs.settings.vertical.scale_nv));
+             0
+         }
+         Err((step, e)) => {
+@@ -186,8 +205,9 @@ fn inputs(args: &[String], settings: ff::Settings) -> Result<Inputs, String> {
+         return Err(format!("no clock table or FPGA image for hardware code {}", code));
+     };
+     let dirs = [calfiles::DATA_DIR, calfiles::DEFAULT_DIR];
+-    let (cal, from, model, mut files) = bu::first_frame_files(super::opt(args, "--model"), &dirs)?;
+-    println!("mho-start: the first target's calibration: {}", from);
++    let (cal, from, model, mut files) = bu::first_frame_files(super::opt(args, "--model"), &dirs, &settings.vertical)?;
++    ff::check_settings(&settings, cal.offset_limit_nv())?;
++    println!("mho-start: the start's calibration: {}", from);
+     let (mode0, adc_from) = bu::cal_adc(&dirs)?;
+     println!("mho-start: {}: passed, its mode-0 fields within their setters' ranges", adc_from);
+     let (words, source) = bu::clock_source(code, super::opt(args, "--clock-table"), table)?;
+@@ -298,7 +318,7 @@ fn start(
+         scope: *scope,
+         adc: shadows,
+         afe: afe_words(&chips, &report.afe_ch4),
+-        gear: [None, None, None, Some(ff::GEAR_HIZ[1])],
++        gear: [None, None, None, Some(ff::GEAR_HIZ[i.cal.input() + 1])],
+         taken: None,
+     };
+     handover::write(Path::new(handover::STATE), &state).map_err(e)?;
+@@ -402,9 +422,32 @@ mod tests {
+             (a(&["--level-mv", "226"]), "outside -225 to 225 mV"),
+             (a(&["--offset-mv", "-150", "--level-mv", "-76"]), "outside -75 to 375 mV"),
+             (a(&["--level-mv", "0", "--level-mv", "350"]), "--level-mv given twice"),
++            (a(&["--scale-mv", "0"]), "--scale-mv takes whole millivolts per division"),
++            (a(&["--scale-mv", "20000"]), "--scale-mv takes whole millivolts per division"),
++            (a(&["--scale-mv", "0.5"]), "--scale-mv takes whole millivolts per division"),
++            (a(&["--scale-mv", "-50"]), "--scale-mv takes whole millivolts per division"),
++            (a(&["--scale-mv", "99999999999999"]), "--scale-mv takes whole millivolts per division"),
++            (a(&["--scale-mv", "50", "--scale-mv", "100"]), "--scale-mv given twice"),
++            (a(&["--scale-mv", "65", "--offset-mv", "1001"]), "beyond ±1000 mV at 65 mV/div"),
++            (a(&["--scale-mv", "66", "--offset-mv", "10001"]), "beyond ±10000 mV at 66 mV/div"),
++            (a(&["--scale-mv", "100", "--level-mv", "451"]), "outside -450 to 450 mV"),
+         ] {
+             assert!(settings(&bad).unwrap_err().contains(why), "{:?}", bad);
+         }
++        // the scale's limits: the data sheet's offset ranges, the level within 4.5 divisions of the scale
++        let s = settings(&a(&["--scale-mv", "100", "--offset-mv", "-2000", "--level-mv", "2450"])).unwrap();
++        assert_eq!((s.vertical.scale_nv, s.offset_nv, s.level_nv), (100_000_000, -2_000_000_000, 2_450_000_000));
++        assert_eq!((s.vertical.coupling, s.vertical.band), (ff::Coupling::Dc, ff::Band::Full));
++        for (mv, offset, level) in [
++            ("1", "1000", "-1000"),
++            ("270", "10000", "-10000"),
++            ("275", "20000", "-20000"),
++            ("2750", "20000", "-20000"),
++            ("10000", "-100000", "100000"),
++        ] {
++            let args = a(&["--scale-mv", mv, "--offset-mv", offset, "--level-mv", level]);
++            assert!(settings(&args).is_ok(), "{} mV/div", mv);
++        }
+     }
+ 
+     // Break it catches: a front end's words taken from another chip, CH4's set-up words instead of the application's,
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 4cab48c1..7c1dc5b9 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -318,11 +318,14 @@ mod tests {
+             Some("the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)")
+         );
+         assert_eq!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n"), None);
+-        assert_eq!(start_failure(&format!("{}\n{}\n", failed, super::super::handover::result_line(7))), None);
++        assert_eq!(
++            start_failure(&format!("{}\n{}\n", failed, super::super::handover::result_line(7, 50_000_000))),
++            None
++        );
+         let stopped = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal";
+         assert_eq!(start_failure(stopped).as_deref(), Some(&stopped[8..]));
+         let ui = "RESULT: the screen's acquisition stopped: the read returned 2 bytes";
+-        assert!(start_failure(&format!("{}\n{}", super::super::handover::result_line(7), ui)).is_some());
++        assert!(start_failure(&format!("{}\n{}", super::super::handover::result_line(7, 50_000_000), ui)).is_some());
+         assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
+         assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
+         assert_eq!(start_failure("no result\n"), None);
+diff --git a/hal/src/mho/handover.rs b/hal/src/mho/handover.rs
+index a21bb63d..34dda600 100644
+--- a/hal/src/mho/handover.rs
++++ b/hal/src/mho/handover.rs
+@@ -61,21 +61,25 @@ pub struct State {
+     pub taken: Option<u32>,
+ }
+ 
+-/// The RESULT line of a start that handed over the state with serial `serial`.
+-pub fn result_line(serial: u64) -> String {
++/// The RESULT line of a start that handed over the state with serial `serial`, CH4 at `scale_nv` (its whole mV/div;
++/// a scale of the grid that is no whole number of mV/div in decimal mV).
++pub fn result_line(serial: u64, scale_nv: i64) -> String {
+     format!(
+-        "RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start {:016x})",
++        "RESULT: acquiring CH4 at 1 MOhm, DC, {} mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start {:016x})",
++        scale_nv as f64 / 1e6,
+         serial
+     )
+ }
+ 
+ /// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line` of
+-/// it; None for any other line.
++/// it at a scale of the grid; None for any other line.
+ pub fn serial_of(line: &str) -> Option<u64> {
+     let line = line.trim();
+     let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
+     let n = hex(s, 16)?;
+-    (line == result_line(n)).then_some(n)
++    let mv = line.strip_prefix("RESULT: acquiring CH4 at 1 MOhm, DC, ")?.split_once(" mV/div")?.0;
++    let nv = (mv.parse::<f64>().ok()? * 1e6).round() as i64;
++    (super::first_frame::on_grid(nv) && line == result_line(n, nv)).then_some(n)
+ }
+ 
+ /// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
+@@ -417,14 +421,17 @@ pub fn remove(path: &Path) -> Result<(), String> {
+ }
+ 
+ /// Whether the state `s` may be taken in the boot `boot` after the start whose RESULT text (`acq::START_RESULT`) is
+-/// `result`: the same boot, the serial of the last RESULT line, not taken before.
++/// `result`: the same boot, the serial and the scale of the last RESULT line, not taken before.
+ pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
+     if s.boot != boot {
+         return Err("the hand-over is of another boot".into());
+     }
+     let last = result.lines().rev().find(|l| l.trim().starts_with("RESULT:"));
+     match last.and_then(serial_of) {
+-        Some(n) if n == s.serial => {}
++        Some(n) if n == s.serial && last.map(str::trim) == Some(&result_line(n, s.settings.vertical.scale_nv)) => {}
++        Some(n) if n == s.serial => {
++            return Err("the last start's RESULT line names another scale than the hand-over".into())
++        }
+         Some(_) => return Err("the hand-over is not of the last start".into()),
+         None => return Err("the last start handed nothing over (its RESULT line)".into()),
+     }
+@@ -511,12 +518,15 @@ mod tests {
+         assert_eq!(parse(&text(&a)).unwrap(), a, "another scale, coupling and bandwidth");
+         assert!(text(&a).contains("settings -150000000 0 auto 100000000 gnd 20mhz\n"));
+         assert!(text(&a).contains(" 1\nfpga "), "the input gain last on the offset-dac line");
+-        assert_eq!(serial_of(&result_line(s.serial)), Some(s.serial));
++        assert_eq!(serial_of(&result_line(s.serial, 50_000_000)), Some(s.serial));
++        assert_eq!(serial_of(&result_line(s.serial, 1_020_000)), Some(s.serial), "a fine scale");
++        assert!(result_line(1, 10_000_000_000).contains("DC, 10000 mV/div, 200 us/div"));
++        assert_eq!(serial_of(&result_line(s.serial, 50_000_001)), None, "off the grid");
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 12)"), None);
+         assert_eq!(serial_of("RESULT: acquiring CH4 (own start 0123456789abcdef)"), None, "not the whole line");
+-        assert_eq!(serial_of(&result_line(5).replace("0000000000000005", "+000000000000005")), None);
++        assert_eq!(serial_of(&result_line(5, 50_000_000).replace("0000000000000005", "+000000000000005")), None);
+         assert_eq!(serial_of("RESULT: IT MEASURES: the probe compensation signal on CH4"), None);
+-        assert!(result_line(1).contains("own start 0000000000000001"));
++        assert!(result_line(1, 50_000_000).contains("own start 0000000000000001"));
+     }
+ 
+     // Break it catches: a malformed file taken (each form below), a word of the file in a message.
+@@ -596,11 +606,13 @@ mod tests {
+         write(&path, &s).unwrap();
+         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+         assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+-        let result = format!("RESULT: refused before\n{}\n", result_line(s.serial));
++        let result = format!("RESULT: refused before\n{}\n", result_line(s.serial, 50_000_000));
+         let other = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+         assert!(take(&path, other, &result, 9).unwrap_err().contains("another boot"));
+-        assert!(take(&path, BOOT, &result_line(5), 9).unwrap_err().contains("not of the last start"));
+-        let failed = format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial));
++        assert!(take(&path, BOOT, &result_line(5, 50_000_000), 9).unwrap_err().contains("not of the last start"));
++        let other_scale = format!("{}\n", result_line(s.serial, 100_000_000));
++        assert!(take(&path, BOOT, &other_scale, 9).unwrap_err().contains("names another scale"));
++        let failed = format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial, 50_000_000));
+         assert!(take(&path, BOOT, &failed, 9).unwrap_err().contains("handed nothing over"));
+         assert_eq!(take(&path, BOOT, &result, 9).unwrap(), s);
+         assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).unwrap().taken, Some(9));
+diff --git a/rootfs/board/mho/bin/oos-mho-live b/rootfs/board/mho/bin/oos-mho-live
+index b9d0cfd0..7ce85727 100755
+--- a/rootfs/board/mho/bin/oos-mho-live
++++ b/rootfs/board/mho/bin/oos-mho-live
+@@ -11,13 +11,14 @@
+ #                                  board over (its exact RESULT: acquiring ... line); a start that ended without a
+ #                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`, whose
+ #                                  failure (exit not 0: a supply did not switch off) the result names
+-#   oos-mho-live --offset-mv MV --level-mv MV
+-#                                  the own start with CH4's offset and the trigger level at its input (whole mV, each
++#   oos-mho-live --scale-mv MV --offset-mv MV --level-mv MV
++#                                  the own start with CH4's scale (whole mV/div at its input, a scale of the 1 MOhm
++#                                  grid; 50 when not given), offset and the trigger level at its input (whole mV, each
+ #                                  0 when not given), for a known signal on CH4; `mho-start --own --check` judges them
+-#                                  against the first target's limits first, before a screen on the board is let go
++#                                  against the scale's limits first, before a screen on the board is let go
+ #   oos-mho-live --boot            the same at boot (oos-board early): only when `oos-board live-at-boot` still says so,
+ #                                  and only after rcS wrote oos-ui's arguments (at most 60 s), so that it cannot write
+-#                                  them back to the demo's after this start; with the offset and level from the
++#                                  them back to the demo's after this start; with the scale, offset and level from the
+ #                                  owner's /oos/mho-start-settings when it is there: a regular file of one line of at
+ #                                  most 256 bytes with the options as above; anything else there is refused with
+ #                                  nothing switched on
+@@ -46,7 +47,10 @@ board=${OOS_BOARD_BIN:-/bin/oos-board}
+ REPORT=$data/mho-start.txt
+ FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
+ RUN=$tmp/oos-mho-start.run
+-OWN_RESULT='^RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 \(own start [0-9a-f]{16}\)$'
++# the own start's RESULT line at the scale it was asked for (own_result SCALE)
++own_result() {
++	printf '^RESULT: acquiring CH4 at 1 MOhm, DC, %s mV/div, 200 us/div, 10k points, edge trigger on CH4 \\(own start [0-9a-f]{16}\\)$' "$1"
++}
+ 
+ # oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
+ ui_with() {
+@@ -62,16 +66,20 @@ result() {
+ 	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
+ }
+ 
+-# own_options WORD...: the own start's options from WORD... (--offset-mv MV, --level-mv MV, each once, MV whole
+-# millivolts) into $own; 1 with the reason in $bad for anything else (a fixed text: no word of the input in it)
++# own_options WORD...: the own start's options from WORD... (--scale-mv MV, --offset-mv MV, --level-mv MV, each once,
++# MV whole millivolts, the scale's positive) into $own; 1 with the reason in $bad for anything else (a fixed text: no
++# word of the input in it)
+ own_options() {
+ 	own=
+ 	while [ $# -gt 0 ]; do
+ 		case "$1" in
+-		--offset-mv | --level-mv) ;;
+-		*) bad="a word that is not --offset-mv MV or --level-mv MV"; return 1;;
++		--scale-mv | --offset-mv | --level-mv) ;;
++		*) bad="a word that is not --scale-mv MV, --offset-mv MV or --level-mv MV"; return 1;;
+ 		esac
+ 		case " $own " in *" $1 "*) bad="$1 given twice"; return 1;; esac
++		case "$1 ${2:-}" in
++		"--scale-mv " | --scale-mv\ *[!0-9]* | "--scale-mv 0"*) bad="$1 takes whole millivolts per division"; return 1;;
++		esac
+ 		case "${2:-}" in
+ 		'' | - | *[!0-9-]* | ?*-*) bad="$1 takes whole millivolts"; return 1;;
+ 		esac
+@@ -101,12 +109,12 @@ off)
+ 	set -- mho-start --snapshot "$SNAP" --yes
+ 	ok='^RESULT: IT MEASURES|^RESULT: a frame was read'
+ 	hw='--hw';;
+---boot | '' | --offset-mv | --level-mv)
++--boot | '' | --scale-mv | --offset-mv | --level-mv)
+ 	if [ "${1:-}" = --boot ]; then
+ 		boot=1
+ 		"$board" live-at-boot || { echo "oos-mho-live: the start at boot no longer applies (oos-board live-at-boot)"; exit 0; }
+ 		[ $# -eq 1 ] || {
+-			echo "usage: oos-mho-live --boot (the offset and level at boot come from $SETTINGS)" >&2
++			echo "usage: oos-mho-live --boot (the scale, offset and level at boot come from $SETTINGS)" >&2
+ 			exit 2
+ 		}
+ 		words=
+@@ -151,12 +159,12 @@ off)
+ 	if [ -z "$boot" ]; then
+ 		own_options "$@" || {
+ 			echo "oos-mho-live: $bad" >&2
+-			echo "usage: oos-mho-live [--boot | --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
++			echo "usage: oos-mho-live [--boot | --scale-mv MV --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
+ 			exit 2
+ 		}
+ 	fi
+ 	if [ -n "$own" ]; then
+-		# the values against the first target's limits before a screen on the board is let go: a refusal leaves it on
++		# the values against the scale's limits before a screen on the board is let go: a refusal leaves it on
+ 		# the board and switches nothing
+ 		# shellcheck disable=SC2086 # $own: checked options, split into words
+ 		check=$("$FPGAD" mho-start --own $own --check 2>&1) || {
+@@ -168,10 +176,13 @@ off)
+ 	fi
+ 	# shellcheck disable=SC2086 # $own: checked options, split into words
+ 	set -- mho-start --own $own --yes
+-	ok=$OWN_RESULT
++	# the scale asked for (checked whole millivolts), 50 when not given: the start hands over at that one only
++	scale=50
++	case " $own " in *" --scale-mv "*) scale=${own#*--scale-mv }; scale=${scale%% *};; esac
++	ok=$(own_result "$scale")
+ 	hw='--hw --mho-own';;
+ *)
+-	echo "usage: oos-mho-live [--boot | --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
++	echo "usage: oos-mho-live [--boot | --scale-mv MV --offset-mv MV --level-mv MV | --snapshot [FILE] | off]" >&2
+ 	exit 2;;
+ esac
+ echo "oos-mho-live: $FPGAD $*"
+diff --git a/tools/tests/test_mho_board.py b/tools/tests/test_mho_board.py
+index 305556bc..cb8a470d 100644
+--- a/tools/tests/test_mho_board.py
++++ b/tools/tests/test_mho_board.py
+@@ -20,7 +20,8 @@ import unittest
+ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+ BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
+ LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
+-OWN = "RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start %016x)"
++OWN_AT = "RESULT: acquiring CH4 at 1 MOhm, DC, %d mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start %016x)"
++OWN = OWN_AT.replace("%d", "50", 1)
+ 
+ 
+ class Base(unittest.TestCase):
+@@ -146,6 +147,8 @@ class MhoLive(Base):
+             {"rc": 1},
+             {"result": "RESULT: acquiring CH4 (own start 0000000000000001)"},
+             {"result": "RESULT: IT MEASURES: the probe compensation signal on CH1"},
++            {"result": OWN_AT % (100, 1)},
++            {"result": OWN_AT % (12345, 1)},
+         ]:
+             r, _ = self.live(**kw)
+             self.assertEqual(r.returncode, 1, kw)
+@@ -249,13 +252,26 @@ class MhoLive(Base):
+         self.assertEqual(calls, [own + " --check", own + " --yes"])
+         r, calls = self.live("--level-mv", "0")
+         self.assertEqual(calls, ["mho-start --own --level-mv 0 --check", "mho-start --own --level-mv 0 --yes"])
++        r, calls = self.live("--scale-mv", "100", "--offset-mv", "-150", result=OWN_AT % (100, 1))
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        own = "mho-start --own --scale-mv 100 --offset-mv -150"
++        self.assertEqual(calls, [own + " --check", own + " --yes"])
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n", "another scale's RESULT line")
++        r, _ = self.live("--scale-mv", "100", result=OWN % 1)
++        self.assertEqual((r.returncode, self.read(self.run_dir, "oos-ui.args")), (1, "\n"), "the RESULT of another scale")
+         for args, why in [
+             (["--offset-mv", "1.5"], "--offset-mv takes whole millivolts"),
+             (["--offset-mv", "-"], "--offset-mv takes whole millivolts"),
+             (["--offset-mv", "1-5"], "--offset-mv takes whole millivolts"),
+             (["--level-mv"], "--level-mv takes whole millivolts"),
+             (["--offset-mv", "-150", "--offset-mv", "0"], "--offset-mv given twice"),
+-            (["--offset-mv", "-150", "--yes"], "a word that is not --offset-mv MV or --level-mv MV"),
++            (["--scale-mv", "-50"], "--scale-mv takes whole millivolts per division"),
++            (["--scale-mv", "0"], "--scale-mv takes whole millivolts per division"),
++            (["--scale-mv", "050"], "--scale-mv takes whole millivolts per division"),
++            (["--scale-mv", "0.5"], "--scale-mv takes whole millivolts per division"),
++            (["--scale-mv"], "--scale-mv takes whole millivolts per division"),
++            (["--scale-mv", "50", "--scale-mv", "100"], "--scale-mv given twice"),
++            (["--offset-mv", "-150", "--yes"], "a word that is not --scale-mv MV, --offset-mv MV or --level-mv MV"),
+         ]:
+             r, calls = self.live(*args)
+             self.assertEqual((r.returncode, calls), (2, []), args)
+@@ -271,18 +287,19 @@ class MhoLive(Base):
+ 
+     def test_at_boot_the_offset_and_level_come_from_the_owners_file(self):
+         path = os.path.join(self.data, "mho-start-settings")
+-        self.write(self.data, "mho-start-settings", "--offset-mv -150 --level-mv 150\n")
+-        r, calls = self.live("--boot")
++        self.write(self.data, "mho-start-settings", "--scale-mv 20 --offset-mv -150 --level-mv 150\n")
++        r, calls = self.live("--boot", result=OWN_AT % (20, 1))
+         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+-        own = "mho-start --own --offset-mv -150 --level-mv 150"
++        own = "mho-start --own --scale-mv 20 --offset-mv -150 --level-mv 150"
+         self.assertEqual(calls, [own + " --check", own + " --yes"])
+         r, calls = self.live("--boot", "--offset-mv", "5")
+         self.assertEqual((r.returncode, calls), (2, []))
+         self.assertIn("usage", r.stderr)
+         for text, why in [
+             ("--offset-mv *\n", "--offset-mv takes whole millivolts"),
+-            ("--offset-mv -150 --yes\n", "a word that is not --offset-mv MV or --level-mv MV"),
+-            ("offset=-150\n", "a word that is not --offset-mv MV or --level-mv MV"),
++            ("--scale-mv 2x\n", "--scale-mv takes whole millivolts per division"),
++            ("--offset-mv -150 --yes\n", "a word that is not --scale-mv MV, --offset-mv MV or --level-mv MV"),
++            ("offset=-150\n", "a word that is not --scale-mv MV, --offset-mv MV or --level-mv MV"),
+             ("--offset-mv -150\n--level-mv 150\n", "more than one line"),
+             ("\n", "no option in it"),
+             ("--offset-mv " + "0" * 260 + "\n", "longer than 256 bytes"),

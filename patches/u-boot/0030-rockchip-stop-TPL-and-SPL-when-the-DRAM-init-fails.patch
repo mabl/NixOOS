@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 12:08:48 +0100
+Subject: [PATCH] rockchip: stop TPL and SPL when the DRAM init fails
+
+When the RAM device fails to probe, board_init_f() in Rockchip's TPL
+and SPL prints "DRAM init failed" and returns. The stage then carries
+on as if DRAM worked: TPL returns to the boot ROM, which loads the next
+stage, and SPL loads U-Boot proper (and TF-A) into DRAM and jumps to
+it. What follows fails in some unrelated way, or not at all until later,
+with memory that was never initialised or whose clock change was left
+half done.
+
+hang() instead, after the message, as the same functions already do
+when spl_early_init() fails. A stage that cannot use DRAM has nothing
+to hand over; stopping in SRAM with the cause on the console is the
+only state that can be diagnosed. In SPL this applies where SPL brings
+up DRAM itself (no TPL) or reads its size (CONFIG_SPL_RAM).
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ arch/arm/mach-rockchip/spl.c | 2 +-
+ arch/arm/mach-rockchip/tpl.c | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mach-rockchip/spl.c b/arch/arm/mach-rockchip/spl.c
+index ae69aaf2..c674ebf4 100644
+--- a/arch/arm/mach-rockchip/spl.c
++++ b/arch/arm/mach-rockchip/spl.c
+@@ -116,7 +116,7 @@ void board_init_f(ulong dummy)
+ 	ret = dram_init();
+ 	if (ret) {
+ 		printf("DRAM init failed: %d\n", ret);
+-		return;
++		hang();
+ 	}
+ 	gd->ram_top = gd->ram_base + get_effective_memsize();
+ 	gd->ram_top = board_get_usable_ram_top(gd->ram_size);
+diff --git a/arch/arm/mach-rockchip/tpl.c b/arch/arm/mach-rockchip/tpl.c
+index 6b880f19..0e75fda5 100644
+--- a/arch/arm/mach-rockchip/tpl.c
++++ b/arch/arm/mach-rockchip/tpl.c
+@@ -63,7 +63,7 @@ void board_init_f(ulong dummy)
+ 	ret = uclass_get_device(UCLASS_RAM, 0, &dev);
+ 	if (ret) {
+ 		printf("DRAM init failed: %d\n", ret);
+-		return;
++		hang();
+ 	}
+ }
+ 

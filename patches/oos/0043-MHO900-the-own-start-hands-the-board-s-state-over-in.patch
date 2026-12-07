@@ -1,0 +1,648 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:21:34 +0100
+Subject: [PATCH] MHO900: the own start hands the board's state over in RAM
+
+A screen that goes on acquiring after OOS's own start composes every
+word from the shadows the start left: the first acquisition's FPGA,
+trigger and SCU words, the ADCs' logical and written words, the front
+ends' words, the gear codes. None of it can be read back from the board
+(status bits, the training's results, the OTP group that is never read)
+or recomputed in another process.
+
+oos_hal::mho::handover writes them to /run/oos-mho/start.state as plain
+text: a format line, the boot's ID, a serial, the hardware code, the
+model and selector, the calibration files read, the setting and the
+waveform gain, the 7 start words, the 20 first-acquisition words, both
+ADCs' 128 logical and 128 written words, the 26 words of each front end,
+the gear codes. The parser is strict: the format line first, each key
+once, none missing, no other key, every word exactly its width in
+hexadecimal digits (no sign); an error names the line and why, never a
+word of it. The file holds unit data (efuse-derived words, taps, trims),
+so it is written whole by a rename, 0600 in the 0700 folder of the
+board's lock, and stays in RAM.
+
+It is never taken stale: `oos-fpgad bringup` and `mho-start` delete it
+with the board's lock held once a run is confirmed (--yes), before they
+touch the board; the start that writes it names its serial in its RESULT
+line (handover::result_line); take() accepts it only in the same boot,
+with the serial of the last RESULT line (which must be exactly the
+start's line), and only once, marking it taken in the file, since the
+taker's own writes move the board on from it.
+
+Tests: the state comes back field for field; 23 malformed forms are
+refused without a word of the file in the message; a state of another
+boot, of another start, after a failed start, or taken before is
+refused; the modes of the file and its folder; removal of a missing
+file.
+
+Behaviour: bringup and mho-start delete /run/oos-mho/start.state before
+they touch the board; nothing writes it yet. The DHO800/DHO900 are
+unchanged.
+---
+ fpgad/src/mho/bringup.rs   |   3 +
+ fpgad/src/mho/mod.rs       |  20 ++
+ fpgad/src/mho/start.rs     |   2 +-
+ hal/src/mho/adc_start.rs   |   2 +-
+ hal/src/mho/first_frame.rs |   2 +-
+ hal/src/mho/handover.rs    | 494 +++++++++++++++++++++++++++++++++++++
+ hal/src/mho/mod.rs         |   1 +
+ 7 files changed, 521 insertions(+), 3 deletions(-)
+ create mode 100644 hal/src/mho/handover.rs
+
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 031f68cf..e3a9382d 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -242,6 +242,9 @@ pub(super) fn run(args: &[String]) -> i32 {
+         }
+         return 0;
+     }
++    if !super::forget_handover("bringup: refused") {
++        return 2;
++    }
+     let starts = std::cell::RefCell::new(Vec::new());
+     let started = std::cell::RefCell::new(None);
+     let chips = std::cell::RefCell::new(Vec::new());
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index 76ec8169..b0698b7a 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -74,6 +74,26 @@ fn take_board(who: &str, prefix: &str) -> Option<oos_hal::mho::lock::Lock> {
+         .ok()
+ }
+ 
++/// The hand-over of an earlier start removed (`oos_hal::mho::handover`), with the lock held, once a run is confirmed
++/// and before it touches the board: from then on it no longer describes the board. Whether it is gone; when not, the
++/// reason is printed after `prefix`, with nothing switched on or written.
++#[cfg(target_os = "linux")]
++fn forget_handover(prefix: &str) -> bool {
++    use oos_hal::mho::handover;
++    handover::remove(std::path::Path::new(handover::STATE))
++        .map_err(|e| {
++            println!("{}: the earlier start's hand-over cannot be removed: {}; nothing switched on or written", prefix, e)
++        })
++        .is_ok()
++}
++
++/// `take_board`, then `forget_handover`, for a run that is confirmed already: the lock, None after a refusal.
++#[cfg(target_os = "linux")]
++fn claim_board(who: &str, prefix: &str) -> Option<oos_hal::mho::lock::Lock> {
++    let lock = take_board(who, prefix)?;
++    forget_handover(prefix).then_some(lock)
++}
++
+ /// The value after option `k` in `args`.
+ fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+     args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index 361a1064..7d5776bb 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -150,7 +150,7 @@ pub(super) fn run(args: &[String]) -> i32 {
+         );
+         return 0;
+     }
+-    let Some(_lock) = super::take_board("oos-fpgad mho-start", "RESULT: refused") else { return 2 };
++    let Some(_lock) = super::claim_board("oos-fpgad mho-start", "RESULT: refused") else { return 2 };
+     if let Err(code) = bring_up(args, table, image) {
+         return code;
+     }
+diff --git a/hal/src/mho/adc_start.rs b/hal/src/mho/adc_start.rs
+index 17b240ef..02085164 100644
+--- a/hal/src/mho/adc_start.rs
++++ b/hal/src/mho/adc_start.rs
+@@ -801,7 +801,7 @@ pub struct Ddr {
+ 
+ /// The ADCs' words as the start leaves them: per unit the logical words the later steps edit, and the last wire word
+ /// written to each register (None: not written).
+-#[derive(Clone, Debug)]
++#[derive(Clone, Debug, PartialEq, Eq)]
+ pub struct Shadows {
+     pub logical: [[u16; 0x80]; UNITS],
+     pub written: [[Option<u16>; 0x80]; UNITS],
+diff --git a/hal/src/mho/first_frame.rs b/hal/src/mho/first_frame.rs
+index 7315b97d..332248cc 100644
+--- a/hal/src/mho/first_frame.rs
++++ b/hal/src/mho/first_frame.rs
+@@ -1084,7 +1084,7 @@ pub struct Report {
+ /// Every shadow the first acquisition owns, as whole words (the bits no operation assigns stay 0): the start's FPGA
+ /// words (`Fpga`) and the acquisition's, trigger's and SCU's. It outlives one run: the configured first target goes on
+ /// from it with another capture, a stop or another sweep (`Scope::capture`, `gate`, `read`, `stop`, `sweep`), in this
+-/// process or, handed over, in another.
++/// process or, handed over (`handover`), in another.
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Scope {
+     pub fpga: Fpga,
+diff --git a/hal/src/mho/handover.rs b/hal/src/mho/handover.rs
+new file mode 100644
+index 00000000..ac007f53
+--- /dev/null
++++ b/hal/src/mho/handover.rs
+@@ -0,0 +1,494 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The board's state as OOS's own start leaves it, handed from `oos-fpgad mho-start --own` to oos-ui's acquisition
++//! thread (docs/mho.md). The start composes every later word from shadows: the first acquisition's (`first_frame::Scope`),
++//! the ADCs' (`adc_start::Shadows`) and the front ends'. Those cannot be read back from the board (status bits,
++//! training results, the OTP group that is never read) nor recomputed in another process, so the start writes them
++//! here and the screen goes on from them.
++//!
++//! **Unit data, in RAM only.** The file holds words derived from the unit's calibration and its front ends' efuse,
++//! the training's taps and trims: it lives in `lock::RUN_DIR` (0700), the file 0600, written whole by a rename, and is
++//! never copied to `/oos`, logged or collected for a report.
++//!
++//! **Never stale.** Every start deletes it before it touches the board (`remove`) and writes it only after its
++//! self-test passed; it names the boot it was made in and a serial that the start's RESULT line names too. oos-ui takes
++//! it (`take`) only in the same boot, with the serial of the last RESULT line, and only once: taking marks it taken,
++//! since from then on the screen's own writes move the board away from it. A file that is malformed in any way, of
++//! another boot or start, or taken already is refused, never guessed at.
++
++use super::adc_start::{Fpga, Shadows, UNITS};
++use super::first_frame::{Scope, Settings, Sweep};
++use std::path::Path;
++
++/// The hand-over file.
++pub const STATE: &str = "/run/oos-mho/start.state";
++/// The first line, with the format's number.
++pub const FORMAT: &str = "oos-mho-start-state 1";
++/// The registers of a front end the state holds, in order: 6, 7 and the image's 0x20 to 0x37.
++pub const AFE_REGS: [u8; 26] = [
++    6, 7, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31,
++    0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
++];
++/// Where the kernel gives the boot's ID.
++pub const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
++
++/// The state of the board after the own start.
++#[derive(Clone, Debug, PartialEq)]
++pub struct State {
++    pub boot: String,
++    pub serial: u64,
++    pub hw_code: u32,
++    pub model: String,
++    pub selector: u32,
++    /// the calibration files the start read
++    pub cal: Vec<String>,
++    /// the setting the first target was configured with, and the waveform gain's effective gain (`first_frame::Wpu`)
++    pub settings: Settings,
++    pub gain: f64,
++    pub scope: Scope,
++    pub adc: Shadows,
++    /// per front end, CH1 first, the words of `AFE_REGS`
++    pub afe: [[u16; 26]; 4],
++    /// per channel the gear code last set, None where the start set none
++    pub gear: [Option<u8>; 4],
++    /// the process ID of the oos-ui that took the state
++    pub taken: Option<u32>,
++}
++
++/// The RESULT line of a start that handed over the state with serial `serial`.
++pub fn result_line(serial: u64) -> String {
++    format!(
++        "RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start {:016x})",
++        serial
++    )
++}
++
++/// The serial a RESULT line of a start that handed over its state names: the line must be exactly `result_line` of
++/// it; None for any other line.
++pub fn serial_of(line: &str) -> Option<u64> {
++    let line = line.trim();
++    let s = line.strip_suffix(')')?.rsplit_once("(own start ")?.1;
++    let n = hex(s, 16)?;
++    (line == result_line(n)).then_some(n)
++}
++
++/// The number of exactly `width` hexadecimal digits `s` (no sign, no prefix), None for anything else.
++fn hex(s: &str, width: usize) -> Option<u64> {
++    (s.len() == width && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| u64::from_str_radix(s, 16).ok()).flatten()
++}
++
++/// A new serial from the kernel's random source (`/proc/sys/kernel/random/uuid`).
++pub fn new_serial() -> Result<u64, String> {
++    let u = std::fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|e| format!("a serial: {}", e))?;
++    let hex: String = u.chars().filter(char::is_ascii_hexdigit).take(16).collect();
++    u64::from_str_radix(&hex, 16).map_err(|e| format!("a serial: {}", e))
++}
++
++/// The boot's ID.
++pub fn boot_id() -> Result<String, String> {
++    std::fs::read_to_string(BOOT_ID).map(|s| s.trim().to_string()).map_err(|e| format!("{}: {}", BOOT_ID, e))
++}
++
++fn hex_words<T: std::fmt::LowerHex>(v: impl IntoIterator<Item = T>, width: usize) -> String {
++    v.into_iter().map(|x| format!("{:0w$x}", x, w = width)).collect::<Vec<_>>().join(" ")
++}
++
++fn scope_words(s: &Scope) -> [u32; 20] {
++    [
++        s.s1004, s.s1080, s.s1084, s.s1098, s.s1154, s.s1328, s.s201c, s.s2034, s.s205c, s.s2088, s.s208c, s.s2264,
++        s.s226c, s.s4008, s.s400c, s.s4020, s.s4034, s.s4080, s.s611c, s.delay,
++    ]
++}
++
++fn scope_of(f: Fpga, w: [u32; 20]) -> Scope {
++    let [s1004, s1080, s1084, s1098, s1154, s1328, s201c, s2034, s205c, s2088, s208c, s2264, s226c, s4008, s400c, s4020, s4034, s4080, s611c, delay] =
++        w;
++    Scope {
++        fpga: f,
++        s1004,
++        s1080,
++        s1084,
++        s1098,
++        s1154,
++        s1328,
++        s201c,
++        s2034,
++        s205c,
++        s2088,
++        s208c,
++        s2264,
++        s226c,
++        s4008,
++        s400c,
++        s4020,
++        s4034,
++        s4080,
++        s611c,
++        delay,
++    }
++}
++
++/// The state as the file's text.
++pub fn text(s: &State) -> String {
++    let f = &s.scope.fpga;
++    let mut out = vec![
++        FORMAT.to_string(),
++        format!("boot {}", s.boot),
++        format!("serial {:016x}", s.serial),
++        format!("hw-code {}", s.hw_code),
++        format!("model {}", s.model),
++        format!("selector {}", s.selector),
++        format!("cal {}", s.cal.join(" ")),
++        format!(
++            "settings {} {} {}",
++            s.settings.offset_nv,
++            s.settings.level_nv,
++            if s.settings.sweep == Sweep::Auto { "auto" } else { "normal" }
++        ),
++        format!("gain {:016x}", s.gain.to_bits()),
++        format!("fpga {}", hex_words([f.s1000, f.s1010, f.select, f.align, f.s105c, f.adjust, f.s4004], 8)),
++        format!("scope {}", hex_words(scope_words(&s.scope), 8)),
++    ];
++    for u in 0..UNITS {
++        out.push(format!("adc-logical {} {}", u, hex_words(s.adc.logical[u], 4)));
++        let w: Vec<String> = s.adc.written[u].iter().map(|x| x.map_or("-".into(), |v| format!("{:04x}", v))).collect();
++        out.push(format!("adc-written {} {}", u, w.join(" ")));
++    }
++    for (c, words) in s.afe.iter().enumerate() {
++        out.push(format!("afe {} {}", c, hex_words(*words, 4)));
++    }
++    let g: Vec<String> = s.gear.iter().map(|x| x.map_or("-".into(), |v| v.to_string())).collect();
++    out.push(format!("gear {}", g.join(" ")));
++    if let Some(p) = s.taken {
++        out.push(format!("taken {}", p));
++    }
++    out.join("\n") + "\n"
++}
++
++/// The state from the file's text, every line checked: the format line first, then each key once (`adc-logical`,
++/// `adc-written` once per ADC, `afe` once per front end), none missing but `taken`, no other key, every word of its
++/// width. Err names the line and the reason, never a word of it.
++pub fn parse(text: &str) -> Result<State, String> {
++    let mut lines = text.lines();
++    if lines.next() != Some(FORMAT) {
++        return Err(format!("the first line is not `{}`", FORMAT));
++    }
++    let mut seen: Vec<String> = Vec::new();
++    let mut st = State {
++        boot: String::new(),
++        serial: 0,
++        hw_code: 0,
++        model: String::new(),
++        selector: 0,
++        cal: Vec::new(),
++        settings: Settings { offset_nv: 0, level_nv: 0, sweep: Sweep::Auto },
++        gain: 0.0,
++        scope: Scope::default(),
++        adc: Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] },
++        afe: [[0; 26]; 4],
++        gear: [None; 4],
++        taken: None,
++    };
++    for (n, line) in lines.enumerate() {
++        let n = n + 2;
++        let e = |why: &str| format!("line {}: {}", n, why);
++        let (key, rest) = line.split_once(' ').ok_or_else(|| e("no value"))?;
++        let t: Vec<&str> = rest.split(' ').collect();
++        let index = |k: usize| -> Result<usize, String> {
++            t.first().and_then(|x| x.parse::<usize>().ok()).filter(|&i| i < k).ok_or_else(|| e("no valid index"))
++        };
++        let id = match key {
++            "adc-logical" | "adc-written" => format!("{} {}", key, index(UNITS)?),
++            "afe" => format!("afe {}", index(4)?),
++            _ => key.to_string(),
++        };
++        if seen.contains(&id) {
++            return Err(e("a key given twice"));
++        }
++        seen.push(id);
++        let hex32 = |x: &str| hex(x, 8).map(|v| v as u32);
++        let hex16 = |x: &str| hex(x, 4).map(|v| v as u16);
++        let words32 = |k: usize| -> Result<Vec<u32>, String> {
++            let v: Option<Vec<u32>> = t.iter().map(|x| hex32(x)).collect();
++            v.filter(|v| v.len() == k).ok_or_else(|| e(&format!("not {} words of 8 hexadecimal digits", k)))
++        };
++        let words16 = |k: usize| -> Result<Vec<u16>, String> {
++            let v: Option<Vec<u16>> = t.iter().skip(1).map(|x| hex16(x)).collect();
++            v.filter(|v| v.len() == k).ok_or_else(|| e(&format!("not {} words of 4 hexadecimal digits", k)))
++        };
++        let one = || -> Result<&str, String> {
++            (t.len() == 1 && !t[0].is_empty()).then_some(t[0]).ok_or_else(|| e("not one value"))
++        };
++        match key {
++            "boot" => {
++                let b = one()?;
++                if b.len() != 36 || !b.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
++                    return Err(e("not a boot ID"));
++                }
++                st.boot = b.into();
++            }
++            "serial" => st.serial = hex(one()?, 16).ok_or_else(|| e("not 16 hexadecimal digits"))?,
++            "hw-code" => st.hw_code = one()?.parse().map_err(|_| e("not a number"))?,
++            "model" => st.model = one()?.into(),
++            "selector" => st.selector = one()?.parse().map_err(|_| e("not a number"))?,
++            "cal" => {
++                if t.iter().any(|p| !p.starts_with('/')) {
++                    return Err(e("not absolute paths"));
++                }
++                st.cal = t.iter().map(|p| p.to_string()).collect();
++            }
++            "settings" => {
++                let [o, l, w] = t[..] else { return Err(e("not offset, level and sweep")) };
++                let sweep = match w {
++                    "auto" => Sweep::Auto,
++                    "normal" => Sweep::Normal,
++                    _ => return Err(e("the sweep is not auto or normal")),
++                };
++                let nv = |x: &str| x.parse::<i64>().map_err(|_| e("not whole nanovolts"));
++                st.settings = Settings { offset_nv: nv(o)?, level_nv: nv(l)?, sweep };
++            }
++            "gain" => {
++                let g = hex(one()?, 16).map(f64::from_bits);
++                st.gain = g.filter(|g| g.is_finite() && *g > 0.0).ok_or_else(|| e("not a finite positive gain"))?;
++            }
++            "fpga" => {
++                let w: [u32; 7] = words32(7)?.try_into().map_err(|_| e("not 7 words"))?;
++                let [s1000, s1010, select, align, s105c, adjust, s4004] = w;
++                st.scope.fpga = Fpga { s1000, s1010, select, align, s105c, adjust, s4004 };
++            }
++            "scope" => {
++                let w: [u32; 20] = words32(20)?.try_into().map_err(|_| e("not 20 words"))?;
++                st.scope = scope_of(st.scope.fpga, w);
++            }
++            "adc-logical" => {
++                let u = index(UNITS)?;
++                st.adc.logical[u] = words16(0x80)?.try_into().map_err(|_| e("not 128 words"))?;
++            }
++            "adc-written" => {
++                let u = index(UNITS)?;
++                let v: Option<Vec<Option<u16>>> =
++                    t.iter().skip(1).map(|x| if *x == "-" { Some(None) } else { hex16(x).map(Some) }).collect();
++                st.adc.written[u] = v
++                    .filter(|v| v.len() == 0x80)
++                    .and_then(|v| v.try_into().ok())
++                    .ok_or_else(|| e("not 128 words of 4 hexadecimal digits or -"))?;
++            }
++            "afe" => {
++                let c = index(4)?;
++                st.afe[c] = words16(26)?.try_into().map_err(|_| e("not 26 words"))?;
++            }
++            "gear" => {
++                let v: Option<Vec<Option<u8>>> = t
++                    .iter()
++                    .map(|x| if *x == "-" { Some(None) } else { x.parse::<u8>().ok().filter(|&g| g < 8).map(Some) })
++                    .collect();
++                st.gear = v
++                    .filter(|v| v.len() == 4)
++                    .and_then(|v| v.try_into().ok())
++                    .ok_or_else(|| e("not four gear codes 0 to 7 or -"))?;
++            }
++            "taken" => st.taken = Some(one()?.parse().map_err(|_| e("not a process ID"))?),
++            _ => return Err(e("an unknown key")),
++        }
++    }
++    let at = |k: &str| seen.iter().position(|s| s == k);
++    let need = ["boot", "serial", "hw-code", "model", "selector", "cal", "settings", "gain", "fpga", "scope", "gear"];
++    let mut missing: Vec<String> = need.iter().filter(|k| at(k).is_none()).map(|k| k.to_string()).collect();
++    for u in 0..UNITS {
++        for k in ["adc-logical", "adc-written"] {
++            if at(&format!("{} {}", k, u)).is_none() {
++                missing.push(format!("{} {}", k, u));
++            }
++        }
++    }
++    missing.extend((0..4).filter(|c| at(&format!("afe {}", c)).is_none()).map(|c| format!("afe {}", c)));
++    if !missing.is_empty() {
++        return Err(format!("missing: {}", missing.join(", ")));
++    }
++    Ok(st)
++}
++
++/// Writes the state to `path` whole: a new file beside it (0600), then a rename over `path`; its folder made first
++/// (`lock::run_dir`, 0700).
++pub fn write(path: &Path, s: &State) -> Result<(), String> {
++    use std::io::Write;
++    use std::os::unix::fs::OpenOptionsExt;
++    let dir = path.parent().ok_or("the state's path has no folder")?;
++    super::lock::run_dir(dir)?;
++    let tmp = path.with_extension("new");
++    let _ = std::fs::remove_file(&tmp);
++    std::fs::OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(0o600)
++        .open(&tmp)
++        .and_then(|mut f| f.write_all(text(s).as_bytes()).and_then(|_| f.sync_all()))
++        .and_then(|_| std::fs::rename(&tmp, path))
++        .map_err(|e| format!("{}: {}", path.display(), e))
++}
++
++/// Deletes the state at `path`; one that is not there is no error.
++pub fn remove(path: &Path) -> Result<(), String> {
++    match std::fs::remove_file(path) {
++        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {}", path.display(), e)),
++        _ => Ok(()),
++    }
++}
++
++/// Whether the state `s` may be taken in the boot `boot` after the start whose RESULT text (`acq::START_RESULT`) is
++/// `result`: the same boot, the serial of the last RESULT line, not taken before.
++pub fn check(s: &State, boot: &str, result: &str) -> Result<(), String> {
++    if s.boot != boot {
++        return Err("the hand-over is of another boot".into());
++    }
++    let last = result.lines().rev().find(|l| l.trim().starts_with("RESULT:"));
++    match last.and_then(serial_of) {
++        Some(n) if n == s.serial => {}
++        Some(_) => return Err("the hand-over is not of the last start".into()),
++        None => return Err("the last start handed nothing over (its RESULT line)".into()),
++    }
++    if let Some(p) = s.taken {
++        return Err(format!(
++            "the hand-over was taken by an oos-ui before (pid {}), whose writes moved the board on from it: \
++             `oos-mho-live` again starts the board anew",
++            p
++        ));
++    }
++    Ok(())
++}
++
++/// Takes the state at `path` for the process `pid` in the boot `boot`, with the start's RESULT text `result`: read,
++/// parsed and checked (`check`), then written back marked taken. Err names why it was refused.
++pub fn take(path: &Path, boot: &str, result: &str, pid: u32) -> Result<State, String> {
++    let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
++    let mut s = parse(&t).map_err(|e| format!("{}: {}", path.display(), e))?;
++    check(&s, boot, result)?;
++    s.taken = Some(pid);
++    write(path, &s)?;
++    s.taken = None;
++    Ok(s)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::fs::PermissionsExt;
++
++    const BOOT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
++
++    fn state() -> State {
++        let mut adc = Shadows { logical: [[0; 0x80]; UNITS], written: [[None; 0x80]; UNITS] };
++        for u in 0..UNITS {
++            for r in 0..0x80 {
++                adc.logical[u][r] = (u as u16) << 12 | r as u16;
++                adc.written[u][r] = (r % 3 != 0).then_some(0x8000 | r as u16);
++            }
++        }
++        let f = Fpga { s1000: 1, s1010: 2, select: 3, align: 4, s105c: 5, adjust: 6, s4004: 7 };
++        let w: [u32; 20] = std::array::from_fn(|i| 0x1000_0000 + i as u32);
++        State {
++            boot: BOOT.into(),
++            serial: 0x0123_4567_89ab_cdef,
++            hw_code: 3,
++            model: "MHO984".into(),
++            selector: 14,
++            cal: vec!["/rigol/data/cal_vertical.hex".into(), "/rigol/data/cal_adc.hex".into()],
++            settings: Settings { offset_nv: -150_000_000, level_nv: 0, sweep: Sweep::Normal },
++            gain: 1.018_16,
++            scope: scope_of(f, w),
++            adc,
++            afe: std::array::from_fn(|c| std::array::from_fn(|i| (c * 100 + i) as u16)),
++            gear: [None, None, None, Some(0)],
++            taken: None,
++        }
++    }
++
++    // Break it catches: a field lost or swapped on the way through the file (a scope word, an ADC word not written,
++    // the gain's bits, the sweep), a serial line another start's RESULT names.
++    #[test]
++    fn the_state_comes_back_as_it_was_written() {
++        let s = state();
++        let t = text(&s);
++        assert_eq!(parse(&t).unwrap(), s);
++        let mut a = s.clone();
++        a.settings.sweep = Sweep::Auto;
++        a.taken = Some(77);
++        assert_eq!(parse(&text(&a)).unwrap(), a);
++        assert_eq!(serial_of(&result_line(s.serial)), Some(s.serial));
++        assert_eq!(serial_of("RESULT: acquiring CH4 (own start 12)"), None);
++        assert_eq!(serial_of("RESULT: acquiring CH4 (own start 0123456789abcdef)"), None, "not the whole line");
++        assert_eq!(serial_of(&result_line(5).replace("0000000000000005", "+000000000000005")), None);
++        assert_eq!(serial_of("RESULT: IT MEASURES: the probe compensation signal on CH4"), None);
++        assert!(result_line(1).contains("own start 0000000000000001"));
++    }
++
++    // Break it catches: a malformed file taken (each form below), a word of the file in a message.
++    #[test]
++    fn every_malformed_state_is_refused() {
++        let good = text(&state());
++        let lines: Vec<&str> = good.lines().collect();
++        let without = |k: &str| lines.iter().filter(|l| !l.starts_with(k)).copied().collect::<Vec<_>>().join("\n");
++        let replace = |k: &str, by: &str| {
++            lines.iter().map(|l| if l.starts_with(k) { by } else { l }).collect::<Vec<_>>().join("\n")
++        };
++        let cases: Vec<(String, &str)> = vec![
++            (good.replacen(FORMAT, "oos-mho-start-state 2", 1), "first line"),
++            (String::new(), "first line"),
++            (without("boot "), "missing: boot"),
++            (without("adc-written 1"), "missing: adc-written 1"),
++            (without("afe 3"), "missing: afe 3"),
++            (without("gear"), "missing: gear"),
++            (good.clone() + "boot " + BOOT + "\n", "twice"),
++            (good.clone() + "extra 1\n", "unknown key"),
++            (replace("serial", "serial 123"), "16 hexadecimal"),
++            (replace("serial", "serial +123456789abcdef"), "16 hexadecimal"),
++            (replace("fpga", "fpga +0000001 00000002 00000003 00000004 00000005 00000006 00000007"), "7 words"),
++            (replace("boot", "boot ../../etc/passwd"), "not a boot ID"),
++            (replace("settings", "settings 0 0 single"), "auto or normal"),
++            (replace("settings", "settings 0.5 0 auto"), "nanovolts"),
++            (replace("gain", "gain 7ff0000000000000"), "finite positive"),
++            (replace("gain", "gain 0000000000000000"), "finite positive"),
++            (replace("fpga", "fpga 1 2 3"), "7 words"),
++            (replace("scope", "scope 00000000"), "20 words"),
++            (replace("adc-logical 0", "adc-logical 0 0000"), "128 words"),
++            (replace("adc-logical 0", "adc-logical 2 0000"), "valid index"),
++            (replace("afe 0", "afe 0 zzzz"), "26 words"),
++            (replace("gear", "gear 0 0 0 9"), "gear codes"),
++            (replace("cal", "cal data/cal_adc.hex"), "absolute"),
++            (good.clone() + "taken x\n", "process ID"),
++            (good.replace("hw-code 3", "hw-code"), "no value"),
++        ];
++        for (t, why) in cases {
++            let e = parse(&t).unwrap_err();
++            assert!(e.contains(why), "{}: {}", why, e);
++            assert!(!e.contains("cal_adc") && !e.contains("0123456789abcdef"), "{}", e);
++        }
++    }
++
++    // Break it catches: a state of another boot or start taken, one taken twice, a taken state not marked in the file,
++    // a file others can read, a removal that fails on a missing file.
++    #[test]
++    fn a_state_is_taken_once_in_its_boot_after_its_start() {
++        let d = std::env::temp_dir().join(format!("oos-mho-handover-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        let path = d.join("run/start.state");
++        let s = state();
++        write(&path, &s).unwrap();
++        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
++        assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
++        let result = format!("RESULT: refused before\n{}\n", result_line(s.serial));
++        let other = "1f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
++        assert!(take(&path, other, &result, 9).unwrap_err().contains("another boot"));
++        assert!(take(&path, BOOT, &result_line(5), 9).unwrap_err().contains("not of the last start"));
++        let failed = format!("{}\nRESULT: the clock meter: no count\n", result_line(s.serial));
++        assert!(take(&path, BOOT, &failed, 9).unwrap_err().contains("handed nothing over"));
++        assert_eq!(take(&path, BOOT, &result, 9).unwrap(), s);
++        assert_eq!(parse(&std::fs::read_to_string(&path).unwrap()).unwrap().taken, Some(9));
++        assert!(take(&path, BOOT, &result, 10).unwrap_err().contains("taken by an oos-ui before (pid 9)"));
++        remove(&path).unwrap();
++        remove(&path).unwrap();
++        assert!(take(&path, BOOT, &result, 9).is_err());
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index 33a36a8c..15f74587 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -47,6 +47,7 @@ pub mod calfiles;
+ pub mod counter;
+ pub mod datalines;
+ pub mod first_frame;
++pub mod handover;
+ pub mod la;
+ pub mod lmk04826;
+ pub mod lock;

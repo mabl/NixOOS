@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 06:08:45 +0100
+Subject: [PATCH] fix(rk3399): configure the DMACs as non-secure at boot
+
+On an RK3399 board brought up with Rockchip's DDR init
+(rk3399_ddr_800MHz_v1.30.bin), U-Boot SPL and this BL31, Linux finds
+no valid PrimeCell ID on either PL330 DMA controller: the AMBA bus
+records no peripheral ID for ff6d0000 or ff6e0000 (their id reads 0 in
+sysfs), never matches a driver, and keeps both on the deferred probe
+list. Every device that needs a DMA channel defers with them (the SPI
+and I2S controllers among others). The same has been reported on the
+TF-A list for blob v1.27 and v1.30, where the chain works with
+Rockchip's own BL31 in place of this one [1].
+
+Rockchip's original RK3399 code configured both DMACs as non-secure
+and reset them at cold boot (dma_secure_cfg(0), called from
+plat_rockchip_soc_init()). Commit e35251143943 ("rockchip: rk3399:
+Clean up and seprate secure parts from SoC codes") dropped that call
+and the function when it moved the secure setup into secure.c; its
+message gives no reason, and the CRU_DMAC0_RST/CRU_DMAC1_RST macros
+the function used are still in soc.h. Since then BL31 leaves the DMACs
+as the stage before it left them. The RK3328, PX30 and RK3368 ports
+still set their DMACs non-secure and reset them.
+
+Restore that step in secure.c as secure_dmac_init(), with the DMAC
+settings of the removed code:
+
+ - SGRF_DDRRGN_CON22: the DDR region attribution of the DMAC masters
+   (rgn_ctrl[295:288] for DMAC0, [303:296] for DMAC1 in the RK3399
+   TRM's SGRF table) cleared for regions 0~7, as the removed code's
+   non-secure branch did (its secure branch set bits 0 and 8, region
+   0). The DMACs, which the normal world programs, then get no secure
+   access to the DDR regions, region 0 being BL31's;
+ - SGRF_SOC_CON8~10 (DMAC0) and SGRF_SOC_CON11~15 (DMAC1), the DMACs'
+   boot interface: boot_manager_ns, boot_irq_ns and boot_periph_ns set
+   (non-secure), boot_from_pc clear (the manager waits for an
+   instruction over APB), boot address 0. These are the reset values
+   the RK3399 TRM gives for these PL330 signals;
+ - each DMAC's soft reset in CRU_SOFTRST_CON10 asserted for 5 us, the
+   removed code's interval, and released after its configuration, since
+   a PL330 samples its boot interface only when it leaves reset. This
+   also releases a DMAC that an earlier stage left held in reset.
+
+The public TRM lists these signals but not where they sit in the
+SGRF. The field layout follows the removed code's constants and the
+RK3368's counterpart in this tree (SGRF_BUSDMAC_CON0_NS, 0xfffcfff8):
+CON8[15:4] boot_irq_ns, CON8/CON11[3] boot_manager_ns, CON8/CON11[2]
+boot_from_pc, CON9/CON12[11:0] and CON14[7:0] boot_periph_ns,
+CON9/CON12[15:12], CON10 and CON13 boot_addr, CON15 DMAC1's
+boot_irq_ns. Unlike the removed code, only these fields are written,
+through the write masks: CON8/CON11[1:0], CON11[15:4] and CON14[15:8]
+carry no identified DMAC signal and keep their value.
+
+It runs on the cold boot path only, as the removed code did. System
+suspend powers down the PERILP power domain, which holds both DMACs,
+and BL31's resume path does not write SGRF_SOC_CON8~15 or
+SGRF_DDRRGN_CON22; whether the DMACs come back non-secure after a
+deep suspend has not been verified.
+
+[1] https://lists.trustedfirmware.org/archives/list/tf-a@lists.trustedfirmware.org/thread/KLU7XNZL5EFEXFLGSAPRMAQ4MATU6TQE/
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ plat/rockchip/rk3399/drivers/secure/secure.c | 29 +++++++++++
+ plat/rockchip/rk3399/drivers/secure/secure.h | 52 ++++++++++++++++++++
+ plat/rockchip/rk3399/drivers/soc/soc.c       |  1 +
+ 3 files changed, 82 insertions(+)
+
+diff --git a/plat/rockchip/rk3399/drivers/secure/secure.c b/plat/rockchip/rk3399/drivers/secure/secure.c
+index 13c83ca..2f59a68 100644
+--- a/plat/rockchip/rk3399/drivers/secure/secure.c
++++ b/plat/rockchip/rk3399/drivers/secure/secure.c
+@@ -165,3 +165,32 @@ void secure_sgrf_ddr_rgn_init(void)
+ 	sgrf_ddr_rgn_config(0, TZRAM_BASE, TZRAM_SIZE);
+ 	sgrf_ddr_rgn_global_bypass(0);
+ }
++
++/*
++ * Put both DMACs into the non-secure state. The DMACs sample their boot
++ * interface only when they leave reset, so each is reset after its SGRF
++ * configuration is written.
++ */
++void secure_dmac_init(void)
++{
++	mmio_write_32(SGRF_BASE + SGRF_DDRRGN_CON20_34(22),
++		      SGRF_DMAC_DDR_RGN_NS);
++
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(8), SGRF_DMAC0_CON8_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(9), SGRF_DMAC_CON9_12_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(10), SGRF_DMAC_CON10_13_NS);
++
++	mmio_write_32(CRU_BASE + CRU_SOFTRST_CON(10), CRU_DMAC0_RST);
++	udelay(5);
++	mmio_write_32(CRU_BASE + CRU_SOFTRST_CON(10), CRU_DMAC0_RST_RLS);
++
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(11), SGRF_DMAC1_CON11_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(12), SGRF_DMAC_CON9_12_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(13), SGRF_DMAC_CON10_13_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(14), SGRF_DMAC1_CON14_NS);
++	mmio_write_32(SGRF_BASE + SGRF_SOC_CON(15), SGRF_DMAC1_CON15_NS);
++
++	mmio_write_32(CRU_BASE + CRU_SOFTRST_CON(10), CRU_DMAC1_RST);
++	udelay(5);
++	mmio_write_32(CRU_BASE + CRU_SOFTRST_CON(10), CRU_DMAC1_RST_RLS);
++}
+diff --git a/plat/rockchip/rk3399/drivers/secure/secure.h b/plat/rockchip/rk3399/drivers/secure/secure.h
+index 79997b2..e610b83 100644
+--- a/plat/rockchip/rk3399/drivers/secure/secure.h
++++ b/plat/rockchip/rk3399/drivers/secure/secure.h
+@@ -56,6 +56,57 @@
+ /* bits[16:8]*/
+ #define SGRF_H_MST_S_DDR_RGN(n)		BIT_WITH_WMSK((n) + 8)
+ 
++/* DMAC0 and DMAC1 access the DDR regions with non-secure attribution */
++#define SGRF_DMAC_DDR_RGN_NS		0xffff0000
++
++/*
++ * DMAC boot interface, sampled by each DMAC when it leaves reset:
++ * SGRF_SOC_CON8[15:4]	DMAC0 boot_irq_ns[11:0]
++ * SGRF_SOC_CON8[3]	DMAC0 boot_manager_ns
++ * SGRF_SOC_CON8[2]	DMAC0 boot_from_pc
++ * SGRF_SOC_CON9[15:12]	DMAC0 boot_addr[15:12]
++ * SGRF_SOC_CON9[11:0]	DMAC0 boot_periph_ns[11:0]
++ * SGRF_SOC_CON10	DMAC0 boot_addr[31:16]
++ * SGRF_SOC_CON11[3]	DMAC1 boot_manager_ns
++ * SGRF_SOC_CON11[2]	DMAC1 boot_from_pc
++ * SGRF_SOC_CON12[15:12]	DMAC1 boot_addr[15:12]
++ * SGRF_SOC_CON12[11:0]	DMAC1 boot_periph_ns[11:0]
++ * SGRF_SOC_CON13	DMAC1 boot_addr[31:16]
++ * SGRF_SOC_CON14[7:0]	DMAC1 boot_periph_ns[19:12]
++ * SGRF_SOC_CON15	DMAC1 boot_irq_ns[15:0]
++ * Only these fields are written, the other bits keep their value.
++ */
++#define SGRF_DMAC_BOOT_FROM_PC		BIT(2)
++#define SGRF_DMAC_BOOT_MANAGER_NS	BIT(3)
++#define SGRF_DMAC0_BOOT_IRQ_NS		BITS_SHIFT(0xfffU, 4)
++#define SGRF_DMAC_BOOT_PERIPH_NS	0x0fffU
++#define SGRF_DMAC_BOOT_ADDR_L		BITS_SHIFT(0xfU, 12)
++#define SGRF_DMAC_BOOT_ADDR_H		0xffffU
++#define SGRF_DMAC1_BOOT_PERIPH_H_NS	0x00ffU
++#define SGRF_DMAC1_BOOT_IRQ_NS		0xffffU
++
++/*
++ * The manager thread, the events and interrupts and the peripheral request
++ * interfaces non-secure, the manager waiting for an instruction over APB
++ * (boot_from_pc 0), boot address 0.
++ */
++#define SGRF_DMAC0_CON8_NS	BITS_WITH_WMASK(SGRF_DMAC0_BOOT_IRQ_NS |\
++				SGRF_DMAC_BOOT_MANAGER_NS,\
++				SGRF_DMAC0_BOOT_IRQ_NS |\
++				SGRF_DMAC_BOOT_MANAGER_NS |\
++				SGRF_DMAC_BOOT_FROM_PC, 0)
++#define SGRF_DMAC_CON9_12_NS	BITS_WITH_WMASK(SGRF_DMAC_BOOT_PERIPH_NS,\
++				SGRF_DMAC_BOOT_ADDR_L |\
++				SGRF_DMAC_BOOT_PERIPH_NS, 0)
++#define SGRF_DMAC_CON10_13_NS	BITS_WITH_WMASK(0, SGRF_DMAC_BOOT_ADDR_H, 0)
++#define SGRF_DMAC1_CON11_NS	BITS_WITH_WMASK(SGRF_DMAC_BOOT_MANAGER_NS,\
++				SGRF_DMAC_BOOT_MANAGER_NS |\
++				SGRF_DMAC_BOOT_FROM_PC, 0)
++#define SGRF_DMAC1_CON14_NS	BITS_WITH_WMASK(SGRF_DMAC1_BOOT_PERIPH_H_NS,\
++				SGRF_DMAC1_BOOT_PERIPH_H_NS, 0)
++#define SGRF_DMAC1_CON15_NS	BITS_WITH_WMASK(SGRF_DMAC1_BOOT_IRQ_NS,\
++				SGRF_DMAC1_BOOT_IRQ_NS, 0)
++
+ #define SGRF_PMU_CON0			0x0c100
+ #define SGRF_PMU_CON(n)   		(SGRF_PMU_CON0 + (n) * 4)
+ 
+@@ -100,6 +151,7 @@ __pmusramfunc void secure_watchdog_ungate(void);
+ void secure_timer_init(void);
+ void secure_sgrf_init(void);
+ void secure_sgrf_ddr_rgn_init(void);
++void secure_dmac_init(void);
+ __pmusramfunc void sram_secure_timer_init(void);
+ 
+ #endif /* SECURE_H */
+diff --git a/plat/rockchip/rk3399/drivers/soc/soc.c b/plat/rockchip/rk3399/drivers/soc/soc.c
+index e2b2934..c1672b0 100644
+--- a/plat/rockchip/rk3399/drivers/soc/soc.c
++++ b/plat/rockchip/rk3399/drivers/soc/soc.c
+@@ -354,6 +354,7 @@ void plat_rockchip_soc_init(void)
+ 	secure_timer_init();
+ 	secure_sgrf_init();
+ 	secure_sgrf_ddr_rgn_init();
++	secure_dmac_init();
+ 	soc_global_soft_reset_init();
+ 	plat_rockchip_gpio_init();
+ 	m0_init();

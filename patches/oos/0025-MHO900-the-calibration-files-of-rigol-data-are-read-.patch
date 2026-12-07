@@ -1,0 +1,1037 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 06:23:57 +0100
+Subject: [PATCH] MHO900: the calibration files of /rigol/data are read and
+ checked
+
+The acquisition of the MHO900 needs the unit's calibration: the record
+of cal_vertical.hex for a channel and scale, the offset-DAC coefficient
+of cal_lsb.hex, the ADC and front-end corrections. OOS had no reader
+for these files on this board. The container is the DHO800/DHO900's
+checked stream (a CRC32 over the 20-byte header and one over the
+payload), but the stock loader also requires the payload size it
+expects for each file, and checks in a fixed order.
+
+hal::mho::calfiles checks a file as that loader does: the size against
+the prefix and the expected payload first, then the header length, the
+header CRC, the declared length and the payload CRC (the container
+itself through dho::calfile::parse); bytes after the payload are taken
+and counted. It knows the thirteen checked streams the stock software
+loads, their payload sizes and record layouts; six of them are on every
+unit seen (the others come from calibrations those units never ran). It
+selects the record of cal_vertical.hex for a setting as the stock
+vertical service does: the bandwidth selector from the model's rated
+bandwidth (an 800 MHz or 1 GHz model takes 14 at 1 MOhm), the bank from
+selector and impedance, the index as the first key of the fixed
+801-scale grid at or above the scale (dho::afe::scale_ladder); and it
+reads the record (dho::afe::Rec, whose decoding moves into
+Rec::from_bytes for both families) and the cal_lsb.hex coefficient.
+
+`oos-fpgad calfiles [--values] [--dir DIR] [--model NAME]` prints per
+file its size, CRC ok and record counts or the check that failed, then
+the record CH4 at 1 MOhm, 50 mV/div and full bandwidth selects (an
+MHO984: bank 3, channel 3, record 430) and whether its key is the
+grid's. A required file missing, or any file that is there but cannot
+be read, fails; an absent optional file does not; the stock defaults
+are reported as advisory. The record's values only with --values. It
+reads only; nothing
+is written. The option parser of the MHO900's commands is shared
+(fpgad/src/mho/mod.rs) instead of one copy each in bringup and
+mho-start; tools/pr-gate.sh classes the new file as a hardware path
+(live).
+
+docs/protocols/mho-calibration.md describes the files as behaviour:
+where they are, the container and its checks, the sizes and layouts,
+the record a setting selects; docs/mho.md the command. Tests use
+synthetic files only: good files of every kind, a bad payload CRC, a
+bad header CRC, short files, a wrong header length, a wrong declared
+length, the CH4 selection at 50 and 100 mV/div and at 50 Ohm, a record
+whose key is not the grid's, and that no value is printed without
+--values.
+
+Behaviour: on the MHO900 oos-fpgad has the command calfiles (read
+only) and its help names it. The DHO800/DHO900 are unchanged.
+---
+ changelog.d/mho-calibration-files.md |   4 +
+ docs/README.md                       |   2 +
+ docs/mho.md                          |  10 +
+ docs/protocols/mho-calibration.md    | 108 +++++++++
+ fpgad/src/mho/bringup.rs             |   8 +-
+ fpgad/src/mho/calfiles.rs            | 234 ++++++++++++++++++
+ fpgad/src/mho/mod.rs                 |  15 +-
+ fpgad/src/mho/start.rs               |  18 +-
+ hal/src/dho/afe.rs                   |  30 ++-
+ hal/src/mho/calfiles.rs              | 347 +++++++++++++++++++++++++++
+ hal/src/mho/mod.rs                   |   1 +
+ tools/pr-gate.sh                     |   2 +-
+ 12 files changed, 748 insertions(+), 31 deletions(-)
+ create mode 100644 changelog.d/mho-calibration-files.md
+ create mode 100644 docs/protocols/mho-calibration.md
+ create mode 100644 fpgad/src/mho/calfiles.rs
+ create mode 100644 hal/src/mho/calfiles.rs
+
+diff --git a/changelog.d/mho-calibration-files.md b/changelog.d/mho-calibration-files.md
+new file mode 100644
+index 00000000..ae908963
+--- /dev/null
++++ b/changelog.d/mho-calibration-files.md
+@@ -0,0 +1,4 @@
++Added:
++
++- MHO900: `oos-fpgad calfiles` checks the unit's calibration files in `/rigol/data` as the stock loader does and shows
++  which record a setting selects, read only, values only on request ([MHO900](docs/mho.md)).
+diff --git a/docs/README.md b/docs/README.md
+index 98b572a0..15cccfc4 100644
+--- a/docs/README.md
++++ b/docs/README.md
+@@ -66,6 +66,8 @@ and in our own words. The code of OOS is written to them
+ - [la.md](protocols/la.md): logic analyzer D0..D15: enable, sample rate, thresholds, read-out.
+ - [mho-acquisition.md](protocols/mho-acquisition.md): MHO900: start-up of the acquisition board, register blocks,
+   ADC bridge, read-out format, measurements (not yet verified on hardware).
++- [mho-calibration.md](protocols/mho-calibration.md): MHO900: the calibration files, their checks and the record a
++  setting selects (not yet verified on hardware).
+ - [pll.md](protocols/pll.md): sample clock: LMX2582 and LMK04828.
+ - [record-play.md](protocols/record-play.md): the record -> play chain and the read-out after an own arm.
+ - [roll-mode.md](protocols/roll-mode.md): roll and scan mode at slow time bases.
+diff --git a/docs/mho.md b/docs/mho.md
+index c9ee4b29..78781cae 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -218,6 +218,16 @@ What it answers: whether the board's supplies, clock chip and FPGA come up under
+ read as under the stock system. The next steps (the ADCs and their data lines, the front ends, a first record) build on
+ its output.
+ 
++### The calibration files (read only)
++
++`oos-fpgad calfiles` reads the unit's calibration files in `/rigol/data` (and the stock defaults in
++`/rigol/data/default`) and checks each as the stock loader does: size, header, both CRCs, the payload length it
++expects ([protocols/mho-calibration.md](protocols/mho-calibration.md)). It prints per file its size, `CRC ok` and its
++record counts or the check that failed, then the record of `cal_vertical.hex` that CH4 at 1 MΩ, 50 mV/div and full
++bandwidth selects (an MHO984: bank 3, channel 3, record 430) and whether its scale key is the one the stock lookup
++expects. The record's values are the unit's calibration: they are printed only with `--values`. It needs no board
++power and writes nothing. **Verified on the unit** (an MHO984, hardware code 3: 6 of 6 required files pass).
++
+ ## Next: the acquisition
+ 
+ [protocols/mho-acquisition.md](protocols/mho-acquisition.md) describes the acquisition board as the stock MHO900 system
+diff --git a/docs/protocols/mho-calibration.md b/docs/protocols/mho-calibration.md
+new file mode 100644
+index 00000000..3fb278a4
+--- /dev/null
++++ b/docs/protocols/mho-calibration.md
+@@ -0,0 +1,108 @@
++# MHO900 calibration files: container, layouts, the record a setting selects
++
++The code is `hal::mho::calfiles` and the command `oos-fpgad calfiles` ([mho.md](../mho.md)). Status: the files of two
++MHO984s (hardware code 3) pass these checks under the stock system, and one unit's pass OOS's reader on the unit
++(**verified on the unit**); the tests use synthetic files only.
++OOS reads the files and never writes them (ADR 0009); their values are
++the unit's own and are never in the tree (ADR 0013).
++
++## 1. Where the files are
++
++The stock software keeps a unit's calibration in `/rigol/data/` and loads each file at its start; when a file is
++missing or fails a check there, the loaders of the `cal_*.hex` files take the copy in `/rigol/data/default/`, each
++file on its own. The default directory holds only `cal_vertical.hex`, `cal_lsb.hex` and `cal_la.hex` (copied from
++the update package): there is no default for `cal_adc.hex`, and the `AdcStrayN.hex` loader has no fallback. A
++successful fallback is no check that the calibration suits the unit.
++
++## 2. The container (a checked stream)
++
++The same container as the DHO800/DHO900's ([self-cal.md](self-cal.md), section 7.1; `hal::dho::calfile`), all
++integers little-endian:
++
++| offset | bytes | field | the stock loader's check |
++|---|---|---|---|
++| 0x00 | 4 | CRC32 of the header, bytes 0x08 to 0x1b | must match |
++| 0x04 | 4 | header length | must be 20 |
++| 0x08 | 4 | version | none |
++| 0x0c | 8 | date and time | none |
++| 0x14 | 4 | payload length | must be the size it expects for this file |
++| 0x18 | 4 | CRC32 of the payload | must match |
++| 0x1c | | payload | |
++
++The CRC is the usual reflected CRC32 (polynomial 0xedb88320, start and final XOR 0xffffffff). The stock loader checks
++in this order: the file size against 28 bytes plus the expected payload, the header length, the header CRC, the
++declared payload length, the payload CRC; it takes bytes after the payload. A passing file shows that the bytes are
++those that were saved, not that the coefficients are right for the unit.
++
++## 3. The files
++
++| file | payload bytes | records | on the units seen |
++|---|---:|---|---|
++| `cal_vertical.hex` | 1,794,240 | 10 banks × 4 channels × 801 records of 56 bytes (section 4) | yes |
++| `cal_lsb.hex` | 192 | 24 binary64: volts per offset-DAC count, per channel and input-gain selector (section 5) | yes |
++| `cal_adc.hex` | 1,936 | 11 ADC correction banks of 0x70 bytes, then 4 SPU fine-gain banks of 0x40 bytes from 0x4d0; the 448 bytes after them have no known use | yes |
++| `cal_afe_zero.hex` | 560 | 4 channel blocks of 0x8c bytes: 35 words of front-end zero corrections | yes |
++| `cal_afe_bandwidth.hex` | 320 | 4 channel blocks of 0x50 bytes: 20 words of front-end bandwidth corrections | yes |
++| `cal_la.hex` | 8 | 2 logic threshold codes (D0–D7, D8–D15) | yes |
++| `cal_clock.hex` | 8 | 2 clock-PWM codes | no |
++| `cal_ext.hex` | 160 | 2 EXT level rows of 0x50 bytes | no |
++| `cal_ddr.hex` | 48 | a block of six DDR codes | no |
++| `AdcStray0.hex` … `AdcStray3.hex` | 3,648 each | 19 scale-class blocks of 0xc0 bytes | no |
++
++The stock software loads all of them; the files marked "no" are written only by calibrations the units seen never
++ran, and the stock software goes on without them. `oos-fpgad calfiles` requires the six others. The generators'
++calibration files (`cal_ac_chanN.hex` and the like) have another container and are not read here.
++
++## 4. `cal_vertical.hex` and the record of a setting
++
++A record starts at payload offset `bank·0x2bce0 + channel·0xaf38 + index·0x38` (bank 0–9, channel 0–3 for CH1–CH4,
++index 0–800):
++
++| offset | type | field |
++|---|---|---|
++| 0x00 | i64 | scale key, nV/div |
++| 0x08 … 0x20 | 7 × i32 | selectors: input gain, VGA, ATT, SGA, SGAR, MUX, MUXR (names of the stock software) |
++| 0x24 | 4 bytes | no known use |
++| 0x28 | binary64 | digital gain (an input to the FPGA's processing) |
++| 0x30 | i32 | offset-DAC zero code |
++| 0x34 | 4 bytes | no known use |
++
++The DHO800/DHO900's records have the same layout (`dho::afe::Rec`).
++
++**Index.** The stock lookup does not read the keys in the file: it takes the first key of a fixed grid of 801 scales
++at or above the requested scale (input referred), the grid of `dho::afe::scale_ladder` (100 µV/div to 10 V/div, each
++decade in steps of 2, 5 and 10 % of its start). The loaded record's key has to be the grid's; above 10 V/div there is
++no record.
++
++**Bank.** From the bandwidth selector the vertical setting gets and the impedance:
++
++| selector | stock label | 1 MΩ | 50 Ω |
++|---|---|---:|---:|
++| 2 | 20 MHz | 0 | 5 |
++| 9, 10 | 200, 250 MHz | 1 | 6 |
++| 12 | 350 MHz | 2 | 7 |
++| 14 | 500 MHz | 3 | 8 |
++| 17, 18 and any other | 800, 1000 MHz | 4 | 9 |
++
++For a full-bandwidth request the stock services pass selector 2 up to 0.2 mV/div, 10 up to 0.5 mV/div, and above
++that the model's own: 12 for the MHO934 (350 MHz), 14 for the MHO954 (500 MHz), 17 for the MHO984 (800 MHz) and 18
++for the MHO98 (1 GHz), except that at 1 MΩ the 800 MHz and 1 GHz models get 14. So an MHO984 at 1 MΩ and full
++bandwidth uses bank 3, and at 50 Ω bank 9. The model comes from the unit's `vendor.bin` (`oos_hal::model`).
++
++**The first target.** CH4 alone at 1 MΩ, DC, 50 mV/div, full bandwidth on an MHO984: selector 14, bank 3, channel 3,
++index 430 (key 50,000,000 nV/div). At 100 mV/div the index is 480.
++
++## 5. `cal_lsb.hex`
++
++The coefficient of channel `c` (0–3) and input-gain selector `g` starts at `c·32 + g·8` at 1 MΩ (`g` 0–3) and at
++`0x80 + c·16 + g·8` at 50 Ω (`g` 0–1). It gives volts at the input per count of the channel's offset DAC, not per
++ADC code.
++
++## 6. What `oos-fpgad calfiles` prints
++
++Per file in `/rigol/data` (and the stock defaults that are there): its size, `CRC ok` with its record counts, or
++`FAILED` with the first check that failed (in the loader's order above); a required file missing fails the run, an
++optional one is reported absent. Then the model and its selector, and the CH4 record of section 4 with whether its
++key is the grid's. The record's selectors, gain and zero code, and the LSB coefficient for its input gain, are printed
++only with `--values`. `--dir DIR` reads another directory (a copy on a computer), `--model NAME` sets the model. Exit
++code 0 when every required file passes and the record's key is the grid's, 1 otherwise.
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 02749600..156edb56 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -14,10 +14,6 @@ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, bringup as b};
+ use std::time::{Duration, Instant};
+ 
+-fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+-}
+-
+ /// A named step of the bring-up, for a list run in order.
+ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ 
+@@ -25,14 +21,14 @@ pub(super) type Stage<'a> = (&'a str, &'a dyn Fn() -> Result<(), String>);
+ const STEPS: [&str; 5] = ["power", "clock", "fpga", "pcie", "adc"];
+ 
+ pub(super) fn run(args: &[String]) -> i32 {
+-    let Some(code) = opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()) else {
++    let Some(code) = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()) else {
+         eprintln!(
+             "oos-fpgad bringup: --hw-code N is needed: the hardware code tools/mho-check.py reported under the stock \
+              system (3 on every unit so far)"
+         );
+         return 2;
+     };
+-    let until = opt(args, "--until").unwrap_or("adc");
++    let until = super::opt(args, "--until").unwrap_or("adc");
+     let Some(last) = STEPS.iter().position(|s| *s == until) else {
+         eprintln!("oos-fpgad bringup: --until takes one of {:?}", STEPS);
+         return 2;
+diff --git a/fpgad/src/mho/calfiles.rs b/fpgad/src/mho/calfiles.rs
+new file mode 100644
+index 00000000..0ebc45c4
+--- /dev/null
++++ b/fpgad/src/mho/calfiles.rs
+@@ -0,0 +1,234 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! `oos-fpgad calfiles`: the unit's calibration files read and checked (hal/src/mho/calfiles.rs), read only. Per file
++//! its size, whether its CRCs and lengths pass and its record counts; then the record of `cal_vertical.hex` that CH4
++//! at 1 MOhm, 50 mV/div and full bandwidth selects (bank, channel, index). The values of a unit's records are printed
++//! only with `--values`: they are the unit's calibration and stay on it.
++
++use oos_hal::mho::calfiles as c;
++use std::io::Write;
++
++/// The setting whose record is shown: CH4 alone at 1 MOhm, 50 mV/div, full bandwidth (the first target of the
++/// acquisition, docs/protocols/mho-calibration.md).
++const CHANNEL: usize = 3;
++const SCALE_NV: i64 = 50_000_000;
++
++pub(super) fn run(args: &[String]) -> i32 {
++    let dirs: Vec<String> = match super::opt(args, "--dir") {
++        Some(d) => vec![d.to_string()],
++        None => vec![c::DATA_DIR.into(), c::DEFAULT_DIR.into()],
++    };
++    let p = oos_hal::model::platform();
++    let model = match super::opt(args, "--model") {
++        Some(m) => match oos_hal::mho::target::MODEL_TABLE.iter().find(|e| e.0.eq_ignore_ascii_case(m)) {
++            Some(e) => (e.0.to_string(), e.1, "given"),
++            None => {
++                eprintln!("oos-fpgad calfiles: --model takes one of MHO934, MHO954, MHO984, MHO98");
++                return 2;
++            }
++        },
++        None => (p.caps.name.clone(), p.caps.rated_bw_mhz, source(&p.source)),
++    };
++    let dirs: Vec<&str> = dirs.iter().map(|d| d.as_str()).collect();
++    let ok = report(&dirs, &model, args.iter().any(|a| a == "--values"), &mut std::io::stdout());
++    if ok {
++        0
++    } else {
++        1
++    }
++}
++
++fn source(s: &oos_hal::model::Source) -> &'static str {
++    match s {
++        oos_hal::model::Source::Vendor => "vendor.bin",
++        oos_hal::model::Source::Forced => "forced",
++        oos_hal::model::Source::Assumed => "assumed: no readable vendor.bin",
++    }
++}
++
++/// Reports every file of `c::FILES` in each of `dirs` (a file absent from a directory other than the first is left
++/// out: the stock defaults hold only some; the other directories are advisory and do not count), then the CH4 record.
++/// True when every required file of the first directory is there and passes, an optional one there is absent or
++/// passes (a file that is there but cannot be read fails, optional or not), and the record's key is the grid's.
++fn report(dirs: &[&str], model: &(String, u32, &str), values: bool, out: &mut impl Write) -> bool {
++    let _ = writeln!(
++        out,
++        "calfiles: the calibration files in {}, read only (nothing is written){}",
++        dirs.join(" and "),
++        if values { "" } else { "; no values without --values" }
++    );
++    let (mut good, mut bad) = (0, 0);
++    let mut first: Vec<Option<Vec<u8>>> = Vec::new();
++    for (i, d) in dirs.iter().enumerate() {
++        for f in &c::FILES {
++            let path = format!("{}/{}", d, f.name);
++            let bytes = std::fs::read(&path);
++            let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
++            let line = match &bytes {
++                Err(e) if i > 0 && absent(e) => None,
++                Err(e) if i > 0 => Some(format!("{}: unreadable ({}; advisory: the defaults do not count)", path, e.kind())),
++                Err(e) if !f.required && absent(e) => Some(format!("{}: absent (optional: no unit seen has it)", path)),
++                Err(e) => {
++                    bad += 1;
++                    Some(format!("{}: {} ({})", path, if absent(e) { "MISSING" } else { "UNREADABLE" }, e.kind()))
++                }
++                Ok(b) => Some(match c::check(f, b) {
++                    Ok(k) => {
++                        good += (i == 0 && f.required) as usize;
++                        let mut what: Vec<String> = f.records.iter().map(|r| format!("{} {}", r.0, r.2)).collect();
++                        if f.spare() > 0 {
++                            what.push(format!("{} bytes without a known use", f.spare()));
++                        }
++                        if k.trailing > 0 {
++                            what.push(format!("{} bytes after the payload (taken, as the stock loader does)", k.trailing));
++                        }
++                        format!("{}: {} bytes, CRC ok, {}", path, b.len(), what.join(", "))
++                    }
++                    Err(e) => {
++                        bad += (i == 0) as usize;
++                        let note = if i > 0 { " (advisory: the defaults do not count)" } else { "" };
++                        format!("{}: {} bytes, FAILED: {}{}", path, b.len(), e, note)
++                    }
++                }),
++            };
++            if let Some(l) = line {
++                let _ = writeln!(out, "{}", l);
++            }
++            if i == 0 {
++                first.push(bytes.ok().filter(|b| c::check(f, b).is_ok()));
++            }
++        }
++    }
++    let required = c::FILES.iter().filter(|f| f.required).count();
++    let _ = writeln!(
++        out,
++        "calfiles: {} of {} required files in {} pass; {} failed or missing",
++        good, required, dirs[0], bad
++    );
++    let Some(sel) = c::model_selector(model.1) else {
++        let _ = writeln!(out, "calfiles: model {} ({}): no bandwidth selector known", model.0, model.2);
++        return false;
++    };
++    let _ = writeln!(out, "calfiles: model {} ({}), full-bandwidth selector {}", model.0, model.2, sel);
++    let s = c::select(sel, false, CHANNEL, SCALE_NV).expect("CH4 at 50 mV/div is in the table");
++    let _ = write!(
++        out,
++        "calfiles: CH4, 1 MOhm, 50 mV/div, full bandwidth: selector {}, bank {}, channel {}, record {} (grid key {} nV/div)",
++        s.selector, s.bank, s.channel, s.slot, s.key_nv
++    );
++    let vertical = first[0].as_deref().and_then(|b| c::record(&b[c::PREFIX..], &s));
++    match vertical {
++        Some(r) => {
++            let _ = writeln!(out, "; the record's key {} the grid's", if r.key == s.key_nv { "is" } else { "is NOT" });
++            if values {
++                let _ = writeln!(
++                    out,
++                    "calfiles: record: input gain {}, VGA {}, ATT {}, SGA {}, SGAR {}, MUX {}, MUXR {}, digital gain {}, \
++                     offset-DAC zero {}",
++                    r.g[0], r.g[1], r.g[2], r.g[3], r.g[4], r.g[5], r.g[6], r.gain, r.zero
++                );
++                let lsb = first[1].as_deref().and_then(|b| c::lsb(&b[c::PREFIX..], false, CHANNEL, r.g[0] as usize));
++                let _ = writeln!(
++                    out,
++                    "calfiles: cal_lsb.hex for that input gain: {}",
++                    lsb.map_or("-".into(), |v| format!("{} V per count", v))
++                );
++            }
++            bad == 0 && r.key == s.key_nv
++        }
++        None => {
++            let _ = writeln!(out, "; no checked cal_vertical.hex in {} to read it from", dirs[0]);
++            false
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn dir(name: &str) -> String {
++        let d = std::env::temp_dir().join(format!("oos-calfiles-{}-{}", name, std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(&d).unwrap();
++        d.to_string_lossy().into_owned()
++    }
++
++    /// Synthetic files of the right sizes (a counter, nothing of a unit's), and the CH4 record with the grid's key and
++    /// marker values that must not appear without --values.
++    fn fill(d: &str) {
++        for f in &c::FILES {
++            let mut p: Vec<u8> = (0..f.payload).map(|i| (i % 13) as u8).collect();
++            if f.name == "cal_vertical.hex" {
++                let s = c::select(17, false, CHANNEL, SCALE_NV).unwrap();
++                let o = c::vertical_offset(s.bank, s.channel, s.slot).unwrap();
++                p[o..o + 8].copy_from_slice(&SCALE_NV.to_le_bytes());
++                p[o + 0x30..o + 0x34].copy_from_slice(&31337i32.to_le_bytes());
++            }
++            std::fs::write(format!("{}/{}", d, f.name), oos_hal::dho::calfile::build(&p, (2026, 12, 6, 0, 0, 0)))
++                .unwrap();
++        }
++    }
++
++    fn run_report(dirs: &[&str], values: bool) -> (bool, String) {
++        let mut out = Vec::new();
++        let ok = report(dirs, &("MHO984".into(), 800, "given"), values, &mut out);
++        (ok, String::from_utf8(out).unwrap())
++    }
++
++    // Break it catches: a unit's value printed without --values, a bad file counted as good, a missing file not
++    // reported, the record not checked against the grid.
++    #[test]
++    fn the_report_names_each_file_and_the_record_without_values() {
++        let d = dir("good");
++        fill(&d);
++        let (ok, text) = run_report(&[&d], false);
++        assert!(ok, "{}", text);
++        assert!(text.contains("6 of 6 required files") && text.contains("0 failed"), "{}", text);
++        assert!(text.contains("bank 3, channel 3, record 430") && text.contains("key is the grid's"), "{}", text);
++        assert!(!text.contains("31337"), "no values without --values: {}", text);
++        let (_, text) = run_report(&[&d], true);
++        assert!(text.contains("offset-DAC zero 31337"), "{}", text);
++
++        let mut b = std::fs::read(format!("{}/cal_adc.hex", d)).unwrap();
++        b[40] ^= 1;
++        std::fs::write(format!("{}/cal_adc.hex", d), b).unwrap();
++        std::fs::remove_file(format!("{}/AdcStray2.hex", d)).unwrap();
++        std::fs::remove_file(format!("{}/cal_la.hex", d)).unwrap();
++        let (ok, text) = run_report(&[&d], false);
++        assert!(!ok);
++        assert!(text.contains("cal_adc.hex: 1964 bytes, FAILED: payload CRC bad"), "{}", text);
++        assert!(text.contains("AdcStray2.hex: absent (optional"), "{}", text);
++        assert!(text.contains("cal_la.hex: MISSING"), "{}", text);
++        assert!(text.contains("4 of 6 required files") && text.contains("2 failed or missing"), "{}", text);
++        // an optional file missing is no failure
++        let d2 = dir("optional");
++        fill(&d2);
++        std::fs::remove_file(format!("{}/cal_ddr.hex", d2)).unwrap();
++        assert!(run_report(&[&d2], false).0);
++        // an optional file that is there but cannot be read (a folder in its place) fails
++        std::fs::create_dir(format!("{}/cal_ddr.hex", d2)).unwrap();
++        let (ok, text) = run_report(&[&d2], false);
++        assert!(!ok && text.contains("cal_ddr.hex: UNREADABLE"), "{}", text);
++        std::fs::remove_dir_all(&d2).unwrap();
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++
++    #[test]
++    fn a_record_whose_key_is_not_the_grids_fails_and_an_empty_default_directory_is_quiet() {
++        let d = dir("key");
++        fill(&d);
++        let path = format!("{}/cal_vertical.hex", d);
++        let mut p = std::fs::read(&path).unwrap()[c::PREFIX..].to_vec();
++        let o = c::vertical_offset(3, 3, 430).unwrap();
++        p[o..o + 8].copy_from_slice(&49_000_000i64.to_le_bytes());
++        std::fs::write(&path, oos_hal::dho::calfile::build(&p, (2026, 12, 6, 0, 0, 0))).unwrap();
++        let empty = dir("empty");
++        let (ok, text) = run_report(&[&d, &empty], false);
++        assert!(!ok && text.contains("key is NOT the grid's"), "{}", text);
++        assert!(!text.lines().any(|l| l.starts_with(&empty)), "files missing from the defaults are not listed: {}", text);
++        std::fs::remove_dir_all(&d).unwrap();
++        std::fs::remove_dir_all(&empty).unwrap();
++    }
++}
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index d111a5c3..5db406e9 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -21,13 +21,24 @@
+ //!       start (`--capture-all`, default /oos/mho-capture.txt) or a recipe (default /oos/mho-recipe.txt) it runs the
+ //!       recipe instead (hal/src/mho/recipe.rs). Volatile. Not yet verified on hardware.
+ //!
++//!   oos-fpgad calfiles [--values] [--dir DIR] [--model NAME]
++//!       the unit's calibration files under /rigol/data (and the stock defaults), read only: per file its size,
++//!       whether its CRCs and length pass and its record counts, then the record of cal_vertical.hex that CH4 at
++//!       1 MOhm, 50 mV/div and full bandwidth selects; the record's values only with `--values` (docs/mho.md).
++//!
+ //! Every other command but `model` (answered by the neutral part) and `help` is refused.
+ 
+ #[cfg(target_os = "linux")]
+ mod bringup;
++mod calfiles;
+ #[cfg(target_os = "linux")]
+ mod start;
+ 
++/// The value after option `k` in `args`.
++fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
++    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
++}
++
+ /// Runs `cmd`: `help` prints what this build does; `bringup` the step above; every other command is refused with exit
+ /// code 3.
+ pub(crate) fn run(cmd: &str, args: &[String]) {
+@@ -37,7 +48,8 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|adc] \
+                  [--yes]` is the first bring-up step, `mho-start --snapshot FILE [--dry] [--yes]` the first acquisition from \
+-                 the unit's snapshot, both by hand only (docs/mho.md). Nothing else drives {} hardware.",
++                 the unit's snapshot, both by hand only (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
++                 files, read only. Nothing else drives {} hardware.",
+                 family, family
+             );
+         }
+@@ -51,6 +63,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+                 std::process::exit(3);
+             }
+         }
++        "calfiles" => std::process::exit(calfiles::run(args)),
+         "mho-start" => {
+             #[cfg(target_os = "linux")]
+             std::process::exit(start::run(args));
+diff --git a/fpgad/src/mho/start.rs b/fpgad/src/mho/start.rs
+index de8b4ef3..f6a894fd 100644
+--- a/fpgad/src/mho/start.rs
++++ b/fpgad/src/mho/start.rs
+@@ -38,17 +38,13 @@ const DONE_MS: u64 = 2000;
+ /// How long the read-out may take before the run gives up on it.
+ const READ_S: u64 = 10;
+ 
+-fn opt<'a>(args: &'a [String], k: &str) -> Option<&'a str> {
+-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).map(|s| s.as_str())
+-}
+-
+ pub(super) fn run(args: &[String]) -> i32 {
+     println!(
+         "mho-start: {} ({})",
+         REVISION,
+         std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()
+     );
+-    let file = opt(args, "--snapshot").unwrap_or(DEFAULT_FILE);
++    let file = super::opt(args, "--snapshot").unwrap_or(DEFAULT_FILE);
+     let s =
+         match std::fs::read_to_string(file).map_err(|e| format!("{}: {}", file, e)).and_then(|t| Snapshot::parse(&t)) {
+             Ok(s) => s,
+@@ -57,9 +53,9 @@ pub(super) fn run(args: &[String]) -> i32 {
+                 return 2;
+             }
+         };
+-    let init_file = opt(args, "--init").unwrap_or(DEFAULT_INIT);
++    let init_file = super::opt(args, "--init").unwrap_or(DEFAULT_INIT);
+     let init = match std::fs::read_to_string(init_file) {
+-        Err(_) if opt(args, "--init").is_none() => {
++        Err(_) if super::opt(args, "--init").is_none() => {
+             println!(
+                 "mho-start: no {} (mho-check.py --afe-init): the front ends get the snapshot's words only",
+                 init_file
+@@ -100,12 +96,12 @@ pub(super) fn run(args: &[String]) -> i32 {
+             return 2;
+         }
+     };
+-    let code = opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).or(s.hwcode);
++    let code = super::opt(args, "--hw-code").and_then(|c| c.parse::<u32>().ok()).or(s.hwcode);
+     let Some((table, image)) = code.and_then(|c| Some((b::clock_table(c)?, acq::fpga_image(c)?))) else {
+         eprintln!("oos-fpgad mho-start: no clock table or FPGA image for hardware code {:?} (--hw-code N)", code);
+         return 2;
+     };
+-    let n = opt(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(4000u32);
++    let n = super::opt(args, "--n").and_then(|v| v.parse().ok()).unwrap_or(4000u32);
+     println!(
+         "mho-start: snapshot {} of an {}, CH{} at {} V/div, {} s/div; hardware code {}",
+         file,
+@@ -248,9 +244,9 @@ fn read_optional<T>(
+     default: &str,
+     parse: fn(&str) -> Result<T, String>,
+ ) -> Result<Option<T>, String> {
+-    let file = opt(args, key).unwrap_or(default);
++    let file = super::opt(args, key).unwrap_or(default);
+     match std::fs::read_to_string(file) {
+-        Err(_) if opt(args, key).is_none() => Ok(None),
++        Err(_) if super::opt(args, key).is_none() => Ok(None),
+         r => r
+             .map_err(|e| format!("{}: {}", file, e))
+             .and_then(|t| parse(&t))
+diff --git a/hal/src/dho/afe.rs b/hal/src/dho/afe.rs
+index adfe87aa..ea9d254b 100644
+--- a/hal/src/dho/afe.rs
++++ b/hal/src/dho/afe.rs
+@@ -39,6 +39,23 @@ pub struct Rec {
+     pub last: i32,
+ }
+ 
++impl Rec {
++    /// The record in the first 56 bytes of `b` (little-endian fields; the MHO900's records have the same layout).
++    pub fn from_bytes(b: &[u8]) -> Rec {
++        let mut g = [0; 8];
++        for (k, x) in g.iter_mut().enumerate() {
++            *x = i32::from_le_bytes(crate::bytes_at(b, 8 + 4 * k));
++        }
++        Rec {
++            key: i64::from_le_bytes(crate::bytes_at(b, 0)),
++            g,
++            gain: f64::from_le_bytes(crate::bytes_at(b, 40)),
++            zero: i32::from_le_bytes(crate::bytes_at(b, 48)),
++            last: i32::from_le_bytes(crate::bytes_at(b, 52)),
++        }
++    }
++}
++
+ const HDR: usize = 28;
+ 
+ /// One block group of cal_vertical: four channels of 801 records.
+@@ -124,18 +141,7 @@ impl Cal {
+         let stride = vertical_stride(self.vertical.len() - HDR);
+         let groups = ((self.vertical.len() - HDR) / (GROUP_RECS * stride)).max(1);
+         let o = HDR + ((var.min(groups - 1) * 4 + ch) * 801 + idx) * stride;
+-        let b = &self.vertical[o..o + 56];
+-        let mut g = [0; 8];
+-        for (k, x) in g.iter_mut().enumerate() {
+-            *x = i32::from_le_bytes(crate::bytes_at(b, 8 + 4 * k));
+-        }
+-        Rec {
+-            key: i64::from_le_bytes(crate::bytes_at(b, 0)),
+-            g,
+-            gain: f64::from_le_bytes(crate::bytes_at(b, 40)),
+-            zero: i32::from_le_bytes(crate::bytes_at(b, 48)),
+-            last: i32::from_le_bytes(crate::bytes_at(b, 52)),
+-        }
++        Rec::from_bytes(&self.vertical[o..o + 56])
+     }
+ 
+     /// V per offset-DAC code of channel `ch` on input-gain path `ig` (cal_lsb, factory only).
+diff --git a/hal/src/mho/calfiles.rs b/hal/src/mho/calfiles.rs
+new file mode 100644
+index 00000000..7fc06e8f
+--- /dev/null
++++ b/hal/src/mho/calfiles.rs
+@@ -0,0 +1,347 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The MHO900's calibration files under `/rigol/data`, read and checked (docs/protocols/mho-calibration.md): the
++//! container of each file (a checked stream: a 28-byte prefix with a CRC32 of its header and one of its payload), the
++//! payload size the stock loader expects, the records each file holds, and the record of `cal_vertical.hex` that a
++//! setting selects (bank, channel, record index). Read only: nothing here writes a file, and the stock files are the
++//! unit's own, never in OOS (ADR 0013). `oos-fpgad calfiles` prints what this finds without the values.
++//!
++//! How it is known: the container, the sizes, the layouts and the selection rule are the stock software's (its
++//! loader and its vertical service); the units' files pass these checks under the stock system, and an MHO984's
++//! under OOS (**verified on the unit**, hardware code 3).
++
++use crate::dho::afe::Rec;
++
++/// Where the stock system keeps the unit's calibration, and the copies its loaders fall back to.
++pub const DATA_DIR: &str = "/rigol/data";
++pub const DEFAULT_DIR: &str = "/rigol/data/default";
++
++/// The 28-byte prefix of a checked stream: header CRC, header length (20), the 20-byte header (version, time,
++/// payload length, payload CRC).
++pub const PREFIX: usize = 28;
++
++/// A checked stream of the unit: its name, the payload size the stock loader requires, its records in the order of
++/// the payload, each as (count, bytes per record, what they are), and whether every unit has it. Bytes after the
++/// records have no known use. The stock software loads all of them, but only six are on the units seen so far: the
++/// others are written by calibrations those units never ran (EXT, DDR, Stray, clock trim), and their loaders go on
++/// without them.
++pub struct File {
++    pub name: &'static str,
++    pub payload: usize,
++    pub records: &'static [(usize, usize, &'static str)],
++    pub required: bool,
++}
++
++impl File {
++    /// The bytes of the payload after its records (no known use).
++    pub fn spare(&self) -> usize {
++        self.payload - self.records.iter().map(|r| r.0 * r.1).sum::<usize>()
++    }
++}
++
++/// The checked streams of `/rigol/data` (the generators' record streams have another container and are not here).
++pub const FILES: [File; 13] = [
++    File {
++        name: "cal_vertical.hex",
++        payload: 1_794_240,
++        records: &[(BANKS * CHANNELS * SLOTS, RECORD, "vertical records (10 banks, 4 channels, 801 scales)")],
++        required: true,
++    },
++    File {
++        name: "cal_lsb.hex",
++        payload: 192,
++        records: &[(24, 8, "offset-DAC coefficients (binary64, V per count)")],
++        required: true,
++    },
++    File {
++        name: "cal_adc.hex",
++        payload: 1936,
++        records: &[(11, 0x70, "ADC correction banks"), (4, 0x40, "SPU fine-gain banks")],
++        required: true,
++    },
++    File {
++        name: "cal_afe_zero.hex",
++        payload: 560,
++        records: &[(4, 0x8c, "channel blocks of 35 zero words")],
++        required: true,
++    },
++    File {
++        name: "cal_afe_bandwidth.hex",
++        payload: 320,
++        records: &[(4, 0x50, "channel blocks of 20 bandwidth words")],
++        required: true,
++    },
++    File { name: "cal_la.hex", payload: 8, records: &[(2, 4, "logic threshold codes")], required: true },
++    File { name: "cal_clock.hex", payload: 8, records: &[(2, 4, "clock-PWM codes")], required: false },
++    File { name: "cal_ext.hex", payload: 160, records: &[(2, 0x50, "EXT level rows")], required: false },
++    File { name: "cal_ddr.hex", payload: 48, records: &[(1, 48, "block of six DDR codes")], required: false },
++    File { name: "AdcStray0.hex", payload: 3648, records: STRAY, required: false },
++    File { name: "AdcStray1.hex", payload: 3648, records: STRAY, required: false },
++    File { name: "AdcStray2.hex", payload: 3648, records: STRAY, required: false },
++    File { name: "AdcStray3.hex", payload: 3648, records: STRAY, required: false },
++];
++
++const STRAY: &[(usize, usize, &str)] = &[(19, 0xc0, "scale-class blocks")];
++
++/// Why a file fails, in the order the stock loader checks: the size against the expected payload first, then the
++/// header length, the header CRC, the declared payload length and the payload CRC.
++#[derive(Debug, PartialEq, Eq)]
++pub enum Error {
++    /// the file is shorter than the prefix and the expected payload
++    Short { size: usize, need: usize },
++    /// the header length is not 20
++    Header,
++    /// the CRC over the 20-byte header does not match
++    HeaderCrc,
++    /// the header declares another payload length
++    Length { declared: usize },
++    /// the CRC over the payload does not match
++    PayloadCrc,
++}
++
++impl std::fmt::Display for Error {
++    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
++        match self {
++            Error::Short { size, need } => write!(f, "short: {} bytes, {} needed", size, need),
++            Error::Header => write!(f, "not a checked stream (header length not 20)"),
++            Error::HeaderCrc => write!(f, "header CRC bad"),
++            Error::Length { declared } => write!(f, "declares a payload of {} bytes", declared),
++            Error::PayloadCrc => write!(f, "payload CRC bad"),
++        }
++    }
++}
++
++/// A file that passed: its payload, and how many bytes follow it (the stock loader accepts them).
++pub struct Checked<'a> {
++    pub payload: &'a [u8],
++    pub trailing: usize,
++}
++
++/// Checks the bytes `d` of `f`'s file. The container is the DHO800/DHO900's (`dho::calfile::parse` checks it); the
++/// stock loader adds the size it expects for each file, and checks it first.
++pub fn check<'a>(f: &File, d: &'a [u8]) -> Result<Checked<'a>, Error> {
++    use crate::dho::calfile::{parse, Error as E};
++    let need = PREFIX + f.payload;
++    if d.len() < need {
++        return Err(Error::Short { size: d.len(), need });
++    }
++    let p = parse(d).map_err(|e| match e {
++        E::Short => Error::Short { size: d.len(), need },
++        E::HeaderSize => Error::Header,
++        E::HeaderCrc => Error::HeaderCrc,
++        E::Length | E::PayloadCrc => match crate::try_bytes_at(d, 20).map(|b| u32::from_le_bytes(b) as usize) {
++            Some(n) if n != f.payload => Error::Length { declared: n },
++            _ => Error::PayloadCrc,
++        },
++    })?;
++    if p.len() != f.payload {
++        return Err(Error::Length { declared: p.len() });
++    }
++    Ok(Checked { payload: p, trailing: d.len() - PREFIX - p.len() })
++}
++
++/// `cal_vertical.hex`: banks of four channel arrays of 801 records of 56 bytes.
++pub const BANKS: usize = 10;
++pub const CHANNELS: usize = 4;
++pub const SLOTS: usize = 801;
++pub const RECORD: usize = 0x38;
++const CHANNEL_STRIDE: usize = SLOTS * RECORD;
++const BANK_STRIDE: usize = CHANNELS * CHANNEL_STRIDE;
++
++/// The payload offset of a record, or None outside the table.
++pub fn vertical_offset(bank: usize, channel: usize, slot: usize) -> Option<usize> {
++    (bank < BANKS && channel < CHANNELS && slot < SLOTS)
++        .then_some(bank * BANK_STRIDE + channel * CHANNEL_STRIDE + slot * RECORD)
++}
++
++/// The stock bandwidth selector of a model's full bandwidth, from its rated bandwidth in MHz (the stock labels:
++/// 12 is 350 MHz, 14 is 500, 17 is 800, 18 is 1000).
++pub fn model_selector(rated_mhz: u32) -> Option<u32> {
++    match rated_mhz {
++        350 => Some(12),
++        500 => Some(14),
++        800 => Some(17),
++        1000 => Some(18),
++        _ => None,
++    }
++}
++
++/// The selector the stock services pass to the vertical setting for a full-bandwidth request at `scale_nv` (input
++/// referred): 2 up to 0.2 mV/div, 10 up to 0.5 mV/div, else the model's, where at 1 MOhm the 800 MHz and 1 GHz models
++/// take 14.
++pub fn effective_selector(model: u32, fifty_ohm: bool, scale_nv: i64) -> u32 {
++    match scale_nv {
++        ..=200_000 => 2,
++        200_001..=500_000 => 10,
++        _ if !fifty_ohm && matches!(model, 17 | 18) => 14,
++        _ => model,
++    }
++}
++
++/// The bank of `cal_vertical.hex` for a bandwidth selector: 0 to 4 at 1 MOhm, 5 to 9 at 50 Ohm; a selector outside
++/// the table takes the last bank of its impedance, as the stock software does.
++pub fn bank(selector: u32, fifty_ohm: bool) -> usize {
++    let b = match selector {
++        2 => 0,
++        9 | 10 => 1,
++        12 => 2,
++        14 => 3,
++        _ => 4,
++    };
++    b + if fifty_ohm { 5 } else { 0 }
++}
++
++/// The record index of a scale: the first key of the 801-key grid at or above it (the stock lookup does not read the
++/// keys in the file); None above 10 V/div.
++pub fn slot(scale_nv: i64) -> Option<usize> {
++    crate::dho::afe::scale_ladder().iter().position(|&k| k >= scale_nv)
++}
++
++/// The record a setting selects, and the key the grid gives it (the loaded record's key has to be this one).
++#[derive(Debug, PartialEq, Eq, Clone, Copy)]
++pub struct Selection {
++    pub selector: u32,
++    pub bank: usize,
++    pub channel: usize,
++    pub slot: usize,
++    pub key_nv: i64,
++}
++
++/// The record of channel `channel` (0 = CH1) at `scale_nv` for a full-bandwidth request on a model of selector
++/// `model`, at 1 MOhm or 50 Ohm.
++pub fn select(model: u32, fifty_ohm: bool, channel: usize, scale_nv: i64) -> Option<Selection> {
++    let selector = effective_selector(model, fifty_ohm, scale_nv);
++    let slot = slot(scale_nv)?;
++    (channel < CHANNELS).then(|| Selection {
++        selector,
++        bank: bank(selector, fifty_ohm),
++        channel,
++        slot,
++        key_nv: crate::dho::afe::scale_ladder()[slot],
++    })
++}
++
++/// The selected record of a checked `cal_vertical.hex` payload.
++pub fn record(payload: &[u8], s: &Selection) -> Option<Rec> {
++    let o = vertical_offset(s.bank, s.channel, s.slot)?;
++    payload.get(o..o + RECORD).map(Rec::from_bytes)
++}
++
++/// The offset-DAC coefficient (V per count) of `cal_lsb.hex` for a channel and input-gain selector: at 1 MOhm
++/// `c*32 + g*8` (g 0 to 3), at 50 Ohm `0x80 + c*16 + g*8` (g 0 and 1).
++pub fn lsb(payload: &[u8], fifty_ohm: bool, channel: usize, input_gain: usize) -> Option<f64> {
++    let o = match fifty_ohm {
++        _ if channel >= CHANNELS => return None,
++        false if input_gain < 4 => channel * 32 + input_gain * 8,
++        true if input_gain < 2 => 0x80 + channel * 16 + input_gain * 8,
++        _ => return None,
++    };
++    crate::try_bytes_at(payload, o).map(f64::from_le_bytes)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dho::calfile::build;
++
++    fn file(name: &str) -> &'static File {
++        FILES.iter().find(|f| f.name == name).unwrap()
++    }
++
++    /// A synthetic file: the payload is a counter, nothing of a unit's.
++    fn synthetic(f: &File) -> Vec<u8> {
++        let p: Vec<u8> = (0..f.payload).map(|i| (i * 7 % 251) as u8).collect();
++        build(&p, (2026, 12, 6, 12, 0, 0))
++    }
++
++    #[test]
++    fn the_layouts_fit_their_payloads() {
++        for f in &FILES {
++            assert!(f.records.iter().map(|r| r.0 * r.1).sum::<usize>() <= f.payload, "{}", f.name);
++        }
++        assert_eq!(file("cal_vertical.hex").spare(), 0);
++        assert_eq!(file("cal_adc.hex").spare(), 1936 - 0x5d0, "fine-gain banks end at 0x5d0");
++        assert_eq!(FILES.iter().filter(|f| f.spare() != 0).count(), 1);
++        assert_eq!(FILES.iter().filter(|f| f.required).count(), 6);
++    }
++
++    // Break it catches: a good file refused, a file of another size taken, trailing bytes refused (the stock loader
++    // takes them).
++    #[test]
++    fn a_good_file_passes_with_its_trailing_bytes_counted() {
++        for f in &FILES {
++            let d = synthetic(f);
++            let c = check(f, &d).unwrap_or_else(|e| panic!("{}: {}", f.name, e));
++            assert_eq!((c.payload.len(), c.trailing), (f.payload, 0));
++        }
++        let mut d = synthetic(file("cal_la.hex"));
++        d.extend([0; 3]);
++        assert_eq!(check(file("cal_la.hex"), &d).map(|c| c.trailing), Ok(3));
++        assert_eq!(
++            check(file("cal_lsb.hex"), &synthetic(file("cal_la.hex"))).err(),
++            Some(Error::Short { size: 36, need: 220 })
++        );
++    }
++
++    // Break it catches: a CRC not checked, the header CRC taken for the payload's, a short file read past its end.
++    #[test]
++    fn a_bad_crc_a_short_file_and_a_wrong_header_are_refused() {
++        let f = file("cal_afe_zero.hex");
++        let good = synthetic(f);
++        let mut bad = good.clone();
++        bad[PREFIX + 100] ^= 1;
++        assert_eq!(check(f, &bad).err(), Some(Error::PayloadCrc));
++        let mut bad = good.clone();
++        bad[12] ^= 1; // the time in the header
++        assert_eq!(check(f, &bad).err(), Some(Error::HeaderCrc));
++        assert_eq!(check(f, &good[..good.len() - 1]).err(), Some(Error::Short { size: 587, need: 588 }));
++        assert_eq!(check(f, &good[..10]).err(), Some(Error::Short { size: 10, need: 588 }));
++        let mut bad = good.clone();
++        bad[4] = 0x18; // header length 24
++        assert_eq!(check(f, &bad).err(), Some(Error::Header));
++        // a good stream of 600 bytes where 560 are expected: the declared length is wrong for this file
++        let longer = build(&[0u8; 600], (2026, 12, 6, 12, 0, 0));
++        assert_eq!(check(f, &longer).err(), Some(Error::Length { declared: 600 }));
++    }
++
++    // Break it catches: the 800 MHz model's 1 MOhm demotion to 14 lost (bank 4 instead of 3), the grid's first key at
++    // or above the request missed by one, a 50 Ohm setting in a 1 MOhm bank, the small-scale selectors.
++    #[test]
++    fn the_ch4_record_at_50_mv_is_bank_3_index_430() {
++        let s = select(17, false, 3, 50_000_000).unwrap();
++        assert_eq!(s, Selection { selector: 14, bank: 3, channel: 3, slot: 430, key_nv: 50_000_000 });
++        assert_eq!(select(17, false, 3, 100_000_000).map(|s| (s.bank, s.slot)), Some((3, 480)));
++        assert_eq!(select(17, true, 3, 50_000_000).map(|s| (s.selector, s.bank)), Some((17, 9)));
++        assert_eq!(select(12, false, 0, 50_000_000).map(|s| s.bank), Some(2));
++        assert_eq!(select(14, false, 0, 49_990_000).map(|s| (s.slot, s.key_nv)), Some((430, 50_000_000)));
++        assert_eq!(select(17, false, 0, 200_000).map(|s| (s.selector, s.bank)), Some((2, 0)));
++        assert_eq!(select(17, true, 0, 500_000).map(|s| (s.selector, s.bank)), Some((10, 6)));
++        assert_eq!(select(17, false, 0, 10_000_000_001), None);
++        assert_eq!(select(17, false, 4, 50_000_000), None);
++        assert_eq!(model_selector(800), Some(17));
++        assert_eq!(model_selector(100), None);
++        assert_eq!(vertical_offset(3, 3, 430), Some(3 * 0x2bce0 + 3 * 0xaf38 + 430 * 0x38));
++        assert_eq!(vertical_offset(9, 3, 800).map(|o| o + RECORD), Some(file("cal_vertical.hex").payload));
++        assert_eq!(vertical_offset(10, 0, 0), None);
++    }
++
++    #[test]
++    fn the_selected_record_and_coefficient_are_read_where_the_layout_puts_them() {
++        let mut v = vec![0u8; file("cal_vertical.hex").payload];
++        let s = select(17, false, 3, 50_000_000).unwrap();
++        let o = vertical_offset(s.bank, s.channel, s.slot).unwrap();
++        v[o..o + 8].copy_from_slice(&50_000_000i64.to_le_bytes());
++        v[o + 8..o + 12].copy_from_slice(&1i32.to_le_bytes());
++        v[o + 0x30..o + 0x34].copy_from_slice(&(-5i32).to_le_bytes());
++        let r = record(&v, &s).unwrap();
++        assert_eq!((r.key, r.g[0], r.zero), (50_000_000, 1, -5));
++        let mut l = vec![0u8; 192];
++        l[3 * 32 + 8..3 * 32 + 16].copy_from_slice(&0.5f64.to_le_bytes());
++        l[0x80 + 3 * 16..0x80 + 3 * 16 + 8].copy_from_slice(&0.25f64.to_le_bytes());
++        assert_eq!(lsb(&l, false, 3, 1), Some(0.5));
++        assert_eq!(lsb(&l, true, 3, 0), Some(0.25));
++        assert_eq!(lsb(&l, true, 3, 2), None);
++        assert_eq!(lsb(&l, false, 4, 0), None);
++    }
++}
+diff --git a/hal/src/mho/mod.rs b/hal/src/mho/mod.rs
+index c63c9ec5..0b0f7232 100644
+--- a/hal/src/mho/mod.rs
++++ b/hal/src/mho/mod.rs
+@@ -41,6 +41,7 @@ pub mod tpu {
+ }
+ pub mod board;
+ pub mod bringup;
++pub mod calfiles;
+ pub mod counter;
+ pub mod datalines;
+ pub mod la;
+diff --git a/tools/pr-gate.sh b/tools/pr-gate.sh
+index eae354e9..05aeae59 100755
+--- a/tools/pr-gate.sh
++++ b/tools/pr-gate.sh
+@@ -44,7 +44,7 @@ hardware='^(hal/src/dho/|hal/src/mho/|hal/src/update/|ui/src/board/|fpgad/|boot/
+ # what only a run on a unit proves even for a refactoring (ADR 0042): how the scope starts and updates, and what runs
+ # live against the board with its timing (the buses, the read paths, the roll stream, self-calibration, the panel)
+ live='^(rust-toolchain\.toml$|boot/|kernel/|rootfs/|hal/src/update/|hal/src/mho/|hal/src/dho/boot/|fpgad/build\.rs$|'
+-live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start)|"
++live="${live}fpgad/src/bin/oos_update/|fpgad/src/(bin/(oos-update|mho-poll)|main|pcie|mho/(mod|bringup|start|calfiles)|"
+ live="${live}dho/(mod|board|afg|bringup|roll|selfcal|tool))\.rs$|ui/src/board/|"
+ live="${live}hal/src/dho/(bus|gpio|lines|panel|board|selfcal|coretrim|levels)\.rs$|hal/src/dho/seq/exec\.rs$)"
+ # what the comparison's live run proves of the board code (ADR 0053, ADR 0073): the files whose every path of the loop

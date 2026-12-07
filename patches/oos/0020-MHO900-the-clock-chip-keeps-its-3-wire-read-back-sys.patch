@@ -1,0 +1,705 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sun, 6 Dec 2026 04:27:04 +0100
+Subject: [PATCH] MHO900: the clock chip keeps its 3-wire read-back,
+ sysref_reset is pulsed before its table, and its lock is read
+
+The MHO900's sample clock is a TI LMK04826. Its ID registers read the
+LMK0482x family's product ID (0x004, 0x005) and vendor ID (0x00c,
+0x00d) and, in 0x006, the mask revision 37 that the data sheet (TI
+SNAS605AS, table 16) gives for the LMK04826. OOS called the part an
+LMK04821 and the bring-up compared the vendor ID only, read 0x003 (the
+device type, the same for the whole family) instead of the mask
+revision, and wrote the unit's table as it is.
+
+The stock start's clock program (spi2pll, run by the start script)
+does three things more: it reads 0x004, 0x005, 0x006, 0x00c and 0x00d
+and writes nothing unless each holds the LMK04826's value; it sets
+sysref_reset to 1 for 1 ms and back to 0 before the table; and it
+clears bit 4 in every word of register 0 before it sends it. That bit
+is SPI_3WIRE_DIS: set, it turns off the 3-wire mode, the read-back on
+the one data line through which the bring-up reads the chip. The
+units' tables set it in register 0. After the table spi2pll reads
+0x16e and 0x183 (PLL2 lock detect in bit 1, a latched loss of lock in
+bit 2) and logs them without testing them.
+
+The clock step now does the same: the five ID registers against the
+data sheet's values (bringup::check_id), the sysref_reset pulse
+(SYSREF_PULSE_US), every word of register 0 without SPI_3WIRE_DIS
+(bringup::chip_word). Afterwards it reads the five registers again and
+the lock read-back, and it fails unless the ID is the LMK04826's again
+and the read-back is valid and good (bringup::pll2_lock): the data
+sheet makes 0x183 valid only while a status pin's multiplexer selects
+the PLL2 lock detect (PLL1_LD_MUX in 0x15f or PLL2_LD_MUX in 0x16e,
+bits 7:3, value 2), bit 0 set holds the loss latch clear (a loss could
+not be seen), then bit 1 must be set and bit 2 clear; the message tells
+an invalid read-back, a latch held clear, no lock and a latched loss
+apart. The stock start goes on whatever it reads. mho-start's bring-up
+runs the same step.
+
+When the start by hand fails there (or anywhere before a frame is read),
+the screen stays on the demo signal, as before, and now System info
+says why: oos-mho-live leaves the start's last RESULT line in RAM
+(/tmp/oos-mho-start.result, acq::START_RESULT), which a later start
+that reads a frame replaces, and the MHO900's Board::start_failure
+(acq::start_failure) puts it under "Acquisition start" (a new Board
+method, None by default and on the DHO800/DHO900).
+
+The part is named LMK04826 in hal/src/mho/bringup.rs, docs/mho.md and
+docs/protocols/mho-acquisition.md, whose section 1 now describes the
+stock start's clock sequence.
+
+Tests (hal, OOS_BOARD=mho, synthetic words): register 0 loses bit 4 and
+keeps its reset bit, no other register loses bit 4; the five ID
+registers of an LMK04826 pass, an LMK04828's mask revision, a bus of
+0xff and a short read fail with the registers named; the lock read-back
+passes with the lock detect high, no loss latched and either
+multiplexer on the PLL2 lock detect, and fails with an apparent lock
+while neither multiplexer selects it, with the latch held clear (0x03),
+without the lock, with a loss latched or with the clear bit alone; the
+result line: a failed start gives its reason, a start that read a frame
+(also after a failure) none (hal); System info's rows of a failed start
+(ui). oos-mho-live's result file was tried with a stub oos-fpgad
+(failure, then success, no RESULT line, no snapshot).
+
+Behaviour: on the MHO900 the bring-up's clock step (also mho-start's)
+writes register 0 with bit 4 cleared, pulses sysref_reset before the
+table, and stops when the clock chip's ID is not the LMK04826's before
+or after the table or its PLL2 lock read-back is not valid and good;
+System info shows why a start by hand failed. The DHO800/DHO900 are
+unchanged.
+---
+ changelog.d/mho-clock-chip.md     |   5 +
+ changelog.d/mho-start-failure.md  |   5 +
+ docs/mho.md                       |  14 ++-
+ docs/protocols/mho-acquisition.md |  26 ++++-
+ fpgad/src/mho/bringup.rs          |  54 ++++++----
+ fpgad/src/mho/mod.rs              |   3 +-
+ hal/src/mho/acq.rs                |  29 ++++++
+ hal/src/mho/bringup.rs            | 161 +++++++++++++++++++++++++++---
+ rootfs/board/mho/bin/oos-mho-live |  16 ++-
+ ui/src/board/mho/mod.rs           |   6 ++
+ ui/src/board/mod.rs               |   5 +
+ ui/src/ui/sysinfo.rs              |  22 ++++
+ 12 files changed, 302 insertions(+), 44 deletions(-)
+ create mode 100644 changelog.d/mho-clock-chip.md
+ create mode 100644 changelog.d/mho-start-failure.md
+
+diff --git a/changelog.d/mho-clock-chip.md b/changelog.d/mho-clock-chip.md
+new file mode 100644
+index 00000000..441e5098
+--- /dev/null
++++ b/changelog.d/mho-clock-chip.md
+@@ -0,0 +1,5 @@
++Changed:
++
++- MHO900 bring-up: the clock step writes the clock chip (an LMK04826) as the stock start does: its five ID registers
++  first, a `sysref_reset` pulse, register 0 without the bit that turns its read-back off; afterwards the ID again and
++  the PLL2 lock, and it stops when either is not as expected ([MHO900](docs/mho.md)).
+diff --git a/changelog.d/mho-start-failure.md b/changelog.d/mho-start-failure.md
+new file mode 100644
+index 00000000..c0d2f042
+--- /dev/null
++++ b/changelog.d/mho-start-failure.md
+@@ -0,0 +1,5 @@
++Added:
++
++- MHO900: when the start of the acquisition board by hand (`oos-mho-live`) fails, System info shows why under
++  "Acquisition start" while the screen stays on the demo signal, until a later start reads a frame
++  ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index da02f208..899edf3d 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -200,15 +200,18 @@ where every step ran the same: both ADCs answer all 32 reads, and the ADC clock
+ | step | what it does | what it reads back |
+ |---|---|---|
+ | `power` | `adc_power`, `afe_power` = 1 (GPIO0_A1, GPIO0_A2) | |
+-| `clock` | `sysref_reset` = 0 as stock leaves it; reads the clock chip's ID registers over the 3-wire bus (GPIO1_C1..C3); only when the vendor ID is TI's (0x51 0x04) it writes the unit's own table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code) | the ID before and after |
++| `clock` | reads the clock chip's five ID registers over the 3-wire bus (GPIO1_C1..C3); only when they are an LMK04826's it pulses `sysref_reset` (GPIO1_C6: 1 for 1 ms, then 0, as the stock start does) and writes the unit's own table `/rigol/resource/conf/init_all_clock_V00_0N.txt` (N from the hardware code), register 0 with its bit 4 (`SPI_3WIRE_DIS`) cleared as the stock start sends it | the five ID registers before and after, then the PLL2 lock read-back (0x15f, 0x16e, 0x183); the step fails unless the ID is the LMK04826's both times and the read-back is valid (a status multiplexer on the PLL2 lock detect, the loss latch not held clear) and reads PLL2 locked with no loss latched |
+ | `fpga` | `fpga_power` = 1 (GPIO1_A0); PROGRAM_B (GPIO1_B5) low, then high; the unit's own image from `/rigol/FPGA` (`acq::fpga_image`) over `/dev/spidev5.0` at 25 MHz (slave serial; the name comes from the device tree's `spi5` alias, without which the port is `/dev/spidev2.0`); 5 s | INIT_B (GPIO2_C7) and DONE (GPIO2_C4) |
+ | `pcie` | the PCIe host module and `xdma.ko`, with the DHO's retries | the endpoint's device ID, then the registers of `bringup::FIRST_READS` (the same tools/mho-check.py reads under the stock system) |
+ | `adc` | nothing is written to an ADC: read transfers through the FPGA's SPI bridge (0x3000, protocols/mho-acquisition.md section 4) for registers 0x00 to 0x0f of ADC 0 and ADC 1 | the ADC clock count 0x1210 (62500 on the DHO800/DHO900), then each register's raw word, or `-` with what 0x3004 held when bit 16 (valid) was not set |
+ 
+ `--until power|clock|fpga|pcie|adc` ends after that step (`adc`, the last, without it); without `--yes` it only says what it would do and reads the
+ hardware-code straps. The hardware code is given by hand (`--hw-code 3`: what mho-check.py reported on every unit so
+-far), because how the straps map to it is not known yet. The clock chip's frame is that of its data sheet (24 bits,
+-MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The pure parts are in
++far), because how the straps map to it is not known yet. The clock chip's frame is that of its data sheet (TI
++SNAS605AS: 24 bits, MSB first, a read bit, 13 address bits, 8 data bits); it has not been recorded on a unit. The
++five ID registers, the `sysref_reset` pulse, register 0 sent without bit 4 and the lock read-back are those of the
++stock start (protocols/mho-acquisition.md, section 1). **Verified on the unit** (an MHO984, hardware code 3): the
++five ID registers read the LMK04826's values before and after the table, and PLL2 locks. The pure parts are in
+ `hal/src/mho/bringup.rs`, the steps in `fpgad/src/mho/bringup.rs`.
+ 
+ What it answers: whether the board's supplies, clock chip and FPGA come up under OOS, and whether the FPGA's registers
+@@ -219,7 +222,7 @@ its output.
+ 
+ [protocols/mho-acquisition.md](protocols/mho-acquisition.md) describes the acquisition board as the stock MHO900 system
+ uses it (**not yet verified on hardware**), and `hal/src/mho/acq.rs` keeps it as data: the start-up order (supplies on
+-GPIO0_A1, GPIO0_A2 and GPIO1_A0, the LMK04821 clock, the Kintex-7 image per hardware code, PCIe), the register blocks,
++GPIO0_A1, GPIO0_A2 and GPIO1_A0, the LMK04826 clock, the Kintex-7 image per hardware code, PCIe), the register blocks,
+ the ADCs' SPI bridge at 0x3000 and the read-out format. The main result for a port: the register window, the
+ read-out stream, the run and read-out registers of the SCU and the sample format (7500 codes per division around
+ 32768, the DHO's interleave) are the DHO800/DHO900's. OOS's decode and its measurements therefore carry over once the
+@@ -287,6 +290,9 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
+    (protocols/mho-acquisition.md, section 11). It runs `oos-fpgad mho-start --snapshot /oos/mho-snapshot.txt --yes` (the report goes
+    to `/oos/mho-start.txt`, its last line says `RESULT: IT MEASURES` when the square wave came back), then restarts
+    oos-ui on the board's frames. `oos-mho-live off` goes back to the demo signal; a power-off undoes all of it.
++   When the start reads no frame (the bring-up stopped, at the clock chip for example, or no acquisition was read),
++   the screen stays on the demo signal and System info shows the start's `RESULT` line under "Acquisition start"
++   (from `/tmp/oos-mho-start.result`, in RAM) until a later start reads a frame. **Not yet verified on hardware.**
+    From mho-dev-31 on the scope runs `oos-mho-live` by itself at every start when `/oos/mho-snapshot.txt` is there
+    (its output in `/tmp/oos-mho-live.log`); a file `/oos/mho-manual` leaves it to the owner again, and so does an
+    image built without `/etc/oos-autoacq` (`OOS_NO_AUTOACQ=1 boot/build-dev-image.sh`, as on the DHO800/DHO900;
+diff --git a/docs/protocols/mho-acquisition.md b/docs/protocols/mho-acquisition.md
+index b4cd150d..a0d1a184 100644
+--- a/docs/protocols/mho-acquisition.md
++++ b/docs/protocols/mho-acquisition.md
+@@ -21,7 +21,7 @@ depend on it. Code 1 is an early board; codes 2 and up are later ones.
+ | 3 | ADC supply | GPIO0_A1 (gpio 1) = 1 (not on code 1) |
+ | 4 | front-end supply | GPIO0_A2 (gpio 2) = 1 (not on code 1) |
+ | 5 | Ethernet PHY | Motorcomm driver, link down and up again |
+-| 6 | sample clock | a **LMK04821** on a GPIO 3-wire bus (`/dev/spi_3wires`), one register table per hardware code (codes 1, 2, 3 and up) |
++| 6 | sample clock | a **TI LMK04826** on a GPIO 3-wire bus (`/dev/spi_3wires`), one register table per hardware code (codes 1, 2, 3 and up), written by the stock program `spi2pll` |
+ | 7 | FPGA supply | GPIO1_A0 (gpio 32) = 1 |
+ | 8 | FPGA image | a Kintex-7 in slave serial mode: PROGRAM_B, INIT_B and DONE on GPIOs (`/dev/spi2k7_ctl`: GPIO1_B5, GPIO2_C7, GPIO2_C4 from the platform probe), the bitstream streamed over SPI (`/dev/spidev1.0` or `/dev/spidev5.0`: on code 3 the stock device tree enables only spi5 with its spidev, and `/dev/spidev1.0` is not there (platform probes of an MHO954 and an MHO98); `/dev/spidev5.0` on code 1); then 5 s |
+ | 9 | PCIe | `pcie-rockchip`, then `xdma`; when no `/dev/xdma0_*` appears, both are unloaded and loaded again, up to 10 times |
+@@ -38,7 +38,26 @@ bring-up of docs/mho.md reads the unit's own at run time, as it reads the FPGA i
+ stock system (platform probe). The stock clock driver takes these four lines and no others. gpio 52 (GPIO1_C4), listed
+ as `reset` beside them in the platform probe, is the DSI panel's reset, as on the DHO: under OOS the panel driver holds
+ it, and the bring-up's request for it failed with "Resource busy" on an MHO98 (verified on the unit, GitHub issue #4).
+-The frame is assumed to be the LMK04821 data sheet's.
++The frame is assumed to be the data sheet's (TI SNAS605AS, the LMK0482x family).
++
++The chip is an LMK04826: its ID registers read the family's product ID (0x004, 0x005: 0xd0 0x5b) and vendor ID
++(0x00c, 0x00d: 0x51 0x04) and the LMK04826's mask revision (0x006: 37; the LMK04821 reads 36, the LMK04828 32), the
++values of the data sheet. Before it writes the table, `spi2pll` reads these five registers and stops, writing
++nothing, unless each holds that value. Then it sets `sysref_reset` to 1 for 1 ms and back to 0 (where the line goes
++on the board is not known), and sends the table's words in file order, about 10 us apart. The tables set bit 4 in
++the words of register 0 (`R0 (INIT)` 0x000090 with the reset bit 7); bit 4 is `SPI_3WIRE_DIS`, which turns off the
++3-wire mode the chip is read back through. `spi2pll` clears it in every word of register 0, so the first goes out as
++0x80, a reset that keeps the 3-wire mode. After the table it reads 0x16e (`PLL2_LD_MUX`, what
++the Status_LD2 pin shows) and 0x183 (bit 1 the PLL2 lock detect, bit 2 a latched loss of that lock, bit 0 the clear
++bit of the latch) and logs them, 0x02 at every start (PLL2 locked, no loss latched); it goes on whatever they read.
++This is known from the stock clock program's behaviour (with its log of the starts) and the data sheet; under OOS
++**Verified on the unit** (an MHO984, hardware code 3).
++The bring-up of [mho.md](../mho.md) does the same, but goes on only with all five ID
++registers as above, before and after the table, and with a PLL2 lock read-back that is valid and good: it reads
++0x15f and 0x16e too, and goes on only when one of the two status multiplexers (`PLL1_LD_MUX`, `PLL2_LD_MUX`, bits 7:3)
++selects the PLL2 lock detect (2; the data sheet makes the read-back valid only then), bit 0 of 0x183 is clear (set,
++it holds the loss latch clear, so a loss could not be seen), bit 1 is set and bit 2 clear. The message tells these
++cases apart.
+ 
+ The FPGA image is chosen by the hardware code; the file is the unit's own under `/rigol/FPGA` (OOS may read it at run
+ time, it cannot ship it, ADR 0013):
+@@ -483,7 +502,8 @@ nothing of it driven by OOS:
+ 
+ ## 9. Open at the bench
+ 
+-- the LMK04821 settings and the ADC register set and masks (sections 1 and 4);
++- the LMK04826 settings (what each register of the unit's table sets) and the ADC register set and masks (sections 1
++  and 4);
+ - the JESD204 link values and how to see that it is up;
+ - the front ends: what the registers of section 8 mean bit by bit; how the unit's own values follow from its
+   calibration files (or, failing that, a table of them per unit taken under the stock system with `--afe`); what the
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index f298bcb2..02749600 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -3,7 +3,8 @@
+ 
+ //! `oos-fpgad bringup`: the first bring-up step of the MHO900's acquisition board, run by hand (docs/mho.md,
+ //! "Bring-up, step 1"). The stock order of docs/protocols/mho-acquisition.md, section 1: supplies of the ADCs and front
+-//! ends, the sample clock (the unit's own table over the 3-wire bus, after its ID was read back), the FPGA supply, the
++//! ends, the sample clock (the unit's own table over the 3-wire bus, after its ID was read back, then the ID and the
++//! PLL2 lock read back), the FPGA supply, the
+ //! FPGA image (the unit's own file, slave serial over spi5), PCIe, a read of the first registers, then the ADCs through
+ //! the FPGA's SPI bridge, read only. Each step says
+ //! what it saw; the first that fails ends the run. Nothing is written to a file, a flash or a partition. Not yet
+@@ -90,25 +91,34 @@ pub(super) fn power(lines: &[&str]) -> Result<(), String> {
+     Ok(())
+ }
+ 
+-/// The clock chip's 3-wire bus, driven bit by bit.
++/// The clock chip's 3-wire bus, driven bit by bit, and its `sysref_reset` line.
+ struct Pll {
+     sclk: Line,
+     cs: Line,
+     sdio: Option<Line>,
++    sysref: Line,
+ }
+ 
+ impl Pll {
+     fn open() -> Result<Pll, String> {
+         let e = |e: std::io::Error| e.to_string();
+-        // the line the stock system leaves at 0 while the clock runs
+-        drop(Line::output(b::line::SYSREF_RESET, false).map_err(e)?);
+         Ok(Pll {
+             sclk: Line::output(b::line::PLL_SCLK, false).map_err(e)?,
+             cs: Line::output(b::line::PLL_CS, true).map_err(e)?,
+             sdio: Some(Line::output(b::line::PLL_SDIO, false).map_err(e)?),
++            // the line the stock system leaves at 0 while the clock runs
++            sysref: Line::output(b::line::SYSREF_RESET, false).map_err(e)?,
+         })
+     }
+ 
++    /// `sysref_reset` 1, `SYSREF_PULSE_US`, 0: what the stock start sends before the table.
++    fn sysref_pulse(&self) -> Result<(), String> {
++        let e = |e: std::io::Error| format!("{}: {}", b::line::SYSREF_RESET, e);
++        self.sysref.set(true).map_err(e)?;
++        std::thread::sleep(Duration::from_micros(b::SYSREF_PULSE_US));
++        self.sysref.set(false).map_err(e)
++    }
++
+     fn clock_out(&self, bits: &[bool]) -> std::io::Result<()> {
+         for &bit in bits {
+             if let Some(d) = &self.sdio {
+@@ -149,8 +159,9 @@ impl Pll {
+     }
+ }
+ 
+-/// The sample clock: the chip's ID first (a wrong bus or line stops here, before anything is written), then the
+-/// unit's table, then the ID again.
++/// The sample clock: the chip's five ID registers first (a wrong bus, line or chip stops here, before anything is
++/// written), the `sysref_reset` pulse, the unit's table with register 0 keeping the 3-wire mode, then the ID again and
++/// the PLL2 lock read-back; the step fails unless both are as an LMK04826 with a locked PLL2 reads them.
+ pub(super) fn clock(table: &str) -> Result<(), String> {
+     let path = format!("{}/{}", b::CLOCK_DIR, table);
+     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path, e))?;
+@@ -159,33 +170,36 @@ pub(super) fn clock(table: &str) -> Result<(), String> {
+     let mut pll = Pll::open()?;
+     let id = |pll: &mut Pll| -> Result<Vec<u8>, String> {
+         let mut v = Vec::new();
+-        for (a, what) in b::ID_REGS {
++        for (a, what, _) in b::ID_REGS {
+             let x = pll.read(a)?;
+             println!("bringup: clock chip {:#05x} {} = {:#04x}", a, what, x);
+             v.push(x);
+         }
+         Ok(v)
+     };
+-    let before = id(&mut pll)?;
+-    if before[3..5] != b::VENDOR_ID {
+-        return Err(format!(
+-            "the clock chip's vendor ID reads {:02x} {:02x}, not {:02x} {:02x}: nothing written to it",
+-            before[3],
+-            before[4],
+-            b::VENDOR_ID[0],
+-            b::VENDOR_ID[1]
+-        ));
+-    }
++    b::check_id(&id(&mut pll)?).map_err(|e| format!("{}: nothing written to it", e))?;
++    pll.sysref_pulse()?;
++    println!("bringup: {} = 1 for {} us, then 0", b::line::SYSREF_RESET, b::SYSREF_PULSE_US);
++    let mut cleared = 0;
+     for (i, w) in words.iter().enumerate() {
+-        pll.write(*w).map_err(|e| e.to_string())?;
++        let c = b::chip_word(*w);
++        cleared += (c != *w) as usize;
++        pll.write(c).map_err(|e| e.to_string())?;
+         if i == 0 {
+             // the first word is the chip's reset (R0): let it settle
+             std::thread::sleep(Duration::from_millis(10));
+         }
+     }
+-    println!("bringup: {} words written", words.len());
++    println!(
++        "bringup: {} words written; {} of them register 0 with SPI_3WIRE_DIS (bit 4) cleared, as the stock start does",
++        words.len(),
++        cleared
++    );
+     std::thread::sleep(Duration::from_millis(100));
+-    id(&mut pll)?;
++    b::check_id(&id(&mut pll)?).map_err(|e| format!("after the table: {} (the read-back over the 3-wire bus)", e))?;
++    let (r15f, r16e) = (pll.read(b::PLL1_LD_MUX)?, pll.read(b::PLL2_LD_MUX)?);
++    let locked = b::pll2_lock(pll.read(b::PLL2_LOCK)?, r15f, r16e)?;
++    println!("bringup: {}", locked);
+     Ok(())
+ }
+ 
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index fff1d899..dc110352 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -6,7 +6,8 @@
+ //!
+ //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|adc] [--yes]
+ //!       the first bring-up step, started by hand by an owner who tests it (docs/mho.md, "Bring-up, step 1"): the
+-//!       supplies, the sample clock from the unit's own table, the FPGA from the unit's own image (volatile: lost at
++//!       supplies, the sample clock from the unit's own table (it goes on only when the clock chip reads as an LMK04826
++//!       before and after the table and its PLL2 reads locked), the FPGA from the unit's own image (volatile: lost at
+ //!       power-off), PCIe, and a read of the first registers. Not yet verified on hardware.
+ //!
+ //!   oos-fpgad mho-start [--snapshot FILE] [--init FILE] [--capture FILE] [--recipe FILE] [--hw-code N] [--n POINTS]
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 8cebd368..f64d43ff 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -112,6 +112,19 @@ pub fn fpga_image(hw_code: u32) -> Option<&'static str> {
+     }
+ }
+ 
++/// Where `oos-mho-live` leaves the `RESULT:` line of its last start of the board, in RAM (a new boot has none), for
++/// System info (`start_failure`): the owner's start fails with a reason, the screen stays on the demo signal, and the
++/// reason shows there until a later start does not fail.
++pub const START_RESULT: &str = "/tmp/oos-mho-start.result";
++
++/// Why the last start failed, from the text of `START_RESULT`: its last `RESULT:` line, unless the start read a frame
++/// (`IT MEASURES`, `a frame was read`: then oos-ui takes the board); None for a start that did not fail or no line.
++pub fn start_failure(text: &str) -> Option<String> {
++    let last = text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim();
++    let read_a_frame = last.starts_with("IT MEASURES") || last.starts_with("a frame was read");
++    (!read_a_frame).then(|| last.to_string())
++}
++
+ /// Power and detect lines of the acquisition board the stock start script drives through sysfs, in its order:
+ /// (GPIO number, name, value written). The LA probe detect is an input. None of them is named in OOS's device tree.
+ pub const POWER_LINES: [(u32, &str, Option<u8>); 4] = [
+@@ -245,6 +258,22 @@ mod tests {
+         assert_eq!(adc_read(1, 0x05), Some([(0x3000, 0x0685_0000), (0x3000, 0x0285_0000)]));
+     }
+ 
++    // Break it catches: a failed start not reported, a start that read a frame reported as failed, an earlier result
++    // taken over the last one (a failure, then a start that measured: nothing to report).
++    #[test]
++    fn the_last_start_result_says_whether_the_start_failed() {
++        let failed = "RESULT: the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)\n";
++        assert_eq!(
++            start_failure(failed).as_deref(),
++            Some("the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)")
++        );
++        assert_eq!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n"), None);
++        assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
++        assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
++        assert_eq!(start_failure("no result\n"), None);
++        assert!(start_failure("RESULT: no acquisition was read; the lines above say how far it got").is_some());
++    }
++
+     #[test]
+     fn every_hardware_code_of_the_stock_table_has_an_image() {
+         assert_eq!(fpga_image(1), Some("sparrow3_K160T.bit"));
+diff --git a/hal/src/mho/bringup.rs b/hal/src/mho/bringup.rs
+index 2be54497..e458b143 100644
+--- a/hal/src/mho/bringup.rs
++++ b/hal/src/mho/bringup.rs
+@@ -7,10 +7,13 @@
+ //! words and their frames on the 3-wire bus, and the payload of a bitstream file. `oos-fpgad bringup` runs them, only
+ //! when an owner starts it by hand.
+ //!
+-//! **Not yet verified on hardware.** The lines, the order and the files are those of the stock system (platform
+-//! probes and the start-up of section 1). The frame of the clock chip is that of its data sheet (TI LMK04821: 24 bits,
+-//! MSB first, a read/write bit, two zero bits, 13 address bits, 8 data bits; data in at the rising clock edge, read
+-//! data out after the falling one); its frames have not been recorded on a unit.
++//! **Verified on the unit** (an MHO984, hardware code 3).
++//! The lines, the order and the files are those of the stock system (platform
++//! probes and the start-up of section 1). The clock chip is a TI LMK04826: its five ID registers read as the data
++//! sheet gives them for that part (TI SNAS605AS, the LMK0482x family; the mask revision tells the LMK04826 from the
++//! LMK04821 and LMK04828), and the stock start checks them. Its frame is that of the data sheet (24 bits, MSB first, a
++//! read/write bit, two zero bits, 13 address bits, 8 data bits; data in at the rising clock edge, read data out after
++//! the falling one); its frames have not been recorded on a unit.
+ 
+ /// The GPIO lines of the bring-up, by the names OOS's device tree gives them (kernel/dts/rk3399-rigol-mho900.dts).
+ pub mod line {
+@@ -19,7 +22,8 @@ pub mod line {
+     pub const AFE_POWER: &str = "afe_power";
+     pub const FPGA_POWER: &str = "fpga_power";
+     /// The clock chip's 3-wire bus: clock, chip select (active low), the one data line, and `sysref_reset`, which
+-    /// the stock system leaves at 0. These four are all the stock clock driver takes. GPIO1_C4 next to them (the
++    /// the stock start pulses before the clock table (`SYSREF_PULSE_US`) and then leaves at 0; where the line goes on
++    /// the board is not known. These four are all the stock clock driver takes. GPIO1_C4 next to them (the
+     /// `reset` of the stock GPIO list) is the DSI panel's reset, not the clock chip's: the bring-up never touches it
+     /// (it stopped there with "Resource busy" on an MHO98, GitHub issue #4, because the panel driver holds it).
+     pub const PLL_SCLK: &str = "pll_sclk";
+@@ -97,6 +101,24 @@ pub fn parse_clock_table(text: &str) -> Result<Vec<u32>, String> {
+     Ok(words)
+ }
+ 
++/// Bit 4 of the clock chip's register 0, `SPI_3WIRE_DIS` (data sheet: set, it turns the 3-wire mode off, and with it
++/// the read-back on the one data line that the bring-up reads the chip through). The units' tables set it in both
++/// words of register 0 (the first one with the reset bit 7); the stock start's clock program (`spi2pll`) clears it in
++/// every word of register 0 before it sends it.
++pub const R0_SPI_3WIRE_DIS: u32 = 1 << 4;
++
++/// A table word as it goes to the chip: register 0 without `R0_SPI_3WIRE_DIS`, every other word as it is.
++pub fn chip_word(word: u32) -> u32 {
++    if word >> 8 == 0 {
++        word & !R0_SPI_3WIRE_DIS
++    } else {
++        word
++    }
++}
++
++/// The wait with `sysref_reset` high in the pulse the stock start sends before the table (1, this long, then 0).
++pub const SYSREF_PULSE_US: u64 = 1000;
++
+ /// The 24 bits of a word on the 3-wire bus, most significant first.
+ pub fn frame_bits(word: u32) -> [bool; 24] {
+     std::array::from_fn(|i| word >> (23 - i) & 1 != 0)
+@@ -107,18 +129,81 @@ pub fn read_word(addr: u16) -> u32 {
+     1 << 23 | (addr as u32 & 0x1fff) << 8
+ }
+ 
+-/// Registers of the clock chip that identify it (data sheet): device type, product and vendor ID, read before the
+-/// table is written so that a wrong bus or pin stops the bring-up first. (address, what).
+-pub const ID_REGS: [(u16, &str); 5] = [
+-    (0x003, "device type"),
+-    (0x004, "product ID high"),
+-    (0x005, "product ID low"),
+-    (0x00c, "vendor ID high"),
+-    (0x00d, "vendor ID low"),
++/// The clock chip's ID registers and what an LMK04826 reads there (data sheet, tables 15 to 17): the product ID
++/// 0xd05b and the vendor ID 0x5104 of the LMK0482x family, and the mask revision 37 of the LMK04826 (36 is the
++/// LMK04821's, 32 the LMK04828's). The stock start reads these five and writes nothing to a chip that answers
++/// otherwise; the bring-up reads them before the table, so that a wrong bus or pin stops it first, and after it, so
++/// that a table that turned the read-back off stops it too. (address, what, value).
++pub const ID_REGS: [(u16, &str, u8); 5] = [
++    (0x004, "product ID high", 0xd0),
++    (0x005, "product ID low", 0x5b),
++    (0x006, "mask revision", 0x25),
++    (0x00c, "vendor ID high", 0x51),
++    (0x00d, "vendor ID low", 0x04),
+ ];
+ 
+-/// The vendor ID of the data sheet (registers 0x00c, 0x00d): Texas Instruments.
+-pub const VENDOR_ID: [u8; 2] = [0x51, 0x04];
++/// The ID registers as read, in the order of `ID_REGS`, against what an LMK04826 reads: the registers that differ.
++pub fn check_id(read: &[u8]) -> Result<(), String> {
++    if read.len() != ID_REGS.len() {
++        return Err(format!("{} ID registers read, {} wanted", read.len(), ID_REGS.len()));
++    }
++    let off: Vec<String> = ID_REGS
++        .iter()
++        .zip(read)
++        .filter(|((_, _, want), got)| want != *got)
++        .map(|((a, what, want), got)| format!("{:#05x} {} {:#04x} (an LMK04826: {:#04x})", a, what, got, want))
++        .collect();
++    if off.is_empty() {
++        Ok(())
++    } else {
++        Err(format!("not an LMK04826 on the bus: {}", off.join(", ")))
++    }
++}
++
++/// The chip's PLL2 lock read-back (data sheet, table 82, register 0x183): bit 1 `RB_PLL2_LD` the PLL2 digital lock
++/// detect, bit 2 `RB_PLL2_LD_LOST` set when that lock detect falls, bit 0 `CLR_PLL2_LD_LOST`, which holds bit 2 clear
++/// while it is set (the latch is cleared by writing it 1, then 0). The read-back is valid only while one of the two
++/// status pins' multiplexers selects the PLL2 lock detect (value 2): `PLL1_LD_MUX`, bits 7:3 of 0x15f (Status_LD1,
++/// table 63), or `PLL2_LD_MUX`, bits 7:3 of 0x16e (Status_LD2, table 76). The stock start reads 0x16e and 0x183 after
++/// its table (0x02 at every logged start) and tests neither.
++pub const PLL2_LOCK: u16 = 0x183;
++pub const PLL1_LD_MUX: u16 = 0x15f;
++pub const PLL2_LD_MUX: u16 = 0x16e;
++pub const RB_PLL2_LD: u8 = 1 << 1;
++pub const RB_PLL2_LD_LOST: u8 = 1 << 2;
++pub const CLR_PLL2_LD_LOST: u8 = 1 << 0;
++/// The multiplexer value that selects the PLL2 digital lock detect.
++pub const LD_MUX_PLL2_DLD: u8 = 2;
++
++/// What the lock read-back says after the table, from 0x183, 0x15f and 0x16e: Ok only with the read-back valid (a
++/// status multiplexer on the PLL2 lock detect), the loss latch armed (bit 0 clear), the lock detect high and no loss
++/// latched. Err says which of these failed: a read-back that is not valid, a latch held clear (a loss could not have
++/// been seen), PLL2 not locked, or locked with a loss latched. The bring-up goes on only with Ok (the stock start goes
++/// on whatever it reads).
++pub fn pll2_lock(r183: u8, r15f: u8, r16e: u8) -> Result<String, String> {
++    let (mux1, mux2) = (r15f >> 3, r16e >> 3);
++    let what = format!(
++        "0x183 = {:#04x}, 0x15f = {:#04x} (PLL1_LD_MUX {}), 0x16e = {:#04x} (PLL2_LD_MUX {})",
++        r183, r15f, mux1, r16e, mux2
++    );
++    if mux1 != LD_MUX_PLL2_DLD && mux2 != LD_MUX_PLL2_DLD {
++        return Err(format!(
++            "the PLL2 lock read-back is not valid: neither status multiplexer selects the PLL2 lock detect ({})",
++            what
++        ));
++    }
++    if r183 & CLR_PLL2_LD_LOST != 0 {
++        return Err(format!(
++            "the PLL2 loss-of-lock latch is held clear (bit 0 set): a loss could not be seen ({})",
++            what
++        ));
++    }
++    match (r183 & RB_PLL2_LD != 0, r183 & RB_PLL2_LD_LOST != 0) {
++        (true, false) => Ok(format!("PLL2 locked, no loss of lock latched ({})", what)),
++        (true, true) => Err(format!("PLL2 locked now, but a loss of lock is latched ({})", what)),
++        (false, _) => Err(format!("PLL2 not locked ({})", what)),
++    }
++}
+ 
+ /// A bitstream file of the unit (`.bit`): the part it is for and the configuration data to stream. The header is a
+ /// run of fields after a fixed 13-byte start: a key (`a` design, `b` part, `c` date, `d` time) with a 16-bit big-endian
+@@ -190,6 +275,52 @@ mod tests {
+         assert!(parse_clock_table("R0 0x000090 extra").is_err());
+     }
+ 
++    // Break it catches: register 0 sent with the 3-wire mode turned off (the read-back after the table is lost), the
++    // reset bit or another bit of register 0 cleared with it, bit 4 cleared in a register other than 0.
++    #[test]
++    fn register_0_keeps_the_3_wire_mode() {
++        assert_eq!(chip_word(0x000090), 0x000080, "the reset keeps the 3-wire mode");
++        assert_eq!(chip_word(0x000010), 0x000000);
++        assert_eq!(chip_word(0x000080), 0x000080);
++        assert_eq!(chip_word(0x000002), 0x000002);
++        assert_eq!(chip_word(0x014c1f), 0x014c1f, "bit 4 of another register stays");
++        assert_eq!(chip_word(0x000110), 0x000110);
++    }
++
++    // Break it catches: a chip of the family taken for the LMK04826 (the mask revision not compared), a check of the
++    // vendor ID only, a short read taken as a match.
++    #[test]
++    fn the_id_is_the_lmk04826s_or_nothing_is_written() {
++        let id: Vec<u8> = ID_REGS.iter().map(|r| r.2).collect();
++        assert_eq!(check_id(&id), Ok(()));
++        assert_eq!(ID_REGS.map(|r| r.0), [0x004, 0x005, 0x006, 0x00c, 0x00d]);
++        let mut lmk04828 = id.clone();
++        lmk04828[2] = 32;
++        let e = check_id(&lmk04828).unwrap_err();
++        assert!(e.contains("0x006 mask revision 0x20") && !e.contains("0x00c"), "{}", e);
++        assert!(check_id(&[0xff; 5]).unwrap_err().matches(", ").count() == 4, "every register named");
++        assert!(check_id(&id[..4]).is_err());
++    }
++
++    // Break it catches: an unlocked PLL2 passed, a latched loss of lock passed, the clear bit taken for the lock, a
++    // lock read while no status multiplexer selects the PLL2 lock detect (the bit is not valid then), a lock read while
++    // the loss latch is held clear (a loss could not have been seen).
++    #[test]
++    fn the_lock_read_back_needs_a_valid_read_an_armed_latch_the_lock_and_no_loss() {
++        let (mux_pll2, mux_pll1, mux_low) = (0x13, 0x0b, 0x03); // PLL2 DLD, PLL1 DLD, logic low (push-pull)
++        assert!(pll2_lock(0x02, mux_pll1, mux_pll2).unwrap().contains("PLL2_LD_MUX 2"));
++        assert!(pll2_lock(0x02, mux_pll2, mux_low).is_ok(), "Status_LD1 on the PLL2 lock detect is valid too");
++        let invalid = pll2_lock(0x02, mux_pll1, mux_low).unwrap_err();
++        assert!(invalid.contains("not valid"), "{}", invalid);
++        assert!(pll2_lock(0x02, 0x00, 0x00).unwrap_err().contains("not valid"));
++        let held = pll2_lock(0x03, mux_pll1, mux_pll2).unwrap_err();
++        assert!(held.contains("held clear"), "{}", held);
++        assert!(pll2_lock(0x00, mux_pll1, mux_pll2).unwrap_err().contains("not locked"));
++        assert!(pll2_lock(0x06, mux_pll1, mux_pll2).unwrap_err().contains("loss of lock is latched"));
++        assert!(pll2_lock(0x04, mux_pll1, mux_pll2).unwrap_err().contains("not locked"));
++        assert!(pll2_lock(0x01, mux_pll1, mux_pll2).is_err(), "bit 0 is the clear bit, not the lock");
++    }
++
+     #[test]
+     fn frames_go_out_most_significant_bit_first() {
+         let f = frame_bits(0x80_0001);
+diff --git a/rootfs/board/mho/bin/oos-mho-live b/rootfs/board/mho/bin/oos-mho-live
+index 839af25a..ffc9004c 100755
+--- a/rootfs/board/mho/bin/oos-mho-live
++++ b/rootfs/board/mho/bin/oos-mho-live
+@@ -10,6 +10,8 @@
+ #                         of the demo signal, when a frame could be read: switch the snapshot's channel on there
+ #   oos-mho-live off      oos-ui with the demo signal again (the board stays set until power-off)
+ #
++# The start's RESULT line also goes to /tmp/oos-mho-start.result, where System info shows a failed start's reason.
++#
+ # mho-start also takes, when they are in /oos, the capture of the stock system's cold start (mho-capture.txt), the
+ # front ends' set-up (mho-afe-init.txt) and a recipe (mho-recipe.txt); oos-ui the unit's recorded settings
+ # (mho-settings.txt, mho-settings.py), with which the screen's keys set the board. A newer oos-fpgad in /oos/bin is
+@@ -30,8 +32,18 @@ if [ "${1:-}" = off ]; then
+ 	ui_with "$(/bin/oos-board ui-args)"
+ 	exit 0
+ fi
++# the last start's RESULT line, in RAM for System info (oos_hal::mho::acq::START_RESULT): a failed start leaves its
++# reason there while the screen stays on the demo signal, a later start that reads a frame replaces it
++RESULT=/tmp/oos-mho-start.result
++result() {
++	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
++}
+ SNAP=${1:-/oos/mho-snapshot.txt}
+-[ -r "$SNAP" ] || { echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2; exit 2; }
++[ -r "$SNAP" ] || {
++	echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2
++	result "RESULT: no snapshot $SNAP"
++	exit 2
++}
+ echo "oos-mho-live: $FPGAD; in /oos: $(cd /oos && ls mho-*.txt 2>/dev/null | tr '\n' ' ')"
+ # a screen on the board must let go of it first: loading the FPGA while it reads the board locks the scope up (an
+ # MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended, and the time for rcS to start it again.
+@@ -41,6 +53,8 @@ if grep -q -- '--hw' /tmp/oos-ui.args 2>/dev/null; then
+ fi
+ "$FPGAD" mho-start --snapshot "$SNAP" --yes 2>&1 | tee "$REPORT"
+ echo "oos-mho-live: the report is in $REPORT"
++last=$(grep '^RESULT:' "$REPORT" | tail -n 1)
++result "${last:-RESULT: mho-start gave no result: $(tail -n 1 "$REPORT")}"
+ grep -q '^RESULT: IT MEASURES\|^RESULT: a frame was read' "$REPORT" || {
+ 	echo "oos-mho-live: no frame was read, oos-ui stays on the demo signal"
+ 	exit 1
+diff --git a/ui/src/board/mho/mod.rs b/ui/src/board/mho/mod.rs
+index 7f758a79..32104a90 100644
+--- a/ui/src/board/mho/mod.rs
++++ b/ui/src/board/mho/mod.rs
+@@ -274,6 +274,12 @@ impl Board for Mho {
+         0
+     }
+ 
++    /// From the result line `oos-mho-live` leaves in RAM (`acq::START_RESULT`, `acq::start_failure`).
++    fn start_failure(&self) -> Option<String> {
++        let text = std::fs::read_to_string(oos_hal::mho::acq::START_RESULT).ok()?;
++        oos_hal::mho::acq::start_failure(&text)
++    }
++
+     fn temp_limits(&self) -> (f32, f32) {
+         // the SoC's (the same RK3399 as on the DHO800/DHO900); no FPGA is read
+         (85.0, 85.0)
+diff --git a/ui/src/board/mod.rs b/ui/src/board/mod.rs
+index 35b3f20f..85e1bfcf 100644
+--- a/ui/src/board/mod.rs
++++ b/ui/src/board/mod.rs
+@@ -180,6 +180,11 @@ pub trait Board: Sync + 'static {
+     // ---- board readings
+     /// the FPGA version this build expects (System info)
+     fn fpga_version(&self) -> u32;
++    /// why the last start of the acquisition board by hand failed, while the screen stays on the demo signal (System
++    /// info); None when it did not fail, ran in no start, or the board has no such start
++    fn start_failure(&self) -> Option<String> {
++        None
++    }
+     /// alarm limits (degC): SoC, FPGA
+     fn temp_limits(&self) -> (f32, f32);
+     fn thermal_zones(&self) -> Vec<Zone>;
+diff --git a/ui/src/ui/sysinfo.rs b/ui/src/ui/sysinfo.rs
+index 0cdcb562..cd3e95d4 100644
+--- a/ui/src/ui/sysinfo.rs
++++ b/ui/src/ui/sysinfo.rs
+@@ -82,6 +82,15 @@ fn bytes(b: u64) -> String {
+     si_short(b as f64, "B")
+ }
+ 
++/// The rows of a failed start of the acquisition board (`Board::start_failure`): its reason, under its own heading;
++/// none when it did not fail.
++fn start_rows(failure: Option<String>) -> Vec<Row> {
++    match failure {
++        Some(why) => vec![Row::Head("Acquisition start".into()), Row::Note(format!("failed: {}", why), RED)],
++        None => Vec::new(),
++    }
++}
++
+ /// Colour of a temperature against a warning and a limit.
+ fn temp_col(t: f32, warn: f32, limit: f32) -> Rgb {
+     if t >= limit {
+@@ -243,6 +252,7 @@ impl Ui {
+             d.push(Row::Head("Warnings".into()));
+             d.extend(p.warnings.iter().map(|w| Row::Note(w.clone(), AMBER)));
+         }
++        d.extend(start_rows(board().start_failure()));
+         d
+     }
+ 
+@@ -393,6 +403,18 @@ mod tests {
+         assert!(ui.dialog.is_none() && ui.sysinfo.rows.is_none());
+     }
+ 
++    // Break it catches: a failed start of the board left out of System info, or a start that did not fail shown there.
++    #[test]
++    fn a_failed_start_of_the_board_shows_its_reason() {
++        let rows = start_rows(Some("the bring-up stopped at clock: PLL2 not locked".into()));
++        assert!(matches!(&rows[..], [Row::Head(h), Row::Note(n, c)]
++            if h == "Acquisition start" && n == "failed: the bring-up stopped at clock: PLL2 not locked" && *c == RED));
++        assert!(start_rows(None).is_empty());
++        // the DHO800/DHO900 have no such start
++        #[cfg(oos_board = "dho")]
++        assert_eq!(board().start_failure(), None);
++    }
++
+     #[test]
+     fn trimmed_values() {
+         assert_eq!(si_trimmed(312.5e6, "Sa/s", 5), "312.5 MSa/s");

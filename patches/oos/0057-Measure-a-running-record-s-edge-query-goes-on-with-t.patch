@@ -1,0 +1,446 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 18:12:08 +0100
+Subject: [PATCH] Measure: a running record's edge query goes on with the next
+ record
+
+While the scope runs with more than 262144 points in a channel's gate,
+a query over SCPI of a measurement no row holds (:MEASure:ITEM?
+FREQuency of a channel the row measures for Pk-pk alone, or not at
+all) read 9.9E37 for as long as the scope ran, and gave a value only
+after STOP. An MHO900 at 1 M points (200 us/div at 500 MSa/s, 500
+us/div, 2 ms/div and 20 ms/div) answered so for Frequency, Period,
+Duty, Top and Base on 2026-12-07; at 100k points, measured at once,
+the same queries were right.
+
+The query asks for the record's full analysis, which the worker makes
+beside the screen; its answer comes after the next record, and while
+the settings are the same it is kept to stand in as the value of the
+record before (computing_like_last), as for a row. But the row asks
+for the next record's frame statistics alone (Ui::channel_measurement
+with basic set, channel_needs_full_analysis knowing only the rows, the
+counter and the spectrum), and those replaced the full analysis in the
+channel's cache at once. With nothing full left to stand in, every
+query found its own record replaced and answered 9.9E37. A query that
+waited while the worker measured another job was also dropped as soon
+as its record was replaced.
+
+A scalar reader already did not downgrade an outstanding edge query of
+the same record. Now, while the acquisition runs (not in roll and
+scan), it does not downgrade one asked for or finished for a record
+before with the same settings either (Ui::keeps_full_analysis). The
+poll first moves what each channel waits for to its current record (a
+waiting query of a record before, and a full analysis finished for one,
+also when the answer came while its record was still shown and nothing
+reads the next one), then gives the worker out in turn: before, a
+channel counted as waiting only with its current record, so the first
+of two channels a record behind would have been given the worker every
+time. A waiting reference now goes before the channels, since a channel
+kept in full would take the worker again at every answer. So from the
+first answer on, the channel's records are measured in full and the
+query reads the value of the record before, one worker run old, as a
+row with that measurement shows it. The code is shared by the board
+families: a DHO800/DHO900 takes the same path (not observed there).
+
+Tests:
+a_running_record_queried_for_what_the_row_does_not_hold_shows_the_value_of_the_record_before
+(1 M points at 2 ns; over the whole record, whose statistics come from
+the frame, and over the screen; measured at once and as the unit's
+frame loop does, in the background; with the Pk-pk row and with none)
+fails without the change on the first answer; it also checks that a
+changed signal is read one answer late without a query meanwhile, that
+other levels' value does not stand in and that a stopped record waits
+for its own answer. Each of
+a_running_query_that_waits_for_the_worker_goes_on_with_the_next_record,
+a_running_record_measured_in_time_is_measured_again_with_the_next_record,
+running_queried_channels_are_measured_in_turn and
+a_reference_is_measured_while_a_queried_channel_runs fails without its
+part of the poll. ui tests for both board families.
+
+Behaviour: in RUN, with more than 262144 points in a channel's gate,
+the first query of a measurement that needs the record's analysis and
+that no row holds answers 9.9E37 until its first answer; later queries
+answer the last analysis finished with the same settings, one worker
+run old, as a row does (the times of Max and Min still wait for their
+own record's). From that query on, while the scope runs and the
+settings stay the same, the channel's records are measured in full (as
+with a row of that measurement), and so are they after a row of it is
+taken away. A waiting reference is given the worker before the
+channels. STOP, roll, scan and gates up to 262144 points are
+unchanged.
+---
+ changelog.d/measure-running-query.md   |   6 +
+ docs/scpi.md                           |   2 +-
+ ui/src/ui/analysis/measure.rs          |  67 +++++---
+ ui/src/ui/channel_measurement_tests.rs | 203 +++++++++++++++++++++++++
+ wiki/Measurements-and-Analysers.md     |   4 +-
+ 5 files changed, 262 insertions(+), 20 deletions(-)
+ create mode 100644 changelog.d/measure-running-query.md
+
+diff --git a/changelog.d/measure-running-query.md b/changelog.d/measure-running-query.md
+new file mode 100644
+index 00000000..735cc96a
+--- /dev/null
++++ b/changelog.d/measure-running-query.md
+@@ -0,0 +1,6 @@
++Fixed:
++
++- While the scope runs with more than 262144 points in a channel's gate, a query over SCPI of a measurement no row
++  holds (`:MEASure:ITEM? FREQuency,CHANnel1` with no Frequency row) answers the last value measured with the same
++  settings, one measurement late, as a row shows it; it answered `9.9E37` for as long as the scope ran
++  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+diff --git a/docs/scpi.md b/docs/scpi.md
+index 604f1b45..760cb750 100644
+--- a/docs/scpi.md
++++ b/docs/scpi.md
+@@ -285,7 +285,7 @@ The example deliberately stops acquisition and retains that state. It reads one
+ | `:EYE:ITEM? <figure>` | Current configured Eye result; does not itself run one-click Auto Eye. |
+ | `:VIEW[?]` | `SCOPE|SPECTRUM|EYE|POWER|BODE|MAGNETIC|INVERTER|DPT`. |
+ 
+-Values use base units, phase in degrees from -180 to 180 and duty/overshoot in percent. Unavailable or pending numeric values use `9.9E37`, not a real measurement. A measurement of a channel whose record reached the end of the range its samples can read (4.37 divisions above or under the offset, [afe-settings.md](protocols/afe-settings.md) 4.1) is `9.9E37` when the clipping spoils it, as on the stock firmware: a clip at the top spoils what reads the top (Max, Top), at the bottom what reads the bottom (Min, Base), at either end what reads both levels or the references between them (Pk-pk, Amplitude, Overshoot, Preshoot, Rise, Fall, slew, widths, duty, the 10/50/90 % levels), at both ends what reads every sample (Mean, RMS, StdDev, Area); a trace off the screen spoils every measurement, also Freq and Period. Pk-pk, Max, Min, Mean, RMS and Freq were verified against the stock firmware on a DHO804 (00.01.05); the others are assumed by what they read (`oos_dsp::measure::Meas::clip_reads`). Only the standard measurements of one channel, rows with their own reference levels too. The demo and replayed records have no such range. Under High Res the record is filtered before it is measured, so a clipped trace may not reach the end words and a clip can go undetected. Poll pending analysis without counting it as another capture. `*OPC?` does not wait for these calculations. Long standard/reference analysis uses bounded workers; some one-off advanced fact queries remain synchronous and should not be polled at high frequency.
++Values use base units, phase in degrees from -180 to 180 and duty/overshoot in percent. Unavailable or pending numeric values use `9.9E37`, not a real measurement. A measurement of a channel whose record reached the end of the range its samples can read (4.37 divisions above or under the offset, [afe-settings.md](protocols/afe-settings.md) 4.1) is `9.9E37` when the clipping spoils it, as on the stock firmware: a clip at the top spoils what reads the top (Max, Top), at the bottom what reads the bottom (Min, Base), at either end what reads both levels or the references between them (Pk-pk, Amplitude, Overshoot, Preshoot, Rise, Fall, slew, widths, duty, the 10/50/90 % levels), at both ends what reads every sample (Mean, RMS, StdDev, Area); a trace off the screen spoils every measurement, also Freq and Period. Pk-pk, Max, Min, Mean, RMS and Freq were verified against the stock firmware on a DHO804 (00.01.05); the others are assumed by what they read (`oos_dsp::measure::Meas::clip_reads`). Only the standard measurements of one channel, rows with their own reference levels too. The demo and replayed records have no such range. Under High Res the record is filtered before it is measured, so a clipped trace may not reach the end words and a clip can go undetected. Poll pending analysis without counting it as another capture. While the scope runs (not in roll and scan), a query of a measurement that needs the record's analysis (frequency, period, widths, duty, top, base and the others with edges or levels, but not the times of Max and Min) of a channel whose gate holds more than 262144 points reads the last analysis finished with the same settings, one worker run old. The first such query that no row asks for is `9.9E37` until its first answer; from then on the channel's records are measured in full while the scope runs and the settings stay the same. `*OPC?` does not wait for these calculations. Long standard/reference analysis uses bounded workers; some one-off advanced fact queries remain synchronous and should not be polled at high frequency.
+ 
+ For the pair items `SETUP`, `HOLD`, `SETHOLD`, `FSETUP` and `FHOLD`, A is the data and B the clock, as on the
+ measurement page. They are OOS items: the stock DHO800/DHO900 programming guide has no setup or hold measurement under
+diff --git a/ui/src/ui/analysis/measure.rs b/ui/src/ui/analysis/measure.rs
+index dd65b90d..09d51611 100644
+--- a/ui/src/ui/analysis/measure.rs
++++ b/ui/src/ui/analysis/measure.rs
+@@ -468,13 +468,8 @@ impl Ui {
+         if !large || self.channel_needs_full_analysis(channel) {
+             key.basic = false;
+         }
+-        // A scalar reader must not downgrade an outstanding explicit edge query.
+-        if let Some(pending) = self.azr.ch_measure_pending[channel].get() {
+-            let mut comparable = key;
+-            comparable.basic = pending.basic;
+-            if comparable == pending && !pending.basic {
+-                key.basic = false;
+-            }
++        if key.basic && self.keeps_full_analysis(channel, key) {
++            key.basic = false;
+         }
+         if let Some(cache) = self.azr.ch_measure[channel].borrow().as_ref() {
+             let mut comparable = key;
+@@ -542,6 +537,22 @@ impl Ui {
+         Some((analysis, t0))
+     }
+ 
++    /// Whether the large record of `channel` is measured in full although its reader asks for the frame's statistics
++    /// alone (`key`). A scalar reader must not downgrade an outstanding explicit edge query; nor, while the acquisition
++    /// runs, one asked for or finished for a record before with the same settings: a full analysis asked for once (a
++    /// query over SCPI of a measurement no row holds) goes on with each record, also one nothing reads yet
++    /// (`poll_reference_measurements`), so that the last finished one stands in (`computing_like_last`) and is one
++    /// worker run old. Measured for the frame's statistics alone, the next record replaced it, and `:MEASure:ITEM?
++    /// FREQuency` read 9.9E37 for as long as the scope ran (an MHO900 at 1 M points, 2026-12-07).
++    fn keeps_full_analysis(&self, channel: usize, key: RefMeasureKey) -> bool {
++        let full = RefMeasureKey { basic: false, ..key };
++        let running = key.len > BACKGROUND_MEASUREMENT_POINTS && self.running_acquisition();
++        let carries =
++            |earlier: RefMeasureKey| !earlier.basic && (earlier == full || (running && earlier.same_settings(full)));
++        self.azr.ch_measure_pending[channel].get().is_some_and(carries)
++            || (running && self.azr.ch_measure[channel].borrow().as_ref().is_some_and(|cache| carries(cache.key)))
++    }
++
+     /// Whether the worker takes the large record of `channel` now: no other channel waits with its current record
+     /// before it, counted from the one after the channel the worker took last. In RUN each channel's record is
+     /// replaced while the worker measures another; taken in channel order, the first channel was given the worker every
+@@ -647,8 +658,7 @@ impl Ui {
+         // 2026-11-20). Not in roll and scan: there the last finished value could be from before a change of the
+         // signal and stood for seconds (time_axis_at_every_channel_count on the unit, 2026-11-15)
+         let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+-        let running = self.m.run == RunState::Run && frame.is_some_and(|f| !f.roll && !f.scan);
+-        if !running && !frame.is_some_and(crate::deepmeas::deep_raw_frame) {
++        if !self.running_acquisition() && !frame.is_some_and(crate::deepmeas::deep_raw_frame) {
+             return false;
+         }
+         let Some(pending) = self.azr.ch_measure_pending[channel].get() else { return false };
+@@ -656,6 +666,12 @@ impl Ui {
+         cache.as_ref().is_some_and(|c| c.key.same_settings(pending))
+     }
+ 
++    /// The scope runs and each record of the hardware replaces the one before; not in roll and scan.
++    fn running_acquisition(&self) -> bool {
++        let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
++        self.m.run == RunState::Run && frame.is_some_and(|f| !f.roll && !f.scan)
++    }
++
+     pub(in crate::ui) fn measurement_computing(&self, id: WaveId) -> bool {
+         if let WaveId::Ch(channel) = id {
+             return channel < NCH
+@@ -734,15 +750,8 @@ impl Ui {
+         if own_turn {
+             self.schedule_own_measurement();
+         }
+-        for channel in 0..NCH {
+-            if let Some(key) = self.azr.ch_measure_pending[channel].get() {
+-                if self.channel_measurement_key(channel, key.basic).is_some_and(|(current, _)| current == key) {
+-                    let _ = self.channel_measurement(channel, !key.basic);
+-                } else {
+-                    self.azr.ch_measure_pending[channel].set(None);
+-                }
+-            }
+-        }
++        // a reference waiting for the worker goes first: it is measured once, where a running channel kept in full
++        // (`keeps_full_analysis`) would take the worker again at every answer
+         for slot in 0..NREF {
+             if let Some(key) = self.azr.ref_measure_pending[slot].get() {
+                 if self.reference_measurement_key(slot).is_some_and(|(current, _)| current == key) {
+@@ -752,6 +761,28 @@ impl Ui {
+                 }
+             }
+         }
++        // what each channel waits for, on its current record, before any of them is given the worker
++        // (`channel_has_turn` counts a channel as waiting with its current record only): a query of a record before
++        // and a full analysis finished for one go on with the current record of a running acquisition
++        for channel in 0..NCH {
++            let pending = &self.azr.ch_measure_pending[channel];
++            let waits = pending.get();
++            let wanted = self.channel_measurement_key(channel, true).and_then(|(current, _)| {
++                let full = RefMeasureKey { basic: false, ..current };
++                if waits == Some(current) || waits == Some(full) {
++                    waits
++                } else {
++                    let done = self.azr.ch_measure[channel].borrow().as_ref().is_some_and(|cache| cache.key == full);
++                    (!done && self.keeps_full_analysis(channel, current)).then_some(full)
++                }
++            });
++            pending.set(wanted);
++        }
++        for channel in 0..NCH {
++            if let Some(key) = self.azr.ch_measure_pending[channel].get() {
++                let _ = self.channel_measurement(channel, !key.basic);
++            }
++        }
+         self.schedule_own_measurement();
+         // an answer changes numbers, not where a trace lies: the phosphor maps stay as they are. Marked for clearing
+         // (`dirty_map`), the live picture was emptied by the next step and stayed empty until the next record
+diff --git a/ui/src/ui/channel_measurement_tests.rs b/ui/src/ui/channel_measurement_tests.rs
+index 8bcad2d4..68f45930 100644
+--- a/ui/src/ui/channel_measurement_tests.rs
++++ b/ui/src/ui/channel_measurement_tests.rs
+@@ -328,6 +328,209 @@ fn running_large_records_of_two_channels_are_measured_in_turn() {
+     assert!((u.meas_at(WaveId::Ch(0), Meas::Freq) - 25e6).abs() < 1e3, "CH1 is measured too");
+ }
+ 
++/// The bench's case of the next tests: 1 M points at 500 MSa/s, 200 us/div, CH1 on, the row measures its Pk-pk alone,
++/// the scope runs.
++const BENCH_POINTS: usize = 1_000_000;
++
++fn bench(full: bool) -> Ui {
++    let mut u = native(BENCH_POINTS);
++    u.m.meas = vec![(Meas::Vpp, WaveId::Ch(0))];
++    u.m.meas_full_record = full;
++    u.m.tscale = tscales().iter().position(|&t| (t - 200e-6).abs() < 1e-10).unwrap();
++    u.m.delay = 0.0;
++    u.m.run = RunState::Run;
++    u
++}
++
++/// The next record of `bench`: a square of `half` samples high and low on each channel that is on. `measure`: measured at once, as on the host;
++/// the unit's frame loop measures records in the background and does not measure the shown one again on this side.
++fn next_square(u: &mut Ui, half: usize, measure: bool) {
++    let seq = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map_or(1, |r| r.frame.seq + 1);
++    let values: Vec<f32> = (0..BENCH_POINTS).map(|k| if k % (2 * half) < half { -0.25 } else { 0.25 }).collect();
++    let ch: [Vec<f32>; NCH] = std::array::from_fn(|c| if u.m.ch[c].on { values.clone() } else { Vec::new() });
++    let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&ch[c]));
++    let frame = crate::board::Frame { seq, dt: 2e-9, pre: BENCH_POINTS / 2, ch, basic, ..Default::default() };
++    let span = BENCH_POINTS as f64 * 2e-9;
++    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, span, -span / 2.0));
++    u.counts.wfm_total += 1;
++    if measure {
++        u.measure_last();
++    }
++}
++
++/// Takes the worker's answer, if one is out.
++fn settle(u: &mut Ui) {
++    if u.azr.ref_measure_worker.borrow().as_ref().is_some_and(|w| w.busy()) {
++        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
++    }
++    u.poll_reference_measurements();
++}
++
++/// Frequency of CH1 as `:MEASure:ITEM? FREQuency,CHANnel1` reads it.
++fn query_freq(u: &Ui) -> f64 {
++    u.fact_meas(Meas::Freq, WaveId::Ch(0))
++}
++
++fn jobs(u: &Ui) -> usize {
++    u.azr.ref_measure_worker.borrow().as_ref().map_or(0, |w| w.submitted)
++}
++
++/// A query over SCPI of a measurement the row does not hold (Frequency of a channel the row measures for Pk-pk alone)
++/// while records of more than `BACKGROUND_MEASUREMENT_POINTS` come faster than the worker answers: after the first
++/// answer the value of the record before stands in, as for a row. As on an MHO900 that read 9.9E37 for as long as it
++/// ran (2026-12-07), a 1 kHz square. Over the whole record (whose values without edges come from the frame's
++/// statistics) and over the screen (here one sample less: they come from the worker), measured at once and in the
++/// background, with the Pk-pk row and with no row.
++#[test]
++fn a_running_record_queried_for_what_the_row_does_not_hold_shows_the_value_of_the_record_before() {
++    for (background, full, row) in (0..8).map(|k| (k & 1 == 1, k & 2 == 2, k & 4 == 4)) {
++        let mut u = bench(full);
++        if !row {
++            u.m.meas.clear();
++        }
++        let case = format!("background {background}, full record {full}, Pk-pk row {row}");
++        let measure = !background;
++        for _ in 0..3 {
++            next_square(&mut u, 250_000, measure);
++            settle(&mut u);
++        }
++        let gate = u.channel_measurement_key(0, false).unwrap().0.len;
++        assert_eq!(gate, if full { BENCH_POINTS } else { BENCH_POINTS - 1 });
++        if full {
++            assert!(u.azr.ref_measure_worker.borrow().is_none(), "{case}: the frame's statistics start no job");
++        }
++        assert!(query_freq(&u).is_nan(), "{case}: nothing is measured yet");
++        for round in 0..4 {
++            next_square(&mut u, 250_000, measure);
++            settle(&mut u);
++            assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{case} round {round}: {}", query_freq(&u));
++        }
++        // not queried meanwhile, the records are still measured: a changed signal is read one answer late
++        next_square(&mut u, 125_000, measure);
++        settle(&mut u);
++        next_square(&mut u, 125_000, measure);
++        settle(&mut u);
++        assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
++        // other settings: the value of the old ones does not stand in, the query's answer comes for the new ones
++        u.m.meas_hpct = 0.8;
++        next_square(&mut u, 125_000, measure);
++        settle(&mut u);
++        assert!(query_freq(&u).is_nan(), "{case}: an answer for other levels is not read");
++        // (over the screen the worker may measure the frame's statistics of the next record first)
++        for _ in 0..if full { 1 } else { 2 } {
++            next_square(&mut u, 125_000, measure);
++            settle(&mut u);
++        }
++        assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
++        // stopped, the record stays and its own answer comes
++        u.m.run = RunState::Stop;
++        next_square(&mut u, 250_000, measure);
++        settle(&mut u);
++        assert!(query_freq(&u).is_nan(), "{case}: a stopped record is not given the value of another");
++        for _ in 0..if full { 1 } else { 2 } {
++            settle(&mut u);
++        }
++        assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{case}: {}", query_freq(&u));
++    }
++}
++
++/// A query that waits while the worker measures another job (here the frame's statistics over the screen) is not
++/// dropped with its record when the next one comes first: it goes on with that one, also where nothing on this side
++/// measures the shown record again (the unit's frame loop).
++#[test]
++fn a_running_query_that_waits_for_the_worker_goes_on_with_the_next_record() {
++    let mut u = bench(false);
++    let (worker, release) = RefMeasureWorker::paused();
++    *u.azr.ref_measure_worker.borrow_mut() = Some(worker);
++    next_square(&mut u, 250_000, true);
++    assert_eq!(jobs(&u), 1, "the frame's statistics over the screen");
++    assert!(query_freq(&u).is_nan());
++    next_square(&mut u, 250_000, false);
++    release.send(()).unwrap();
++    settle(&mut u);
++    assert_eq!(jobs(&u), 2, "the query goes on with the next record");
++    let pending = u.azr.ch_measure_pending[0].get().expect("the query waits");
++    assert!(!pending.basic && Some(pending) == u.channel_measurement_key(0, false).map(|(key, _)| key));
++    next_square(&mut u, 250_000, false);
++    release.send(()).unwrap();
++    settle(&mut u);
++    assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{}", query_freq(&u));
++    // the next record's job, which waits for its release
++    release.send(()).unwrap();
++}
++
++/// An answer that comes while its record is still the one shown: the next records are measured too, with nothing
++/// reading them (no row, no query) and nothing on this side measuring them (the unit's frame loop), so a query after a
++/// change of the signal reads the new signal one worker run late, not the value of the first answer.
++#[test]
++fn a_running_record_measured_in_time_is_measured_again_with_the_next_record() {
++    let mut u = bench(true);
++    u.m.meas.clear();
++    next_square(&mut u, 250_000, false);
++    assert!(query_freq(&u).is_nan());
++    settle(&mut u);
++    let full = |u: &Ui| u.channel_measurement_key(0, false).map(|(key, _)| key);
++    let measured = |u: &Ui| u.azr.ch_measure[0].borrow().as_ref().map(|cache| cache.key);
++    assert_eq!(measured(&u), full(&u), "answered while its record is shown");
++    for round in 0..3 {
++        let before = jobs(&u);
++        next_square(&mut u, if round == 2 { 125_000 } else { 250_000 }, false);
++        settle(&mut u);
++        settle(&mut u);
++        assert_eq!(jobs(&u), before + 1, "round {round}: the next record is measured");
++        assert_eq!(measured(&u), full(&u), "round {round}");
++    }
++    assert!((query_freq(&u) - 2e3).abs() < 1e-3, "{}", query_freq(&u));
++}
++
++/// Two channels queried while their records are replaced before the worker is free: each is given the worker in
++/// turn, the second not starved by the first (both waiting with a record before when the worker comes free).
++#[test]
++fn running_queried_channels_are_measured_in_turn() {
++    let mut u = bench(true);
++    u.m.meas.clear();
++    u.m.ch[1].on = true;
++    next_square(&mut u, 250_000, false);
++    let freq = |u: &Ui, c: usize| u.fact_meas(Meas::Freq, WaveId::Ch(c));
++    assert!(freq(&u, 0).is_nan() && freq(&u, 1).is_nan());
++    let mut taken = [0; 2];
++    for _ in 0..6 {
++        next_square(&mut u, 250_000, false);
++        if u.azr.ref_measure_worker.borrow().as_ref().is_some_and(|w| w.busy()) {
++            u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
++        }
++        let before = [0, 1].map(|c| u.azr.ch_measure[c].borrow().as_ref().map(|cache| cache.key));
++        u.poll_reference_measurements();
++        for c in 0..2 {
++            taken[c] += usize::from(u.azr.ch_measure[c].borrow().as_ref().map(|cache| cache.key) != before[c]);
++        }
++    }
++    assert!(taken.iter().all(|&n| n >= 2), "answers per channel: {taken:?}");
++    assert!((freq(&u, 0) - 1e3).abs() < 1e-3 && (freq(&u, 1) - 1e3).abs() < 1e-3);
++}
++
++/// A large reference asked for while a running channel is kept measured in full: the worker takes the reference at
++/// its next answer, it is not left waiting behind the channel's records.
++#[test]
++fn a_reference_is_measured_while_a_queried_channel_runs() {
++    let mut u = bench(true);
++    u.m.meas.clear();
++    let square: Vec<f32> = (0..600_000).map(|k| if k % 400 < 200 { -0.5 } else { 0.5 }).collect();
++    u.refs[0] = Some(RefWave { vpd: 0.2, ..RefWave::test(square, 1e-9, 0.0) });
++    next_square(&mut u, 250_000, false);
++    assert!(query_freq(&u).is_nan());
++    next_square(&mut u, 250_000, false);
++    settle(&mut u);
++    assert!(u.fact_meas(Meas::Freq, WaveId::Ref(0)).is_nan(), "the worker measures the channel");
++    for _ in 0..2 {
++        next_square(&mut u, 250_000, false);
++        settle(&mut u);
++    }
++    let reference = u.fact_meas(Meas::Freq, WaveId::Ref(0));
++    assert!((reference - 2.5e6).abs() < 1.0, "{reference}");
++    assert!((query_freq(&u) - 1e3).abs() < 1e-3, "{}", query_freq(&u));
++}
++
+ /// A record that reached the end of its range (`Frame::range`) leaves out what the clipping spoils, as the stock does
+ /// (`oos_dsp::measure::Clip::spoils`); one that stays inside, or has no range (demo), keeps every value.
+ #[test]
+diff --git a/wiki/Measurements-and-Analysers.md b/wiki/Measurements-and-Analysers.md
+index b51ed885..224728eb 100644
+--- a/wiki/Measurements-and-Analysers.md
++++ b/wiki/Measurements-and-Analysers.md
+@@ -104,7 +104,9 @@ through them (`1-8 / 9`). A tap on the title folds the card to one line and open
+ 
+ A record of more than 262144 points is measured beside the screen, and a row says `Computing` until its value is
+ there. While the scope runs and records come faster than they are measured, the rows show the value of the last record
+-that was measured (one measurement late) instead of `Computing`, not in roll and scan. After a change of the time
++that was measured (one measurement late) instead of `Computing`, not in roll and scan; a query over SCPI does the same,
++also of a measurement no row holds, from its first answer on (until then `9.9E37`), and that channel's records are then
++measured in full while the scope runs and the settings stay the same. After a change of the time
+ base, of the channel (scale, coupling, invert, bandwidth) or of the measurement settings the old value is not shown; a
+ change of the trigger picks other records, and their value follows one measurement later as always. With the gate
+ `Full record`, Maximum, Minimum and the other values without edges are there at once; with `Screen` they are measured

@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 01:50:34 +0100
+Subject: [PATCH] Update: oos-update maskrom restarts into the boot ROM's USB
+ download
+
+An RK3399 whose first boot stage finds the boot ROM's download request
+in the boot mode register returns to the ROM, which then waits for a
+computer on the USB device port to start an image from RAM. A mainline
+kernel writes that request on a restart when the board's device tree
+names it as a reboot mode (mode-maskrom = <BOOT_BROM_DOWNLOAD>) and user
+space restarts with the mode's name (reboot(2) with
+LINUX_REBOOT_CMD_RESTART2). OOS had no way to do that: BusyBox's reboot
+takes no argument, and the kexec start called reboot(2) without one.
+
+oos-update maskrom [--execute] does it. The kernel takes a name it does
+not know as an ordinary restart, so the command refuses unless the
+running kernel lists maskrom in /sys/class/reboot-mode/*/reboot_modes
+(--modes DIR for tests). It refuses too while the start-up watcher
+judges this start: stopping oos-ui would count as a failed start. With
+--execute it takes the update lock when /oos is mounted, stops oos-ui
+and closes /oos. A close that fails stops it before the restart; a
+restart the kernel refuses reopens /oos. Either way oos-ui comes back as
+it ran: rcS's loop again only if it ran, an oos-ui kept off by hand
+stays off. The steps are a trait, so the tests run them with stand-ins.
+
+stop_ui now stops rcS's oos-ui loop with oos-ui and reports what ran, and
+restore_ui puts back just that. Before, the kexec start's failure path
+cleared the stop marker and started a loop whatever ran before: oos-ui
+kept off by hand came back, and a loop still in its two-second pause
+went on next to the new one, two loops. The kexec path uses the same
+pair now.
+
+reboot(2) now has one place, hal/src/update/restart.rs, which the kexec
+start uses too (its message unchanged): unsafe moves there from
+kexec.rs, one line fewer in hal; kill(2) has one place in oos-update,
+one line fewer in fpgad (tools/ratchet.txt). The new file is named in
+tools/unsafe-files.txt, which is the maintainer's decision.
+
+Tests: the mode list of one or several drivers, a kernel without the
+mode or without the list refused (hal); the command refuses a kernel
+without the mode and makes a dry run with it; a failed close never
+restarts, a refused restart reopens /oos, oos-ui comes back as it ran
+(looping or kept off), a start still judged is left alone (fpgad). The
+command has no entry in the GUI.
+
+Behaviour: new command oos-update maskrom; OOS's own kernel and device
+trees name no maskrom mode, so there it refuses. A kexec start that
+fails puts oos-ui back as it ran instead of always starting its loop.
+---
+ changelog.d/update-maskrom-restart.md     |   5 +
+ docs/update.md                            |  22 ++-
+ fpgad/src/bin/oos-update.rs               | 210 ++++++++++++++++++----
+ fpgad/src/bin/oos-update/maskrom_tests.rs | 115 ++++++++++++
+ fpgad/tests/oos_update_maskrom.rs         |  54 ++++++
+ hal/src/update/kexec.rs                   |   4 +-
+ hal/src/update/mod.rs                     |   2 +
+ hal/src/update/restart.rs                 | 121 +++++++++++++
+ tools/ratchet.txt                         |   4 +-
+ tools/unsafe-files.txt                    |   1 +
+ 10 files changed, 500 insertions(+), 38 deletions(-)
+ create mode 100644 changelog.d/update-maskrom-restart.md
+ create mode 100644 fpgad/src/bin/oos-update/maskrom_tests.rs
+ create mode 100644 fpgad/tests/oos_update_maskrom.rs
+ create mode 100644 hal/src/update/restart.rs
+
+diff --git a/changelog.d/update-maskrom-restart.md b/changelog.d/update-maskrom-restart.md
+new file mode 100644
+index 00000000..18d228e4
+--- /dev/null
++++ b/changelog.d/update-maskrom-restart.md
+@@ -0,0 +1,5 @@
++Added:
++
++- `oos-update maskrom --execute` restarts the scope into the boot ROM's USB download, for starting an image from a
++  computer over USB, on kernels whose device tree has the reboot mode `maskrom`; elsewhere it refuses instead of
++  restarting as usual ([Update](docs/update.md)).
+diff --git a/docs/update.md b/docs/update.md
+index 83617bde..9746a3d0 100644
+--- a/docs/update.md
++++ b/docs/update.md
+@@ -26,7 +26,7 @@ before board teardown, PCIe enumeration failed in 2 of about 8 installs with a c
+ records despite a working link. A warm reboot restored acquisition. Stale interrupt mappings are a suspected cause
+ of the remaining DMA failure, not a verified diagnosis.
+ 
+-Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec), `fpgad/src/bin/oos-update.rs` (command line),
++Code: `hal/src/update/` (hashes, Ed25519, package, card, state, kexec, restart), `fpgad/src/bin/oos-update.rs` (command line),
+ `ui/src/ui/update.rs` and `ui/remote/src/http.rs` (GUI, web upload), `rootfs/initramfs/etc/rcS` (start count, watcher).
+ 
+ ## What it protects against
+@@ -253,6 +253,7 @@ and `--new-dt` write the image directly: then power-cycle to start it on trial.
+ | `oos-update disarm` | early boot: restore stock selection without reading or changing update state; used by `oos-oneshot` after waiting up to ten seconds for the card node |
+ | `oos-update confirm` | end a trial by hand (after stopping oos-ui for development, `/tmp/oos-ui.off`) |
+ | `oos-update mode persist` / `oneshot` | persist: OOS arms itself again after each confirmed start, and is selected for the next power-on at once; oneshot: stock is selected at once. The GUI has this as System > Boot mode |
++| `oos-update maskrom [--execute]` | restart into the boot ROM's USB download (see "Restart into the mask ROM" below); dry run without `--execute` |
+ | `oos-update verify FILE` | signature and image check, anywhere (`--keys` only here and for card-file tests) |
+ | `oos-update pack ...`, `keygen` | host side |
+ 
+@@ -290,6 +291,25 @@ Default stays **one-shot**: every OOS start puts `KRNL` back. `persist` makes OO
+ confirmed start the watcher sets `OOSK` again, checked and under the lock. An unconfirmed start leaves `KRNL`, so the
+ next power-on boots stock: a boot counter with one try, without an own U-Boot.
+ 
++## Restart into the mask ROM
++
++`oos-update maskrom --execute` restarts the scope into the RK3399 boot ROM's USB download ("maskrom"), where a computer
++on the rear USB device port starts an image from RAM (a development build, a recovery tool) without the card being
++changed. It asks the kernel for the reboot mode `maskrom` (`reboot(2)` with `LINUX_REBOOT_CMD_RESTART2`,
++`hal/src/update/restart.rs`): the kernel's reboot-mode driver writes the mode's number from the device tree into the
++register the boot chain reads after the reset. The kernel takes a name it does not know as an ordinary restart, so the
++command refuses unless the running kernel lists `maskrom` in `/sys/class/reboot-mode/*/reboot_modes`; OOS's own kernel
++and device trees name no such mode, so it is for kernels that do (a mainline kernel whose board device tree has
++`mode-maskrom`). It refuses as well while the start-up watcher still judges this start (at most 180 s after it:
++stopping oos-ui would count as a failed start). Before the restart it waits for the update lock when `/oos` is mounted
++(no install, rollback or confirmation writes the card into it), stops oos-ui with rcS's loop and closes `/oos`
++(`oos-data-close close`). A close that fails stops it there, without a restart; a restart the kernel refuses reopens
++`/oos`. Either way oos-ui comes back as it ran before (rcS's loop again only if it ran, an oos-ui kept off by hand
++stays off) and this build keeps running. Whether the ROM's download is reached
++depends on the first stage on the card: the boot ROM does not read the register itself, a first stage that takes the
++request returns to the ROM. A power cycle leaves the download. Not yet verified on hardware: nothing of this has run on
++a unit; there is no entry in the GUI.
++
+ ## Not covered
+ 
+ - Rolling forward after a rollback: the failed image is not kept; install the package again.
+diff --git a/fpgad/src/bin/oos-update.rs b/fpgad/src/bin/oos-update.rs
+index 5cad599a..448810f4 100644
+--- a/fpgad/src/bin/oos-update.rs
++++ b/fpgad/src/bin/oos-update.rs
+@@ -28,6 +28,10 @@
+ //!   oos-update confirm                     end the trial by hand (the watcher normally does it); only once the image
+ //!                                          on trial runs
+ //!   oos-update disarm                      early boot: restore stock selection, without update state
++//!   oos-update maskrom [--execute]         restart into the boot ROM's USB download, where a host starts an image
++//!                                          over USB (dry run without --execute); only when the running kernel has
++//!                                          the reboot mode 'maskrom' (--modes DIR: where it lists its modes) and no
++//!                                          start-up watcher judges this start
+ //!   oos-update arm                         select OOS for the next power-on: only a valid image in recovery, never
+ //!                                          while an update job runs (oos-boot-oos-again)
+ //!   oos-update mode oneshot|persist        oneshot (default): every power-on after an OOS start boots stock;
+@@ -62,7 +66,7 @@ macro_rules! err {
+     ($($arg:tt)*) => { output::stderr(format_args!($($arg)*)) };
+ }
+ 
+-use oos_hal::update::{self, card, hash::hex, kexec, pkg, Card, InstallOpt, State};
++use oos_hal::update::{self, card, hash::hex, kexec, pkg, restart, Card, InstallOpt, State};
+ use std::path::{Path, PathBuf};
+ 
+ const NOTICE: &str = "/tmp/oos-update.notice";
+@@ -190,16 +194,18 @@ fn keys(a: &Args, extra: bool) -> Vec<[u8; 32]> {
+ 
+ /// The state file lives on /oos: refuse to work without it (a fresh state would forget the rollback image).
+ fn need_data(a: &Args) {
+-    if a.val("--state").is_some() {
+-        return;
+-    }
+-    if let Ok(m) = std::fs::read_to_string("/proc/mounts") {
+-        if !m.lines().any(|l| l.split_whitespace().nth(1) == Some("/oos")) {
+-            die("/oos (OOS data partition) is not mounted: the update state lives there (oos-mount-data)");
+-        }
++    if !data_mounted(a) {
++        die("/oos (OOS data partition) is not mounted: the update state lives there (oos-mount-data)");
+     }
+ }
+ 
++/// /oos is mounted, or the state is elsewhere (`--state`); also when /proc/mounts cannot be read.
++fn data_mounted(a: &Args) -> bool {
++    a.val("--state").is_some()
++        || std::fs::read_to_string("/proc/mounts")
++            .map_or(true, |m| m.lines().any(|l| l.split_whitespace().nth(1) == Some("/oos")))
++}
++
+ /// `--backend stock-recovery|uboot`, the stock loader without it.
+ fn backend_arg(a: &Args) -> card::Backend {
+     match a.val("--backend") {
+@@ -306,6 +312,7 @@ fn main() {
+                 }
+             );
+         }
++        "maskrom" => maskrom(&a),
+         "boot" => boot(&a, notice, keep_booted_tree),
+         "watch" => watch(&a),
+         "keygen" => keygen(&a),
+@@ -475,7 +482,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
+     let short = update::short(&s.build).to_string();
+     let lock = s.lock.take().expect("an executable handoff retains the update lock");
+     // stopped: None before oos-ui and the devices were stopped
+-    let undo = |why: &str, stopped: Option<&Quiet>| -> ! {
++    let undo = |why: &str, stopped: Option<(&Quiet, UiBefore)>| -> ! {
+         let _ = kexec::unload();
+         if stopped.is_some() {
+             reopen_data();
+@@ -485,15 +492,9 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
+             sp,
+             &format!("kexec start of build {} failed ({}): nothing installed", short, why),
+         );
+-        if let Some(q) = stopped {
++        if let Some((q, ui)) = stopped {
+             restore(q);
+-            let _ = std::fs::remove_file("/tmp/oos-ui.off");
+-            let _ = std::process::Command::new("setsid")
+-                .args(["sh", "-c", UI_LOOP])
+-                .stdin(std::process::Stdio::null())
+-                .stdout(std::process::Stdio::null())
+-                .stderr(std::process::Stdio::null())
+-                .spawn();
++            restore_ui(ui);
+         }
+         notice(&format!(
+             "Update {}: the kexec start failed ({}); nothing installed, this build keeps running",
+@@ -514,7 +515,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
+     // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then the
+     // watcher is stopped, so no card write runs into the restart
+     stop_watcher();
+-    stop_ui();
++    let ui = stop_ui();
+     let q = quiesce();
+     // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec start,
+     // and with the link half down this build cannot go on: it restarts warm, nothing installed
+@@ -543,7 +544,7 @@ fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
+     }
+     let e = kexec::start();
+     if !released {
+-        undo(&e, Some(&q));
++        undo(&e, Some((&q, ui)));
+     }
+     // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back.
+     // /oos went read only for the jump: writable again first, or the mark stays and the next start reports a hang
+@@ -671,30 +672,171 @@ fn kexec_check(_: &Args) {
+     die("kexec-check runs on the unit only");
+ }
+ 
+-/// oos-ui off for the kexec start: no restart, no transfer of the acquisition hardware in flight.
++/// How oos-ui ran before `stop_ui`, so that a start that did not come puts back just that (`restore_ui`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct UiBefore {
++    /// `/tmp/oos-ui.off` was there: rcS's loop was kept off by hand, and the marker stays
++    off: bool,
++    /// rcS's oos-ui loop ran
++    looped: bool,
++}
++
++impl UiBefore {
++    /// What `restore_ui` does: (take the stop marker away, start rcS's loop again).
++    fn restore(self) -> (bool, bool) {
++        (!self.off, !self.off && self.looped)
++    }
++}
++
++/// oos-ui off for a kexec start or a restart: no restart, no transfer of the acquisition hardware in flight. rcS's loop
++/// is stopped with it, so that `restore_ui` can start exactly one again. An oos-ui started by hand is stopped too, and
++/// not started again (its arguments are not known).
+ #[cfg(target_os = "linux")]
+-fn stop_ui() {
++fn stop_ui() -> UiBefore {
++    let off = Path::new("/tmp/oos-ui.off").exists();
+     let _ = std::fs::write("/tmp/oos-ui.off", "");
++    let loops = oos_hal::procs::pids_where(|p| {
++        std::fs::read(format!("/proc/{}/cmdline", p))
++            .is_ok_and(|c| c.split(|&b| b == 0).any(|a| a == UI_LOOP.as_bytes()))
++    })
++    .unwrap_or_default();
++    // the loop first: in its pause between two runs it would otherwise see the marker go again at `restore_ui`
++    loops.iter().for_each(|&p| signal(p, libc::SIGKILL));
+     for i in 0..50 {
+-        let Some(pid) = ui_pid(None) else { return };
+-        unsafe { libc::kill(pid as i32, if i < 30 { libc::SIGTERM } else { libc::SIGKILL }) };
++        let Some(pid) = ui_pid(None) else { break };
++        signal(pid, if i < 30 { libc::SIGTERM } else { libc::SIGKILL });
+         std::thread::sleep(std::time::Duration::from_millis(100));
+     }
++    UiBefore { off, looped: !loops.is_empty() }
+ }
+ 
+-/// The start-up watcher (`oos-update watch`) of this start: stopped before a kexec start (called with the lock held).
++/// oos-ui as it was before `stop_ui`, after a start that did not come.
+ #[cfg(target_os = "linux")]
+-fn stop_watcher() {
++fn restore_ui(before: UiBefore) {
++    let (unmark, again) = before.restore();
++    if unmark {
++        let _ = std::fs::remove_file("/tmp/oos-ui.off");
++    }
++    if again {
++        let _ = std::process::Command::new("setsid")
++            .args(["sh", "-c", UI_LOOP])
++            .stdin(std::process::Stdio::null())
++            .stdout(std::process::Stdio::null())
++            .stderr(std::process::Stdio::null())
++            .spawn();
++    }
++}
++
++#[cfg(target_os = "linux")]
++fn signal(pid: u32, sig: libc::c_int) {
++    unsafe { libc::kill(pid as i32, sig) };
++}
++
++/// The steps of the restart into the mask ROM, apart so that the tests can run them without a unit.
++#[cfg(any(target_os = "linux", test))]
++trait MaskromSteps {
++    /// a start-up watcher (`oos-update watch`) judges this start
++    fn judging(&mut self) -> bool;
++    fn stop_ui(&mut self) -> UiBefore;
++    /// `oos-data-close close`: its line, or its error
++    fn close(&mut self) -> Result<String, String>;
++    /// the restart: returns only when the kernel refused it
++    fn restart(&mut self) -> String;
++    fn reopen(&mut self);
++    fn restore_ui(&mut self, before: UiBefore);
++    fn say(&mut self, line: &str);
++}
++
++/// Restart into the mask ROM; returns only when it did not happen, with why, everything as before. A start that is
++/// still being judged is left alone (stopping oos-ui would count as its failure), and without a closed /oos there is
++/// no restart.
++#[cfg(any(target_os = "linux", test))]
++fn restart_to_maskrom(s: &mut impl MaskromSteps) -> String {
++    if s.judging() {
++        return "the start-up watcher still judges this start (oos-update watch, at most 180 s after it): not restarted"
++            .into();
++    }
++    let ui = s.stop_ui();
++    match s.close() {
++        Ok(l) => s.say(&l),
++        Err(e) => {
++            s.restore_ui(ui);
++            return format!("/oos not closed ({}): not restarted", e);
++        }
++    }
++    s.say("restarting into the mask ROM: the scope waits for a host on its USB device port, a power cycle leaves it");
++    let e = s.restart();
++    s.reopen();
++    s.restore_ui(ui);
++    format!("the restart into the mask ROM failed ({}): this build keeps running", e)
++}
++
++/// Restart into the boot ROM's USB download (`restart::MASKROM`): a host then starts an image over the USB device
++/// port. Refused when the running kernel does not have the mode, where the restart would be an ordinary one, and
++/// while the start-up watcher judges this start. Under the update lock when /oos is mounted, so no install, rollback
++/// or confirmation writes the card into the restart; oos-ui stopped and /oos closed as for a kexec start. Whatever
++/// stops it before the restart puts back what ran before.
++fn maskrom(a: &Args) {
++    let modes = PathBuf::from(a.val("--modes").unwrap_or(restart::MODES));
++    restart::offered(&modes, restart::MASKROM).unwrap_or_else(|e| die(&e));
++    if !a.flag("--execute") {
++        out!("dry run: --execute stops oos-ui, closes /oos and restarts into the mask ROM's USB download");
++        return;
++    }
++    let _lock = data_mounted(a).then(|| update::lock(&state_path(a)).unwrap_or_else(|e| die(&e)));
++    on_unit_to_maskrom();
++}
++
++#[cfg(target_os = "linux")]
++fn on_unit_to_maskrom() {
++    struct Unit;
++    impl MaskromSteps for Unit {
++        fn judging(&mut self) -> bool {
++            !watcher_pids().is_empty()
++        }
++        fn stop_ui(&mut self) -> UiBefore {
++            stop_ui()
++        }
++        fn close(&mut self) -> Result<String, String> {
++            oos_hal::fsutil::data_close("close")
++        }
++        fn restart(&mut self) -> String {
++            restart::to_mode(restart::MASKROM)
++        }
++        fn reopen(&mut self) {
++            reopen_data();
++        }
++        fn restore_ui(&mut self, before: UiBefore) {
++            restore_ui(before);
++        }
++        fn say(&mut self, line: &str) {
++            tell(line);
++        }
++    }
++    die(&restart_to_maskrom(&mut Unit));
++}
++
++#[cfg(not(target_os = "linux"))]
++fn on_unit_to_maskrom() {
++    die("the restart into the mask ROM runs on the unit only");
++}
++
++/// The start-up watchers (`oos-update watch`) running, other than this process.
++#[cfg(target_os = "linux")]
++fn watcher_pids() -> Vec<u32> {
+     let me = std::process::id();
+-    let Some(pids) = oos_hal::procs::pids_where(|p| p != me) else { return };
+-    for pid in pids {
++    let is_watcher = |pid: u32| {
+         let cmd = std::fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+         let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
+-        let is_update = args.first().is_some_and(|a0| a0.ends_with(b"oos-update"));
+-        if is_update && args.get(1) == Some(&&b"watch"[..]) {
+-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+-        }
+-    }
++        pid != me && args.first().is_some_and(|a0| a0.ends_with(b"oos-update")) && args.get(1) == Some(&&b"watch"[..])
++    };
++    oos_hal::procs::pids_where(is_watcher).unwrap_or_default()
++}
++
++/// The start-up watcher (`oos-update watch`) of this start: stopped before a kexec start (called with the lock held).
++#[cfg(target_os = "linux")]
++fn stop_watcher() {
++    watcher_pids().into_iter().for_each(|p| signal(p, libc::SIGKILL));
+ }
+ 
+ /// rcS, in the start by kexec: this kernel reached rcS and found the card and /oos. Now the package is installed for
+@@ -1287,3 +1429,7 @@ mod compatibility_tests {
+ #[path = "oos-update/boot_tests.rs"]
+ #[cfg(test)]
+ mod boot_tests;
++
++#[path = "oos-update/maskrom_tests.rs"]
++#[cfg(test)]
++mod maskrom_tests;
+diff --git a/fpgad/src/bin/oos-update/maskrom_tests.rs b/fpgad/src/bin/oos-update/maskrom_tests.rs
+new file mode 100644
+index 00000000..dc006bed
+--- /dev/null
++++ b/fpgad/src/bin/oos-update/maskrom_tests.rs
+@@ -0,0 +1,115 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The restart into the mask ROM when it does not happen (`restart_to_maskrom`), with stand-ins for the watcher,
++//! oos-ui, `oos-data-close` and the kernel: no restart without a closed /oos, and what ran before runs again.
++
++use super::*;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Ui {
++    /// rcS's loop runs oos-ui
++    Looping,
++    /// kept off by hand (`/tmp/oos-ui.off`)
++    Off,
++    /// stopped by `stop_ui`
++    Stopped,
++}
++
++struct Fake {
++    watcher: bool,
++    ui: Ui,
++    loops_started: u32,
++    close: Result<String, String>,
++    calls: Vec<&'static str>,
++}
++
++impl Fake {
++    fn new(ui: Ui, close: Result<&str, &str>) -> Fake {
++        let close = close.map(str::to_string).map_err(str::to_string);
++        Fake { watcher: false, ui, loops_started: 0, close, calls: Vec::new() }
++    }
++}
++
++impl MaskromSteps for Fake {
++    fn judging(&mut self) -> bool {
++        self.watcher
++    }
++    fn stop_ui(&mut self) -> UiBefore {
++        self.calls.push("stop_ui");
++        let before = UiBefore { off: self.ui == Ui::Off, looped: self.ui == Ui::Looping };
++        self.ui = Ui::Stopped;
++        before
++    }
++    fn close(&mut self) -> Result<String, String> {
++        self.calls.push("close");
++        self.close.clone()
++    }
++    fn restart(&mut self) -> String {
++        self.calls.push("restart");
++        "returned -1: Operation not permitted".into()
++    }
++    fn reopen(&mut self) {
++        self.calls.push("reopen");
++    }
++    fn restore_ui(&mut self, before: UiBefore) {
++        self.calls.push("restore_ui");
++        match before.restore() {
++            (_, true) => {
++                self.loops_started += 1;
++                self.ui = Ui::Looping;
++            }
++            (false, false) => self.ui = Ui::Off,
++            (true, false) => {}
++        }
++    }
++    fn say(&mut self, _: &str) {}
++}
++
++/// Break it catches: a /oos that stayed writable restarted anyway, with whatever was still to be written.
++#[test]
++fn a_failed_close_never_restarts_and_puts_the_ui_back() {
++    let mut f = Fake::new(Ui::Looping, Err("oos-data-close: stick none, /oos still writable (busy)"));
++    let why = restart_to_maskrom(&mut f);
++    assert!(why.contains("/oos not closed") && why.contains("busy"), "{}", why);
++    assert_eq!(f.calls, ["stop_ui", "close", "restore_ui"]);
++    assert_eq!((f.ui, f.loops_started), (Ui::Looping, 1));
++}
++
++#[test]
++fn a_refused_restart_reopens_oos_and_puts_the_ui_back() {
++    let mut f = Fake::new(Ui::Looping, Ok("oos-data-close: stick none, /oos read only"));
++    let why = restart_to_maskrom(&mut f);
++    assert!(why.contains("failed") && why.contains("keeps running"), "{}", why);
++    assert_eq!(f.calls, ["stop_ui", "close", "restart", "reopen", "restore_ui"]);
++    assert_eq!((f.ui, f.loops_started), (Ui::Looping, 1));
++}
++
++/// Break it catches: an oos-ui kept off by hand came back after a restart that did not happen.
++#[test]
++fn an_ui_kept_off_stays_off() {
++    for close in [Err("busy"), Ok("closed")] {
++        let mut f = Fake::new(Ui::Off, close);
++        restart_to_maskrom(&mut f);
++        assert_eq!((f.ui, f.loops_started), (Ui::Off, 0), "{:?}", f.calls);
++    }
++}
++
++/// Break it catches: stopping oos-ui while the watcher judges the start would count as the start's failure.
++#[test]
++fn a_start_still_judged_is_left_alone() {
++    let mut f = Fake::new(Ui::Looping, Ok("closed"));
++    f.watcher = true;
++    let why = restart_to_maskrom(&mut f);
++    assert!(why.contains("watcher"), "{}", why);
++    assert!(f.calls.is_empty(), "{:?}", f.calls);
++    assert_eq!((f.ui, f.loops_started), (Ui::Looping, 0));
++}
++
++#[test]
++fn restore_starts_the_loop_only_when_it_ran() {
++    assert_eq!(UiBefore { off: false, looped: true }.restore(), (true, true));
++    assert_eq!(UiBefore { off: false, looped: false }.restore(), (true, false));
++    assert_eq!(UiBefore { off: true, looped: true }.restore(), (false, false));
++    assert_eq!(UiBefore { off: true, looped: false }.restore(), (false, false));
++}
+diff --git a/fpgad/tests/oos_update_maskrom.rs b/fpgad/tests/oos_update_maskrom.rs
+new file mode 100644
+index 00000000..c3833474
+--- /dev/null
++++ b/fpgad/tests/oos_update_maskrom.rs
+@@ -0,0 +1,54 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! `oos-update maskrom`: refused unless the running kernel lists the reboot mode `maskrom` (a restart with a name it
++//! does not know is an ordinary one); a dry run without `--execute`. `--modes DIR` stands for /sys/class/reboot-mode.
++
++use std::path::PathBuf;
++use std::process::{Command, Output};
++
++struct Modes(PathBuf);
++
++impl Modes {
++    /// A directory like /sys/class/reboot-mode with one driver that lists `modes`.
++    fn new(name: &str, modes: &str) -> Modes {
++        let d = std::env::temp_dir().join(format!("oos-update-maskrom-{}-{}", name, std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        std::fs::create_dir_all(d.join("syscon-reboot-mode")).unwrap();
++        std::fs::write(d.join("syscon-reboot-mode/reboot_modes"), modes).unwrap();
++        Modes(d)
++    }
++    fn run(&self) -> Output {
++        Command::new(env!("CARGO_BIN_EXE_oos-update"))
++            .args(["maskrom", "--modes", self.0.to_str().unwrap()])
++            .output()
++            .unwrap()
++    }
++}
++
++impl Drop for Modes {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++fn text(o: &Output) -> String {
++    format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
++}
++
++/// Break it catches: a kernel without the mode would restart the scope as usual instead of into the mask ROM.
++#[test]
++fn a_kernel_without_the_mode_is_refused() {
++    let m = Modes::new("without", "normal loader\n");
++    let o = m.run();
++    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
++    assert!(text(&o).contains("no reboot mode 'maskrom'") && text(&o).contains("ordinary"), "{}", text(&o));
++}
++
++#[test]
++fn a_kernel_with_the_mode_gets_a_dry_run() {
++    let m = Modes::new("with", "normal loader maskrom\n");
++    let o = m.run();
++    assert!(o.status.success(), "{}", text(&o));
++    assert!(text(&o).contains("dry run"), "{}", text(&o));
++}
+diff --git a/hal/src/update/kexec.rs b/hal/src/update/kexec.rs
+index 21064149..b6f74c83 100644
+--- a/hal/src/update/kexec.rs
++++ b/hal/src/update/kexec.rs
+@@ -332,9 +332,7 @@ mod sys {
+ 
+     /// Start the loaded kernel. Returns only on failure. The caller has synced and unmounted (the kernel does not).
+     pub fn start() -> String {
+-        unsafe { libc::sync() };
+-        let r = unsafe { libc::reboot(libc::LINUX_REBOOT_CMD_KEXEC) };
+-        format!("reboot(KEXEC) returned {}: {}", r, std::io::Error::last_os_error())
++        format!("reboot(KEXEC) {}", super::super::restart::reboot(libc::LINUX_REBOOT_CMD_KEXEC, None))
+     }
+ }
+ 
+diff --git a/hal/src/update/mod.rs b/hal/src/update/mod.rs
+index 6c0e9883..50cc9f24 100644
+--- a/hal/src/update/mod.rs
++++ b/hal/src/update/mod.rs
+@@ -7,6 +7,7 @@
+ //! - `card`: the card layout, the image regions (`recovery` and the rollback slot in `backup`) and the boot magic.
+ //! - `first`: the first install from the running stock system, without opening the scope.
+ //! - `kexec`: the trial start of a new image by kexec, before recovery is written.
++//! - `restart`: the kernel's restart call, also into a boot mode of the board (the mask ROM's USB download).
+ //! - here: the state file (/oos/update/state) and the operations `install`, `rollback`, `boot_started`, `judge`,
+ //!   `confirm`.
+ //!
+@@ -31,6 +32,7 @@ pub mod inflate;
+ pub mod kexec;
+ pub mod output;
+ pub mod pkg;
++pub mod restart;
+ 
+ pub use card::Card;
+ use card::{check_image_for, Region};
+diff --git a/hal/src/update/restart.rs b/hal/src/update/restart.rs
+new file mode 100644
+index 00000000..3805fb1c
+--- /dev/null
++++ b/hal/src/update/restart.rs
+@@ -0,0 +1,121 @@
++// Copyright (C) 2026 dekajoule
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++//! The kernel's restart call (`reboot(2)`): a kexec start, and a restart into a boot mode of the board
++//! (docs/update.md, "Restart into the mask ROM").
++//!
++//! The kernel's reboot-mode driver writes the number of a mode its device tree names (`mode-<name>`) into the
++//! register the boot chain reads after the reset, when user space restarts with that name
++//! (`LINUX_REBOOT_CMD_RESTART2`). A name it does not know is no error: the restart goes on as an ordinary one. So a
++//! mode is asked for only when the running kernel lists it, in `MODES/<driver>/reboot_modes`; a kernel without that
++//! list (older than the one that added it) offers no mode here.
++
++use std::path::Path;
++
++/// Where the kernel lists the modes of each reboot-mode driver, one directory a driver.
++pub const MODES: &str = "/sys/class/reboot-mode";
++/// The boot ROM's USB download: an RK3399 that restarts so waits for a host to send it a boot stage.
++pub const MASKROM: &str = "maskrom";
++
++/// The modes the running kernel lists under `dir`: the words of every `<driver>/reboot_modes`, the drivers by name.
++pub fn modes(dir: &Path) -> Vec<String> {
++    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
++    let mut drivers: Vec<_> = entries.flatten().map(|e| e.path()).collect();
++    drivers.sort();
++    drivers
++        .iter()
++        .filter_map(|d| std::fs::read_to_string(d.join("reboot_modes")).ok())
++        .flat_map(|t| t.split_whitespace().map(str::to_string).collect::<Vec<_>>())
++        .collect()
++}
++
++/// Ok when the running kernel lists `mode` under `dir`; otherwise what a restart with it would do instead.
++pub fn offered(dir: &Path, mode: &str) -> Result<(), String> {
++    let all = modes(dir);
++    if all.iter().any(|m| m == mode) {
++        return Ok(());
++    }
++    let listed = if all.is_empty() { format!("none listed in {}", dir.display()) } else { all.join(" ") };
++    Err(format!(
++        "the running kernel has no reboot mode '{}' (its modes: {}): a restart would be an ordinary one",
++        mode, listed
++    ))
++}
++
++#[cfg(target_os = "linux")]
++mod sys {
++    /// Everything synced, then `reboot(2)` with `cmd` and, for `LINUX_REBOOT_CMD_RESTART2`, its argument. Returns
++    /// only on failure, with what the call returned. Nothing is unmounted (the caller has done that).
++    pub fn reboot(cmd: libc::c_int, arg: Option<&std::ffi::CStr>) -> String {
++        let a = arg.map_or(std::ptr::null(), |a| a.as_ptr());
++        let r = unsafe {
++            libc::sync();
++            libc::syscall(libc::SYS_reboot, libc::LINUX_REBOOT_MAGIC1, libc::LINUX_REBOOT_MAGIC2, cmd, a)
++        };
++        format!("returned {}: {}", r, std::io::Error::last_os_error())
++    }
++
++    /// Restart into `mode`, after `super::offered` said the kernel knows it. Returns only on failure.
++    pub fn to_mode(mode: &str) -> String {
++        match std::ffi::CString::new(mode) {
++            Ok(m) => format!("reboot(RESTART2, {}) {}", mode, reboot(libc::LINUX_REBOOT_CMD_RESTART2, Some(&m))),
++            Err(_) => format!("mode '{}' with a NUL", mode.escape_debug()),
++        }
++    }
++}
++
++#[cfg(target_os = "linux")]
++pub(crate) use sys::reboot;
++#[cfg(target_os = "linux")]
++pub use sys::to_mode;
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A directory like `MODES`: one driver directory with its `reboot_modes` for each (driver, text).
++    fn class(name: &str, drivers: &[(&str, &str)]) -> std::path::PathBuf {
++        let d = std::env::temp_dir().join(format!("oos-reboot-mode-{}-{}", name, std::process::id()));
++        let _ = std::fs::remove_dir_all(&d);
++        for (driver, text) in drivers {
++            std::fs::create_dir_all(d.join(driver)).unwrap();
++            std::fs::write(d.join(driver).join("reboot_modes"), text).unwrap();
++        }
++        std::fs::create_dir_all(&d).unwrap();
++        d
++    }
++
++    #[test]
++    fn a_listed_mode_is_offered() {
++        let d = class("listed", &[("syscon-reboot-mode", "normal loader maskrom\n")]);
++        assert_eq!(modes(&d), ["normal", "loader", "maskrom"]);
++        assert_eq!(offered(&d, MASKROM), Ok(()));
++        std::fs::remove_dir_all(d).unwrap();
++    }
++
++    /// Break it catches: a restart with a name the kernel does not know, which it takes as an ordinary restart.
++    #[test]
++    fn a_mode_the_kernel_does_not_list_is_refused() {
++        let d = class("unlisted", &[("syscon-reboot-mode", "normal loader\n"), ("nvmem-reboot-mode", "maskromx\n")]);
++        let e = offered(&d, MASKROM).unwrap_err();
++        assert!(e.contains("(its modes: maskromx normal loader)") && e.contains("ordinary"), "{}", e);
++        std::fs::remove_dir_all(d).unwrap();
++    }
++
++    #[test]
++    fn a_kernel_without_the_list_offers_no_mode() {
++        let d = class("none", &[]);
++        assert!(modes(&d).is_empty());
++        assert!(offered(&d, MASKROM).unwrap_err().contains("none listed"));
++        assert!(offered(&d.join("missing"), MASKROM).is_err());
++        std::fs::remove_dir_all(d).unwrap();
++    }
++
++    #[test]
++    fn modes_of_several_drivers_are_read_in_name_order() {
++        let d = class("several", &[("b-reboot-mode", "maskrom\n"), ("a-reboot-mode", "recovery fastboot\n")]);
++        assert_eq!(modes(&d), ["recovery", "fastboot", "maskrom"]);
++        assert_eq!(offered(&d, MASKROM), Ok(()));
++        std::fs::remove_dir_all(d).unwrap();
++    }
++}
+diff --git a/tools/ratchet.txt b/tools/ratchet.txt
+index 8b3942f4..8ef75dba 100644
+--- a/tools/ratchet.txt
++++ b/tools/ratchet.txt
+@@ -3,6 +3,6 @@
+ 0 allow hal
+ 5 allow ui
+ 0 unsafe dsp
+-4 unsafe fpgad
+-26 unsafe hal
++3 unsafe fpgad
++25 unsafe hal
+ 62 unsafe ui
+diff --git a/tools/unsafe-files.txt b/tools/unsafe-files.txt
+index f2bcebc6..080a2140 100644
+--- a/tools/unsafe-files.txt
++++ b/tools/unsafe-files.txt
+@@ -8,6 +8,7 @@ hal/src/dho/bus.rs
+ hal/src/dho/gpio.rs
+ hal/src/update/card.rs
+ hal/src/update/kexec.rs
++hal/src/update/restart.rs
+ hal/tests/alloc_batch.rs
+ ui/remote/src/announce.rs
+ ui/src/board/dho/kernels.rs

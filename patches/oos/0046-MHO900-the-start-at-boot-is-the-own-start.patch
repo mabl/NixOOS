@@ -1,0 +1,865 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Mon, 7 Dec 2026 03:35:41 +0100
+Subject: [PATCH] MHO900: the start at boot is the own start
+
+oos-board's live-at-boot started `oos-mho-live` only with the unit's
+snapshot of the stock system in /oos, and `oos-mho-live` ran the start
+from that snapshot: without the owner's recordings an image that starts
+acquisition started nothing. OOS's own start (`mho-start --own`) needs
+no recording, so the boot uses it.
+
+`oos-board live-at-boot` now needs /etc/oos-autoacq and no
+/oos/mho-manual, as before, but no snapshot; a command line that reads
+and is not an install kernel's (oos.kexec=install, the DHO script's
+test); and /oos mounted, else the owner's file would not be seen. A
+condition that cannot be read does not start the board. `early` runs
+`oos-mho-live --boot` 8 s later, which checks again and waits (at most
+60 s) for rcS to write oos-ui's arguments, so that rcS cannot write the
+demo's back after the start.
+
+boot/build-dev-image.sh creates /etc/oos-autoacq for an MHO900 image
+only with OOS_AUTOACQ=1: the own start powers the board unattended, so
+an image starts it only on request.
+
+`oos-mho-live` without arguments runs the image's `oos-fpgad mho-start
+--own --yes` (never a bench binary in /oos/bin) with its report in RAM
+first, and restarts oos-ui on the board (--hw --mho-own) only when it
+exited 0 and its last RESULT line is exactly the start's `acquiring`
+line; a start that ended without a RESULT line (it died) is followed by
+`mho-start --own --power-off --yes`, and when that exits other than 0 (a
+supply did not switch off) or gives no RESULT line, the result line says
+the switch-off failed, with its exit status and its reason; the report's
+WARNING lines go before the RESULT line into /tmp/oos-mho-start.result;
+one oos-mho-live runs at a time (flock); `--snapshot [FILE]` runs the
+start from the unit's snapshot as before, judged by its own tokens;
+`off` as before; anything else is a usage error (a bare FILE meant the
+snapshot before). The board is switched to the demo first when oos-ui
+acquires, which lets go of the board's lock. acq::start_failure counts
+`acquiring` as a start that handed the board over, so System info shows
+no failure for it, and shows the own start's or the screen's
+acquisition's reason otherwise.
+
+OOS_PROC, OOS_TMP, OOS_FPGAD and OOS_BOARD_BIN let the tests run the
+scripts on folders of their own. docs/mho.md gains "Acquisition at
+boot".
+
+Tests: live-at-boot with and without the image's switch, the owner's
+file, the install kernel, an unreadable command line and /oos not
+mounted; oos-mho-live's own start by default with the screen on the
+board after it, only after the exact result and exit 0, the supplies off
+after a start that died, a failed switch-off then (the second supply's
+write failing, a switch-off that died or exited 0 without a RESULT line)
+named in the result, the image's oos-fpgad for the own start, one at a
+time, the boot start only after rcS wrote oos-ui's arguments, the
+warnings before the result, a failed start leaving the demo and its
+reason, a screen on the board let go first, the snapshot start only with
+a snapshot and only on its tokens, `off` and a bare argument;
+start_failure with the own start's and the screen's lines.
+
+Behaviour: in an image with /etc/oos-autoacq the own start runs at every
+boot (8 s after rcS's first step) unless /oos/mho-manual is there; the
+build decides whether its images carry the switch. A start that died and
+whose supplies then did not switch off is named so in the result System
+info shows. The DHO800/DHO900 are unchanged.
+---
+ boot/build-dev-image.sh              |  13 +-
+ changelog.d/mho-start-at-boot-own.md |   5 +
+ docs/mho.md                          |  46 ++++-
+ fpgad/src/mho/bringup.rs             |   6 +-
+ fpgad/src/mho/mod.rs                 |  13 +-
+ fpgad/src/mho/own.rs                 |  17 +-
+ hal/src/mho/acq.rs                   |  14 +-
+ rootfs/board/mho/bin/oos-board       |  26 ++-
+ rootfs/board/mho/bin/oos-mho-live    | 165 +++++++++++++-----
+ tools/tests/test_mho_board.py        | 246 +++++++++++++++++++++++++--
+ 10 files changed, 458 insertions(+), 93 deletions(-)
+ create mode 100644 changelog.d/mho-start-at-boot-own.md
+
+diff --git a/boot/build-dev-image.sh b/boot/build-dev-image.sh
+index e0eea697..55d16717 100755
+--- a/boot/build-dev-image.sh
++++ b/boot/build-dev-image.sh
+@@ -121,7 +121,7 @@ fi
+ # the unit profile (OOS_UNIT, docs/models.md 4.2), the firewall and the SSH server (boot/unit-hook.sh)
+ . "$here/unit-hook.sh"
+ build_id="$(date -u +%Y%m%d-%H%M%S) kernel $(cat "$k/kernel.release")"
+-docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="${OOS_NO_AUTOACQ:-}" -v "$root/rootfs/initramfs:/src:ro" -v "$board:/board:ro" -v "$root/rootfs/out:/wlan:ro" -v "$root/tools/hw:/hw:ro" -v "$ui:/ui:ro" -v "$fpgad:/fpgad:ro" -v "$k:/k:ro" -v "$out:/out" -e BUILD_ID="$build_id" "$image" sh -euc '
++docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="${OOS_NO_AUTOACQ:-}" -e OOS_AUTOACQ="${OOS_AUTOACQ:-}" -v "$root/rootfs/initramfs:/src:ro" -v "$board:/board:ro" -v "$root/rootfs/out:/wlan:ro" -v "$root/tools/hw:/hw:ro" -v "$ui:/ui:ro" -v "$fpgad:/fpgad:ro" -v "$k:/k:ro" -v "$out:/out" -e BUILD_ID="$build_id" "$image" sh -euc '
+ 	r=/tmp/root; rm -rf $r; mkdir -p $r
+ 	. /board/etc/oos-board
+ 	cp -a /src/. $r/
+@@ -150,9 +150,14 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
+ 	. /wlan/unit-hook/image.sh
+ 	ln -sf busybox $r/bin/sh
+ 	echo "$BUILD_ID" > $r/etc/oos-build
+-	# rcS brings the acquisition hardware up at boot (cold boot + oos-ui --hw --afe; the MHO900: oos-mho-live from
+-	# /oos/mho-snapshot.txt); OOS_NO_AUTOACQ=1 leaves it out
+-	[ -n "$OOS_NO_AUTOACQ" ] || touch $r/etc/oos-autoacq
++	# rcS brings the acquisition hardware up at boot (cold boot + oos-ui --hw --afe); OOS_NO_AUTOACQ=1 leaves it out.
++	# The MHO900 powers its acquisition board with the own start of OOS, not yet verified on hardware: only on request,
++	# OOS_AUTOACQ=1
++	if [ "$OOS_BOARD" = mho ]; then
++		[ "$OOS_AUTOACQ" != 1 ] || touch $r/etc/oos-autoacq
++	else
++		[ -n "$OOS_NO_AUTOACQ" ] || touch $r/etc/oos-autoacq
++	fi
+ 	mkdir -p /tmp/m && tar -C /tmp/m -xzf /k/modules.tar.gz
+ 	rel=$(cat /k/kernel.release); M=/tmp/m/lib/modules/$rel
+ 	mkdir -p $r/lib/modules/$rel
+diff --git a/changelog.d/mho-start-at-boot-own.md b/changelog.d/mho-start-at-boot-own.md
+new file mode 100644
+index 00000000..600dc62c
+--- /dev/null
++++ b/changelog.d/mho-start-at-boot-own.md
+@@ -0,0 +1,5 @@
++Changed:
++
++- MHO900: an image that starts acquisition at boot runs OOS's own start of the acquisition board (`oos-mho-live`),
++  without the unit's recordings of the stock system and not in a kernel started to install an update; the start from
++  a snapshot is `oos-mho-live --snapshot` ([MHO900](docs/mho.md)).
+diff --git a/docs/mho.md b/docs/mho.md
+index fd2c4dcc..18dbc40e 100644
+--- a/docs/mho.md
++++ b/docs/mho.md
+@@ -319,8 +319,46 @@ The preview is reached when:
+ Not in the preview: a generator with sine and arbitrary waves, 50 ohm at every scale, a start of the board without
+ the unit's own recordings of the stock system.
+ 
++## Acquisition at boot (OOS's own start)
++
++**Not yet verified on hardware.** `oos-mho-live` without arguments runs OOS's own start of the acquisition board,
++`oos-fpgad mho-start --own --yes`, which needs no recording of the stock system: the steps of `bringup --until
++first-frame` ("Bring-up, step 1"), from the straps' hardware code (3 only), OOS's clock table compared with the unit's
++and the unit's calibration files, with a check after PCIe that the FPGA's thermal zone (`fpga-thermal`) is there with a
++reading, enabled and below its hot trip (the fan follows it), then the first target: CH4 at 1 MOhm, DC, 50 mV/div,
++200 us/div, 10k points, an edge trigger on CH4, rising, at 0 V, the sweep AUTO, and one frame as a self-test (AUTO
++triggers without a signal). It then hands the board's state over in RAM (`/run/oos-mho/start.state`, root's alone: it
++holds unit data) and prints `RESULT: acquiring CH4 ... (own start <serial>)`; `oos-mho-live` restarts oos-ui with
++`--hw`, whose thread (`ui/src/board/mho/own.rs`) takes the state once, in the same boot and only from that start, and
++acquires at the first target with the stock capture cycle. RUN, STOP and the sweep (AUTO, NORMAL, SINGLE) follow the
++screen; every other setting stays the first target's, and the screen says which it did not apply. The report in
++`/oos/mho-start.txt` holds counts and verdicts, no word read from the ADCs, tap or code (`bringup` prints those by
++hand).
++
++A refusal before power-on (the board held by another program, the straps, a calibration file, the clock table) switches
++nothing on; a failure after it stops the acquisition and switches the ADCs' and front ends' supplies off again as the
++stock low-power mode does (the FPGA stays powered); a start that dies without a RESULT line is followed by `mho-start
++--own --power-off --yes`, which switches them off, or exits 1 naming the supply that did not switch, and the `RESULT`
++line then says the switch-off failed and why. A failed switch-off leaves the board (partly) powered: power the unit off.
++`oos-mho-live` hands the board to the screen (`--hw --mho-own`) only when the start exited 0 with its exact `RESULT:
++acquiring ...` line, and one `oos-mho-live` runs at a time. The screen's acquisition stops, with the supplies off, on a
++read of another size, no frame within 2 s with the sweep AUTO, the FPGA's zone failing its check (looked at once a
++second), or a hand-over it cannot take (also after an oos-ui crash: the hand-over is taken once). Either way the screen
++stays on, or goes back to, no acquisition, and System info shows the `RESULT` line under "Acquisition start", with the
++start's warnings (its margin report of the data lines).
++
++One program drives the board at a time: `oos-fpgad bringup` and `mho-start` take the lock `/run/oos-mho/board.lock`
++before they request a line and refuse while oos-ui's acquisition holds it (`oos-mho-live off` first), and the other way
++round. `oos-board live-at-boot` starts `oos-mho-live --boot` 8 s after rcS's first step in an image with
++`/etc/oos-autoacq` (an MHO900 image from `boot/build-dev-image.sh` has it only with `OOS_AUTOACQ=1`), when the
++kernel's command line reads and is not an install kernel's (`oos.kexec=install`), `/oos` is mounted and
++`/oos/mho-manual` is not there; `--boot` checks that again and waits for rcS to write oos-ui's arguments before it
++starts.
++
+ ## First acquisition (by hand, for owners who test it)
+ 
++From the own start on (above) this start from a recording is `oos-mho-live --snapshot`; nothing starts it by itself.
++
+ From mho-dev-14 on, two steps cover what the earlier builds asked for one at a time:
+ 
+ 1. Under the stock system: `tools/mho-check.py <scope-ip> --capture-all`, with `mho-poll` of the release next to it.
+@@ -343,7 +381,7 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
+ 2. Start OOS (a build from `mho-acq-1` on), copy the files to the scope (the second one from mho-dev-13 on:
+    `scp mho-afe-init-*.txt root@<scope>:/oos/mho-afe-init.txt`): `scp mho-snapshot-*.txt
+    root@<scope>:/oos/mho-snapshot.txt`. The signal stays connected to the same channel.
+-3. Over SSH: `oos-mho-live`. From mho-dev-18 on it restarts oos-ui with `--hw`: the MHO900's acquisition thread
++3. Over SSH: `oos-mho-live --snapshot`. From mho-dev-18 on it restarts oos-ui with `--hw`: the MHO900's acquisition thread
+    (`ui/src/board/mho/hw.rs`) reads whole records at the snapshot's setting and puts them on the snapshot's channel in
+    volts; switch that channel on on the screen. From mho-dev-20 on, with the unit's `mho-settings.py` recording copied
+    to `/oos/mho-settings.txt`, the first channel on, its scale and the time base set the board
+@@ -353,10 +391,8 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
+    When the start reads no frame (the bring-up stopped, at the clock chip for example, or no acquisition was read),
+    the screen stays on the demo signal and System info shows the start's `RESULT` line under "Acquisition start"
+    (from `/tmp/oos-mho-start.result`, in RAM) until a later start reads a frame. **Not yet verified on hardware.**
+-   From mho-dev-31 on the scope runs `oos-mho-live` by itself at every start when `/oos/mho-snapshot.txt` is there
+-   (its output in `/tmp/oos-mho-live.log`); a file `/oos/mho-manual` leaves it to the owner again, and so does an
+-   image built without `/etc/oos-autoacq` (`OOS_NO_AUTOACQ=1 boot/build-dev-image.sh`, as on the DHO800/DHO900;
+-   `oos-board live-at-boot` says which applies). With a recording
++   From mho-dev-31 to the own start the scope ran this start by itself at every start when `/oos/mho-snapshot.txt` was
++   there; now it runs the own start (above). With a recording
+    of `mho-settings.py --extended` the screen's channels on (several at once), their offset, AC and GND coupling and
+    bandwidth limit set the board too. From mho-dev-34 on also peak detect, a fixed memory depth and 50 ohm (at
+    the recorded scale only; from mho-dev-68 at every scale `--extended` or `--fifty-only` recorded), from mho-dev-35 on the counter, generator 1 (square, noise, DC), roll and the logic
+diff --git a/fpgad/src/mho/bringup.rs b/fpgad/src/mho/bringup.rs
+index 3737f375..1b15a90e 100644
+--- a/fpgad/src/mho/bringup.rs
++++ b/fpgad/src/mho/bringup.rs
+@@ -26,10 +26,10 @@ use oos_hal::dho::gpio::Line;
+ use oos_hal::mho::{acq, adc_start, afe_init, bringup as b, calfiles, first_frame as ff};
+ use std::time::{Duration, Instant};
+ 
+-/// The quiet report of the start at boot (`mho-start --own`, for a report kept in /oos, where `oos-mho-report`
+-/// collects it for posting): set, the steps print no word read from the ADCs, no tap, SYNC code or
++/// The quiet report of the start at boot (`mho-start --own`, whose report `oos-mho-live` keeps in /oos, where
++/// `oos-mho-report` collects it for posting): set, the steps print no word read from the ADCs, no tap, SYNC code or
+ /// line run, and no census word; counts, pass or fail and the registers' addresses only (the own start adds its margin
+-/// report: the narrowest run per ADC and the lines under the margin). The bus sequence is the
++/// report: the narrowest run per ADC and the lines under the margin, which System info shows). The bus sequence is the
+ /// same.
+ pub(super) static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+ 
+diff --git a/fpgad/src/mho/mod.rs b/fpgad/src/mho/mod.rs
+index b3a710d9..5c4f8b8b 100644
+--- a/fpgad/src/mho/mod.rs
++++ b/fpgad/src/mho/mod.rs
+@@ -1,8 +1,10 @@
+ // Copyright (C) 2026 dekajoule
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+-//! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself;
+-//! the first two commands below are run by hand by owners who test them, the last two only read files.
++//! The commands of oos-fpgad for the MHO900 (docs/mho.md, ADR 0028). Nothing starts this board's hardware by itself
++//! but `oos-mho-live` at boot in an image that starts acquisition (`mho-start --own`, the image's binary; docs/mho.md,
++//! "Acquisition at boot"); otherwise the commands below are run by hand by owners who test them, the last two only read
++//! files.
+ //!
+ //!   oos-fpgad bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census]
+ //!                     [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N]
+@@ -32,9 +34,10 @@
+ //!       up to `--until first-frame`, without `--afe-words` and `--line-check-seconds`.
+ //!
+ //!   oos-fpgad mho-start --own [--hw-code N] [--model NAME] [--clock-table FILE] [--power-off] [--yes]
+-//!       OOS's own start of the board, without a recording (`own`), for a start at boot and by hand. `bringup --until first-frame`'s steps
++//!       OOS's own start of the board, without a recording (docs/mho.md, "Acquisition at boot"; `own`): run by
++//!       `oos-mho-live` at boot in an image that starts acquisition, and by hand. `bringup --until first-frame`'s steps
+ //!       with the sweep AUTO and one frame, a check of the FPGA's thermal zone after PCIe, no census 4; then the
+-//!       board's state handed over in RAM for the screen (`oos_hal::mho::handover`) and a RESULT line that names it. The
++//!       board's state handed over in RAM for oos-ui (`oos_hal::mho::handover`) and a RESULT line that names it. The
+ //!       hardware code from the straps, 3 only. A failure after the supplies are on switches the ADCs' and front ends'
+ //!       supplies off again; `--power-off` does only that (after a start that died). Its report holds no word read from
+ //!       the ADCs, tap, code or efuse word. Not yet verified on hardware.
+@@ -152,7 +155,7 @@ pub(crate) fn run(cmd: &str, args: &[String]) {
+             println!(
+                 "oos-fpgad for the {}: `model` prints the unit; `bringup --hw-code N [--until power|clock|fpga|pcie|afe|adc|adc-start|first-frame|cycle|census] \
+                  [--census-twice] [--repeat N] [--offset-mv MV] [--level-mv MV] [--auto-sweep] [--frames N] [--values] [--clock-table FILE] [--afe-words FILE] [--line-check-seconds N] [--yes]` is the first bring-up step, `mho-start --own [--yes]` OOS's own start of the board for the screen \
+-                 (for a start at boot, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
++                 (at boot in an image that starts acquisition, or by hand), `mho-start --snapshot FILE [--dry] [--yes]` the \
+                  first acquisition from the unit's snapshot, by hand (docs/mho.md); `calfiles [--values]` checks the unit's calibration \
+                  files, `clock-table [--compare FILE]` prints OOS's clock table or compares a unit's with it, both read \
+                  only. Nothing else drives {} hardware.",
+diff --git a/fpgad/src/mho/own.rs b/fpgad/src/mho/own.rs
+index 66a9d90c..0a0dfb88 100644
+--- a/fpgad/src/mho/own.rs
++++ b/fpgad/src/mho/own.rs
+@@ -2,14 +2,15 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ //! `oos-fpgad mho-start --own`: OOS's own start of the MHO900's acquisition board, without a recording of the stock
+-//! system, for a start at boot and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, offset and level 0, without census
++//! system (docs/mho.md, "Acquisition at boot"). `oos-mho-live` runs it at boot in an image that starts acquisition,
++//! and by hand. It is `bringup --until first-frame`'s sequence with the sweep AUTO, offset and level 0, without census
+ //! 4 and with one frame: the supplies, the clock (OOS's table, compared with the unit's first), the FPGA, PCIe, then a
+ //! check that the FPGA's thermal zone is there with a reading (the fan follows it), the front ends' set-up, the reads of
+ //! both ADCs, the ADC start with its per-start criteria, census 3 and its margin report (a data line's narrow run is a
+ //! WARNING line, not a failure), the first target (`first_frame::start`), one
+ //! Single as a self-test (a frame readable within the limit, of the size asked for, decoded; no signal needed: AUTO
+ //! triggers by itself), the stop. Then it hands the board's state over in RAM (`handover`) and prints the RESULT line
+-//! that names it, from which the screen can go on acquiring.
++//! that names it, from which `oos-mho-live` restarts the screen on the board.
+ //!
+ //! It takes the board's lock first, before any line is requested. Before anything is switched on it checks: the
+ //! hardware code (the straps; 3 only, the one code OOS's start covers), the calibration files, the clock table; then,
+@@ -17,9 +18,10 @@
+ //! there with a valid reading, enabled, governed by `step_wise`, with the fan bound and below its hot trip
+ //! (`board::check_fpga_zone`). A failure after the supplies are on stops the acquisition if it was configured and
+ //! switches the ADCs' and front ends' supplies off again in the stock low-power mode's order
+-//! (`bringup::power_down`), the FPGA left powered; the RESULT line says where it stopped and why. `--power-off`
+-//! switches those supplies off alone, with the lock held, for a start that died without a RESULT line. Its report is
+-//! quiet (`bringup::QUIET`), for a report kept in /oos, where a report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
++//! (`bringup::power_down`), the FPGA left powered; the RESULT line says where it stopped and why, and System info
++//! shows it. `--power-off` switches those supplies off alone, with the lock held: `oos-mho-live` runs it after a start
++//! that died without a RESULT line. Its report is quiet (`bringup::QUIET`): `oos-mho-live` keeps it in /oos, where a
++//! report for posting collects it, so it holds counts and verdicts, no word read from the ADCs, no tap, code, sample
+ //! or efuse word; the margin report's narrowest runs and warnings are its only training results. Not yet verified on
+ //! hardware.
+ 
+@@ -118,7 +120,8 @@ fn supplies_off() -> Result<String, String> {
+     )
+ }
+ 
+-/// `--power-off` (with the lock held): the ADCs' and front ends' supplies switched off, after a start that ended without a RESULT line (the process died): nothing else is written, no acquisition is stopped (the
++/// `--power-off` (with the lock held): the ADCs' and front ends' supplies switched off, for `oos-mho-live` after a
++/// start that ended without a RESULT line (the process died): nothing else is written, no acquisition is stopped (the
+ /// shadows a stop is composed from died with the start). Without `--yes` it says what it would do. With it, after the
+ /// hand-over is deleted (`forget`), it switches (`off`) and exits 0 only when every supply switched off, else 1 with the
+ /// reason in its RESULT line, so that its caller does not take a board still (partly) powered for one switched off.
+@@ -211,7 +214,7 @@ fn start(
+     let r = bu::adc_start_step(&mut adc_io, &i.mode0, false, 0, &mut starts, &mut started);
+     if let Some(s) = starts.last() {
+         println!("mho-start: {}", adc_start::start_line(s));
+-        // the margin report; its warnings unprefixed, for the caller to pass on
++        // the margin report; its warnings unprefixed, for oos-mho-live to hand to System info
+         for l in adc_start::margin_lines(s) {
+             if l.starts_with("WARNING:") {
+                 println!("{}", l);
+diff --git a/hal/src/mho/acq.rs b/hal/src/mho/acq.rs
+index 94377f00..93f26203 100644
+--- a/hal/src/mho/acq.rs
++++ b/hal/src/mho/acq.rs
+@@ -142,12 +142,13 @@ pub fn fpga_image(hw_code: u32) -> Option<&'static str> {
+ /// reason shows there until a later start does not fail.
+ pub const START_RESULT: &str = "/tmp/oos-mho-start.result";
+ 
+-/// Why the last start failed, from the text of `START_RESULT`: its last `RESULT:` line, unless the start read a frame
+-/// (`IT MEASURES`, `a frame was read`: then oos-ui takes the board); None for a start that did not fail or no line.
++/// Why the last start failed, from the text of `START_RESULT`: its last `RESULT:` line, unless the start handed the
++/// board over (`acquiring`, OOS's own start, `handover::result_line`) or read a frame (`IT MEASURES`, `a frame was
++/// read`, the start from a snapshot): then oos-ui takes the board; None for a start that did not fail or no line.
+ pub fn start_failure(text: &str) -> Option<String> {
+     let last = text.lines().rev().find_map(|l| l.trim().strip_prefix("RESULT:"))?.trim();
+-    let read_a_frame = last.starts_with("IT MEASURES") || last.starts_with("a frame was read");
+-    (!read_a_frame).then(|| last.to_string())
++    let taken = ["acquiring ", "IT MEASURES", "a frame was read"].iter().any(|t| last.starts_with(t));
++    (!taken).then(|| last.to_string())
+ }
+ 
+ /// Power and detect lines of the acquisition board the stock start script drives through sysfs, in its order:
+@@ -311,6 +312,11 @@ mod tests {
+             Some("the bring-up stopped at clock: PLL2 not locked (0x183 = 0x00)")
+         );
+         assert_eq!(start_failure("RESULT: IT MEASURES: the probe compensation signal on CH2\n"), None);
++        assert_eq!(start_failure(&format!("{}\n{}\n", failed, super::super::handover::result_line(7))), None);
++        let stopped = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal";
++        assert_eq!(start_failure(stopped).as_deref(), Some(&stopped[8..]));
++        let ui = "RESULT: the screen's acquisition stopped: the read returned 2 bytes";
++        assert!(start_failure(&format!("{}\n{}", super::super::handover::result_line(7), ui)).is_some());
+         assert_eq!(start_failure("RESULT: a frame was read, but no variant held the square wave\n"), None);
+         assert_eq!(start_failure(&format!("{}RESULT: IT MEASURES in a diagnostic variant: x\n", failed)), None);
+         assert_eq!(start_failure("no result\n"), None);
+diff --git a/rootfs/board/mho/bin/oos-board b/rootfs/board/mho/bin/oos-board
+index 04629180..64ace7ac 100755
+--- a/rootfs/board/mho/bin/oos-board
++++ b/rootfs/board/mho/bin/oos-board
+@@ -2,14 +2,15 @@
+ # Copyright (C) 2026 dekajoule
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ # What rcS asks of the board, the MHO900 here (docs/mho.md): a port of the platform. rcS takes the demo signal; touch,
+-# screen and network are the board's. The acquisition board starts from the unit's own snapshot when the image starts
+-# acquisition at boot (/etc/oos-autoacq, as on the DHO800/DHO900) and the owner copied a snapshot to /oos (oos-mho-live,
+-# after oos-ui runs); a file /oos/mho-manual leaves that to the owner. OOS_ETC and OOS_DATA stand for /etc and /oos
+-# (tests).
++# screen and network are the board's. The acquisition board starts with OOS's own start when the image starts
++# acquisition at boot (/etc/oos-autoacq, as on the DHO800/DHO900; oos-mho-live, after oos-ui runs), not in a kernel
++# started to install an update (oos.kexec=install); a file /oos/mho-manual leaves that to the owner. OOS_ETC, OOS_DATA
++# and OOS_PROC stand for /etc, /oos and /proc (tests).
+ #
+ #   oos-board has-hardware       exit 1: rcS starts no acquisition hardware (oos-mho-live does, in the background)
+-#   oos-board live-at-boot       exit 0 when `early` starts oos-mho-live: /etc/oos-autoacq and /oos/mho-snapshot.txt
+-#                                are there, /oos/mho-manual is not
++#   oos-board live-at-boot       exit 0 when `early` starts oos-mho-live: /etc/oos-autoacq is there, the kernel's
++#                                command line reads and was not started to install an update, /oos is mounted and
++#                                /oos/mho-manual is not there
+ #   oos-board early STATUS       binds the FPGA's configuration port to spidev; gives the CPU's thermal zone the step_wise governor, which drives the fan from the
+ #                                zone's active trips (the device tree); mounts /rigol read only (oos-mount-rigol), so
+ #                                vendor.bin gives the model and the MAC; starts oos-mho-live 8 s later when
+@@ -23,7 +24,16 @@
+ #   oos-board mac                prints the unit's own LAN MAC (vendor.bin, read only), nothing if it cannot be read
+ etc=${OOS_ETC:-/etc}
+ data=${OOS_DATA:-/oos}
+-live_at_boot() { [ -e "$etc/oos-autoacq" ] && [ -r "$data/mho-snapshot.txt" ] && [ ! -e "$data/mho-manual" ]; }
++proc=${OOS_PROC:-/proc}
++# the start powers the board unattended: every condition must be read, none taken from a read that failed. The kernel's
++# command line read (no install kernel), the data partition mounted (else the owner's /oos/mho-manual would not be seen)
++live_at_boot() {
++	[ -e "$etc/oos-autoacq" ] || return 1
++	cmdline=$(cat "$proc/cmdline" 2>/dev/null) && [ -n "$cmdline" ] || return 1
++	! printf '%s\n' "$cmdline" | grep -Eq '(^|[[:space:]])oos\.kexec=install(,|[[:space:]]|$)' || return 1
++	grep -q " $data " "$proc/mounts" 2>/dev/null || return 1
++	[ ! -e "$data/mho-manual" ]
++}
+ case "$1" in
+ has-hardware) exit 1;;
+ live-at-boot) live_at_boot;;
+@@ -40,7 +50,7 @@ early)
+ 	done
+ 	/bin/oos-mount-rigol >/dev/null 2>&1
+ 	if live_at_boot; then
+-		(setsid sh -c 'sleep 8; /bin/oos-mho-live > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
++		(setsid sh -c 'sleep 8; /bin/oos-mho-live --boot > /tmp/oos-mho-live.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+ 	fi
+ 	exit 0;;
+ ethernet)
+diff --git a/rootfs/board/mho/bin/oos-mho-live b/rootfs/board/mho/bin/oos-mho-live
+index ffc9004c..b59dfd6e 100755
+--- a/rootfs/board/mho/bin/oos-mho-live
++++ b/rootfs/board/mho/bin/oos-mho-live
+@@ -1,63 +1,150 @@
+ #!/bin/sh
+ # Copyright (C) 2026 dekajoule
+ # SPDX-License-Identifier: GPL-2.0-or-later
+-# The MHO900's first acquisition, by hand, for an owner who tests it (docs/mho.md, "First acquisition"). It needs the
+-# unit's own snapshot of the stock system (tools/mho-check.py --snapshot), copied to the scope. Everything it sets on
+-# the acquisition board is gone at power-off. Not yet verified on hardware.
++# The MHO900's acquisition start for the screen (docs/mho.md, "Acquisition at boot"), at boot in an image that starts
++# acquisition (oos-board early) and by hand. Everything it sets on the acquisition board is gone at power-off. Not yet
++# verified on hardware.
+ #
+-#   oos-mho-live [FILE]   runs `oos-fpgad mho-start --snapshot FILE --yes` (FILE: /oos/mho-snapshot.txt if not given;
+-#                         its report goes to /oos/mho-start.txt), then restarts oos-ui on the board (--hw) instead
+-#                         of the demo signal, when a frame could be read: switch the snapshot's channel on there
+-#   oos-mho-live off      oos-ui with the demo signal again (the board stays set until power-off)
++#   oos-mho-live                   OOS's own start: `oos-fpgad mho-start --own --yes` of the image (no recording of
++#                                  the stock system; its report goes to /oos/mho-start.txt), then oos-ui on the board
++#                                  (--hw --mho-own) instead of the demo signal when the start exited 0 and handed the
++#                                  board over (its exact RESULT: acquiring ... line); a start that ended without a
++#                                  RESULT line (it died) is followed by `mho-start --own --power-off --yes`, whose
++#                                  failure (exit not 0: a supply did not switch off) the result names
++#   oos-mho-live --boot            the same at boot (oos-board early): only when `oos-board live-at-boot` still says so,
++#                                  and only after rcS wrote oos-ui's arguments (at most 60 s), so that it cannot write
++#                                  them back to the demo's after this start
++#   oos-mho-live --snapshot [FILE] the start from the unit's own snapshot of the stock system instead
++#                                  (tools/mho-check.py --snapshot; FILE: /oos/mho-snapshot.txt if not given): runs
++#                                  `oos-fpgad mho-start --snapshot FILE --yes`, then oos-ui on the board (--hw) when a
++#                                  frame could be read
++#   oos-mho-live off               oos-ui with the demo signal again (the board stays set until power-off)
+ #
+-# The start's RESULT line also goes to /tmp/oos-mho-start.result, where System info shows a failed start's reason.
++# One oos-mho-live runs at a time (a lock in /tmp); another one refuses. The start's RESULT line, and its WARNING lines
++# before it, also go to /tmp/oos-mho-start.result, where System info shows a failed start's reason and the warnings
++# while the screen stays on the demo signal.
+ #
+-# mho-start also takes, when they are in /oos, the capture of the stock system's cold start (mho-capture.txt), the
+-# front ends' set-up (mho-afe-init.txt) and a recipe (mho-recipe.txt); oos-ui the unit's recorded settings
+-# (mho-settings.txt, mho-settings.py), with which the screen's keys set the board. A newer oos-fpgad in /oos/bin is
+-# used instead of the image's: an owner can try a new one with one scp, without installing (it stays until it is
+-# removed).
+-REPORT=/oos/mho-start.txt
+-FPGAD=/bin/oos-fpgad
+-[ -x /oos/bin/oos-fpgad ] && FPGAD=/oos/bin/oos-fpgad
++# With --snapshot, mho-start also takes, when they are in /oos, the capture of the stock system's cold start
++# (mho-capture.txt), the front ends' set-up (mho-afe-init.txt) and a recipe (mho-recipe.txt); oos-ui the unit's
++# recorded settings (mho-settings.txt, mho-settings.py), with which the screen's keys set the board; and a newer
++# oos-fpgad in /oos/bin is used instead of the image's, for an owner who tries one with one scp (the own start always
++# runs the image's). OOS_DATA, OOS_TMP, OOS_FPGAD and OOS_BOARD_BIN stand for /oos, /tmp, the image's oos-fpgad and
++# /bin/oos-board (tests).
++data=${OOS_DATA:-/oos}
++tmp=${OOS_TMP:-/tmp}
++board=${OOS_BOARD_BIN:-/bin/oos-board}
++REPORT=$data/mho-start.txt
++FPGAD=${OOS_FPGAD:-/bin/oos-fpgad}
++RUN=$tmp/oos-mho-start.run
++OWN_RESULT='^RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 \(own start [0-9a-f]{16}\)$'
+ 
+ # oos-ui runs in the loop of rcS, which starts it again 2 s after it ended, with the arguments in /tmp/oos-ui.args
+ ui_with() {
+-	printf '%s\n' "$1" > /tmp/oos-ui.args
++	printf '%s\n' "$1" > "$tmp/oos-ui.args" || return 1
+ 	killall oos-ui 2>/dev/null
+ 	echo "oos-mho-live: oos-ui restarts in a few seconds${1:+ with: $1}"
+ }
+ 
+-if [ "${1:-}" = off ]; then
+-	ui_with "$(/bin/oos-board ui-args)"
+-	exit 0
+-fi
+ # the last start's RESULT line, in RAM for System info (oos_hal::mho::acq::START_RESULT): a failed start leaves its
+-# reason there while the screen stays on the demo signal, a later start that reads a frame replaces it
+-RESULT=/tmp/oos-mho-start.result
++# reason there while the screen stays on the demo signal, a later start that hands the board over replaces it
++RESULT=$tmp/oos-mho-start.result
+ result() {
+ 	printf '%s\n' "$1" > "$RESULT.new" && mv "$RESULT.new" "$RESULT"
+ }
+-SNAP=${1:-/oos/mho-snapshot.txt}
+-[ -r "$SNAP" ] || {
+-	echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2
+-	result "RESULT: no snapshot $SNAP"
++
++exec 9> "$tmp/oos-mho-live.lock" && flock -n 9 || {
++	echo "oos-mho-live: another oos-mho-live runs" >&2
+ 	exit 2
+ }
+-echo "oos-mho-live: $FPGAD; in /oos: $(cd /oos && ls mho-*.txt 2>/dev/null | tr '\n' ' ')"
++
++boot=
++case "${1:-}" in
++off)
++	ui_with "$("$board" ui-args)"
++	exit;;
++--snapshot)
++	SNAP=${2:-$data/mho-snapshot.txt}
++	[ -r "$SNAP" ] || {
++		echo "oos-mho-live: no snapshot $SNAP (tools/mho-check.py --snapshot, then scp it here)" >&2
++		result "RESULT: no snapshot $SNAP"
++		exit 2
++	}
++	[ -z "${OOS_FPGAD:-}" ] && [ -x "$data/bin/oos-fpgad" ] && FPGAD=$data/bin/oos-fpgad
++	set -- mho-start --snapshot "$SNAP" --yes
++	ok='^RESULT: IT MEASURES|^RESULT: a frame was read'
++	hw='--hw';;
++--boot | '')
++	if [ "${1:-}" = --boot ]; then
++		boot=1
++		"$board" live-at-boot || { echo "oos-mho-live: the start at boot no longer applies (oos-board live-at-boot)"; exit 0; }
++		n=0
++		while [ ! -e "$tmp/oos-ui.args" ]; do
++			n=$((n + 1))
++			[ $n -le 60 ] || {
++				result "RESULT: refused: rcS did not write oos-ui's arguments within 60 s; nothing switched on"
++				exit 1
++			}
++			sleep 1
++		done
++	fi
++	set -- mho-start --own --yes
++	ok=$OWN_RESULT
++	hw='--hw --mho-own';;
++*)
++	echo "usage: oos-mho-live [--boot | --snapshot [FILE] | off]" >&2
++	exit 2;;
++esac
++echo "oos-mho-live: $FPGAD $*"
+ # a screen on the board must let go of it first: loading the FPGA while it reads the board locks the scope up (an
+-# MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended, and the time for rcS to start it again.
+-if grep -q -- '--hw' /tmp/oos-ui.args 2>/dev/null; then
+-	ui_with "$(/bin/oos-board ui-args)"
++# MHO98, mho-dev-26, issue #491). The demo's arguments, oos-ui ended (which lets go of the board's lock), and the time
++# for rcS to start it again; oos-fpgad refuses while the lock is still held.
++if [ -z "$boot" ] && grep -q -- '--hw' "$tmp/oos-ui.args" 2>/dev/null; then
++	ui_with "$("$board" ui-args)"
+ 	sleep 4
+ fi
+-"$FPGAD" mho-start --snapshot "$SNAP" --yes 2>&1 | tee "$REPORT"
+-echo "oos-mho-live: the report is in $REPORT"
+-last=$(grep '^RESULT:' "$REPORT" | tail -n 1)
+-result "${last:-RESULT: mho-start gave no result: $(tail -n 1 "$REPORT")}"
+-grep -q '^RESULT: IT MEASURES\|^RESULT: a frame was read' "$REPORT" || {
+-	echo "oos-mho-live: no frame was read, oos-ui stays on the demo signal"
++# the run's report in RAM first, its exit status beside it
++rm -f "$RUN" "$RUN.rc"
++{
++	"$FPGAD" "$@" 2>&1
++	echo $? > "$RUN.rc"
++} | tee "$RUN"
++rc=$(cat "$RUN.rc" 2>/dev/null)
++last=$(grep '^RESULT:' "$RUN" | tail -n 1)
++if [ "$1 $2" = "mho-start --own" ] && [ -z "$last" ]; then
++	# the start ended without a word on its board (it died): its supplies off
++	echo "oos-mho-live: the start ended without a RESULT line (exit ${rc:-?}): switching the supplies off"
++	rm -f "$RUN.off.rc"
++	off=$({
++		"$FPGAD" mho-start --own --power-off --yes 2>&1
++		echo $? > "$RUN.off.rc"
++	} | tee -a "$RUN" | grep '^RESULT:' | tail -n 1)
++	offrc=$(cat "$RUN.off.rc" 2>/dev/null)
++	if [ "$offrc" = 0 ] && [ -n "$off" ]; then
++		last="RESULT: the own start ended without a result (exit ${rc:-?}); ${off#RESULT: }"
++	else
++		# a supply that did not switch off: its reason (or that the switch-off said nothing) goes to System info
++		echo "oos-mho-live: switching the supplies off failed (exit ${offrc:-?})" >&2
++		why=${off#RESULT: }
++		[ -n "$off" ] || why="it gave no result: power the unit off before anything else"
++		last="RESULT: the own start ended without a result (exit ${rc:-?}); its supplies' switch-off failed"
++		last="$last (exit ${offrc:-?}): $why"
++	fi
++fi
++cp "$RUN" "$REPORT" 2>/dev/null && echo "oos-mho-live: the report is in $REPORT"
++# the start's warnings (its margin report) before its RESULT line, for System info too
++warnings=$(grep '^WARNING:' "$RUN")
++result "${warnings:+$warnings
++}${last:-RESULT: $1 gave no result: $(tail -n 1 "$RUN")}" || {
++	echo "oos-mho-live: $RESULT could not be written: oos-ui stays on the demo signal" >&2
++	exit 1
++}
++# the own start must also have exited 0; the snapshot start ends 1 after a frame without the square, and hands over
++{ [ "$rc" = 0 ] || [ -n "${SNAP:-}" ]; } && printf '%s\n' "$last" | grep -Eq "$ok" || {
++	echo "oos-mho-live: the board was not handed over (exit ${rc:-?}), oos-ui stays on the demo signal"
++	exit 1
++}
++# the screen on the board: oos-ui's acquisition thread of the MHO900 takes the own start's hand-over, or the snapshot
++ui_with "$hw" || {
++	echo "oos-mho-live: oos-ui's arguments could not be written: it stays on the demo signal" >&2
+ 	exit 1
+ }
+-# the screen on the board: oos-ui's acquisition thread of the MHO900 reads the snapshot itself
+-ui_with "--hw"
+diff --git a/tools/tests/test_mho_board.py b/tools/tests/test_mho_board.py
+index 470d0435..f6078482 100644
+--- a/tools/tests/test_mho_board.py
++++ b/tools/tests/test_mho_board.py
+@@ -1,46 +1,256 @@
+ # Copyright (C) 2026 dekajoule
+ # SPDX-License-Identifier: GPL-2.0-or-later
+-"""The MHO900's board script (rootfs/board/mho/bin/oos-board) starts the acquisition at boot only when the image takes
+-it (/etc/oos-autoacq, as on the DHO800/DHO900), the owner copied a snapshot to /oos and did not leave the start to
+-themselves (/oos/mho-manual). Offline, on folders in a temporary directory that stand for /etc and /oos."""
++"""The MHO900's board scripts. oos-board starts the acquisition at boot only when the image takes it (/etc/oos-autoacq,
++as on the DHO800/DHO900), the kernel's command line reads and is not an install kernel's, the data partition is mounted
++and the owner did not leave the start to themselves (/oos/mho-manual). oos-mho-live runs OOS's own start by default
++and the snapshot's with --snapshot, one at a time, puts the screen on the board only after a start that exited 0 and
++handed it over, switches the supplies off after a start that died, and leaves the start's last RESULT line for System
++info. Offline, on folders in a temporary directory that stand for /etc, /oos, /proc and /tmp, with a stand-in for
++oos-fpgad."""
++import fcntl
+ import os
++import stat
+ import subprocess
++import sys
+ import tempfile
+ import unittest
+ 
+ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+ BOARD = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-board")
++LIVE = os.path.join(ROOT, "rootfs", "board", "mho", "bin", "oos-mho-live")
++OWN = "RESULT: acquiring CH4 at 1 MOhm, DC, 50 mV/div, 200 us/div, 10k points, edge trigger on CH4 (own start %016x)"
+ 
+ 
+-class LiveAtBoot(unittest.TestCase):
++class Base(unittest.TestCase):
+     def setUp(self):
+         self.tmp = tempfile.TemporaryDirectory()
+         self.addCleanup(self.tmp.cleanup)
+-        self.etc, self.data = (os.path.join(self.tmp.name, d) for d in ("etc", "oos"))
+-        os.makedirs(self.etc)
+-        os.makedirs(self.data)
++        self.etc, self.data, self.proc, self.run_dir, self.bin = (
++            os.path.join(self.tmp.name, d) for d in ("etc", "oos", "proc", "tmp", "bin")
++        )
++        for d in (self.etc, self.data, self.proc, self.run_dir, self.bin):
++            os.makedirs(d)
++        self.write(self.proc, "cmdline", "console=ttyS2 rdinit=/init\n")
++        self.write(self.proc, "mounts", "/dev/mmcblk0p9 %s ext4 rw 0 0\n" % self.data)
+ 
+-    def touch(self, *path):
+-        with open(os.path.join(*path), "w"):
+-            pass
++    def write(self, d, name, text, mode=None):
++        path = os.path.join(d, name)
++        with open(path, "w") as f:
++            f.write(text)
++        if mode:
++            os.chmod(path, mode)
++        return path
+ 
++    def read(self, d, name):
++        with open(os.path.join(d, name)) as f:
++            return f.read()
++
++
++class LiveAtBoot(Base):
+     def live(self):
+-        env = dict(os.environ, OOS_ETC=self.etc, OOS_DATA=self.data)
++        env = dict(os.environ, OOS_ETC=self.etc, OOS_DATA=self.data, OOS_PROC=self.proc)
+         r = subprocess.run(["sh", BOARD, "live-at-boot"], env=env, capture_output=True, text=True)
+         self.assertIn(r.returncode, (0, 1), r.stderr)
+         return r.returncode == 0
+ 
+     def test_only_an_image_that_starts_acquisition_starts_it(self):
+-        self.touch(self.data, "mho-snapshot.txt")
+-        self.assertFalse(self.live(), "no /etc/oos-autoacq: the snapshot alone does not start the board")
+-        self.touch(self.etc, "oos-autoacq")
+-        self.assertTrue(self.live())
+-        self.touch(self.data, "mho-manual")
++        self.assertFalse(self.live(), "no /etc/oos-autoacq")
++        self.write(self.etc, "oos-autoacq", "")
++        self.assertTrue(self.live(), "no snapshot needed: OOS's own start")
++        self.write(self.data, "mho-manual", "")
+         self.assertFalse(self.live(), "/oos/mho-manual leaves the start to the owner")
+ 
+-    def test_no_snapshot_no_start(self):
+-        self.touch(self.etc, "oos-autoacq")
++    def test_not_in_a_kernel_that_installs_an_update(self):
++        self.write(self.etc, "oos-autoacq", "")
++        self.write(self.proc, "cmdline", "console=ttyS2 oos.kexec=install,warm\n")
+         self.assertFalse(self.live())
++        self.write(self.proc, "cmdline", "console=ttyS2 oos.kexec=installer\n")
++        self.assertTrue(self.live(), "only the word oos.kexec=install")
++
++    def test_a_condition_that_cannot_be_read_does_not_start_it(self):
++        self.write(self.etc, "oos-autoacq", "")
++        os.remove(os.path.join(self.proc, "cmdline"))
++        self.assertFalse(self.live(), "the command line not read")
++        self.write(self.proc, "cmdline", "console=ttyS2\n")
++        self.write(self.proc, "mounts", "/dev/root / ext4 rw 0 0\n")
++        self.assertFalse(self.live(), "/oos not mounted: the owner's file would not be seen")
++
++
++class MhoLive(Base):
++    def flock(self):
++        """`flock -n FD` as busybox's: the lock of the open file FD (inherited, so the shell's), without waiting."""
++        shim = "#!%s\nimport fcntl, sys\ntry:\n    fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)\n" % (
++            sys.executable
++        )
++        shim += "except OSError:\n    sys.exit(1)\n"
++        self.write(self.bin, "flock", shim, stat.S_IRWXU)
++
++    def live(
++        self, *args, result=OWN % 1, ui_args="", rc=0, ui_args_file=True, off="RESULT: the own start's supplies: off", off_rc=0
++    ):
++        log = os.path.join(self.tmp.name, "fpgad.log")
++        fpgad = self.write(
++            self.bin,
++            "oos-fpgad",
++            '#!/bin/sh\necho "$*" >> %s\ncase "$*" in *--power-off*) printf "%%s\\n" "%s"; exit %d;; esac\n'
++            'echo "---- power"\nprintf "%%s\\n" "%s"\nexit %d\n'
++            % (log, off.replace('"', '\\"'), off_rc, result.replace('"', '\\"'), rc),
++            stat.S_IRWXU,
++        )
++        board = self.write(
++            self.bin, "oos-board", '#!/bin/sh\n[ "$1" = ui-args ] && exit 0\n[ "$1" = live-at-boot ]\n', stat.S_IRWXU
++        )
++        self.write(self.bin, "killall", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
++        self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
++        self.flock()
++        if ui_args_file:
++            self.write(self.run_dir, "oos-ui.args", ui_args + "\n")
++        env = dict(
++            os.environ,
++            OOS_DATA=self.data,
++            OOS_TMP=self.run_dir,
++            OOS_FPGAD=fpgad,
++            OOS_BOARD_BIN=board,
++            PATH=self.bin + os.pathsep + os.environ["PATH"],
++        )
++        r = subprocess.run(["sh", LIVE, *args], env=env, capture_output=True, text=True)
++        calls = []
++        if os.path.exists(log):
++            with open(log) as f:
++                calls = f.read().splitlines()
++            os.remove(log)
++        return r, calls
++
++    def test_the_own_start_by_default_and_the_screen_on_the_board_after_it(self):
++        r, calls = self.live()
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        self.assertEqual(calls, ["mho-start --own --yes"])
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
++        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), OWN % 1 + "\n")
++        self.assertIn("---- power", self.read(self.data, "mho-start.txt"))
++
++    def test_only_the_exact_result_of_a_start_that_exited_0_hands_the_board_over(self):
++        for kw in [
++            {"rc": 1},
++            {"result": "RESULT: acquiring CH4 (own start 0000000000000001)"},
++            {"result": "RESULT: IT MEASURES: the probe compensation signal on CH1"},
++        ]:
++            r, _ = self.live(**kw)
++            self.assertEqual(r.returncode, 1, kw)
++            self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", kw)
++
++    def test_a_start_that_died_is_followed_by_the_supplies_off(self):
++        r, calls = self.live(result="---- clock", rc=134)
++        self.assertEqual(r.returncode, 1)
++        self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
++        result = self.read(self.run_dir, "oos-mho-start.result")
++        self.assertEqual(result, "RESULT: the own start ended without a result (exit 134); the own start's supplies: off\n")
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
++
++    def test_a_failed_switch_off_after_a_start_that_died_is_named(self):
++        # the second supply's write failed: fpgad's power-off exits 1 with the partial switch in its RESULT line
++        why = (
++            "the own start's supplies: switching the supplies off failed (adc_power: write failed): afe_power off, "
++            "adc_power not: a supply did not switch after another had switched: power the whole unit off now"
++        )
++        r, calls = self.live(result="---- clock", rc=134, off="RESULT: " + why, off_rc=1)
++        self.assertEqual(r.returncode, 1)
++        self.assertEqual(calls, ["mho-start --own --yes", "mho-start --own --power-off --yes"])
++        self.assertIn("switching the supplies off failed (exit 1)", r.stderr)
++        result = self.read(self.run_dir, "oos-mho-start.result")
++        self.assertEqual(
++            result,
++            "RESULT: the own start ended without a result (exit 134); its supplies' switch-off failed (exit 1): %s\n"
++            % why,
++        )
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
++        # a switch-off that died too, or exited 0 without a word, is no switch-off either
++        for off, off_rc in [("", 139), ("", 0)]:
++            r, _ = self.live(result="---- clock", rc=134, off=off, off_rc=off_rc)
++            self.assertEqual(r.returncode, 1)
++            self.assertEqual(
++                self.read(self.run_dir, "oos-mho-start.result"),
++                "RESULT: the own start ended without a result (exit 134); its supplies' switch-off failed (exit %d): "
++                "it gave no result: power the unit off before anything else\n" % off_rc,
++            )
++
++    def test_the_own_start_runs_the_images_oos_fpgad(self):
++        os.makedirs(os.path.join(self.data, "bin"))
++        marker = os.path.join(self.tmp.name, "bench-fpgad-ran")
++        self.write(os.path.join(self.data, "bin"), "oos-fpgad", "#!/bin/sh\ntouch %s\n" % marker, stat.S_IRWXU)
++        self.write(self.run_dir, "oos-ui.args", "\n")
++        self.write(self.bin, "sleep", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
++        self.flock()
++        board = self.write(self.bin, "oos-board", "#!/bin/sh\nexit 0\n", stat.S_IRWXU)
++        env = dict(
++            os.environ,
++            OOS_DATA=self.data,
++            OOS_TMP=self.run_dir,
++            OOS_BOARD_BIN=board,
++            PATH=self.bin + os.pathsep + os.environ["PATH"],
++        )
++        env.pop("OOS_FPGAD", None)
++        r = subprocess.run(["sh", LIVE], env=env, capture_output=True, text=True)
++        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
++        self.assertIn("oos-mho-live: /bin/oos-fpgad mho-start --own --yes", r.stdout)
++        self.assertFalse(os.path.exists(marker), "the bench's /oos/bin/oos-fpgad is not run by the own start")
++
++    def test_the_starts_warnings_go_to_system_info_with_its_result(self):
++        warn = "WARNING: ADC 1 data line(s) 7 (8 taps) hold the reference's level over fewer than 9 taps"
++        r, _ = self.live(result=warn + "\n" + OWN % 2)
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), warn + "\n" + OWN % 2 + "\n")
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
++
++    def test_a_failed_start_leaves_the_demo_and_its_reason(self):
++        why = "RESULT: the own start stopped at fpga-zone: no thermal zone fpga-thermal; the supplies are off"
++        r, _ = self.live(result=why, rc=1)
++        self.assertEqual(r.returncode, 1)
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", "the demo stays")
++        self.assertEqual(self.read(self.run_dir, "oos-mho-start.result"), why + "\n")
++
++    def test_a_screen_on_the_board_lets_go_first(self):
++        r, _ = self.live(ui_args="--hw --mho-own", result="RESULT: refused: oos-ui (pid 7) drives it", rc=2)
++        self.assertEqual(r.returncode, 1)
++        self.assertIn("oos-ui restarts in a few seconds", r.stdout)
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n", "the demo's arguments")
++
++    def test_one_at_a_time(self):
++        with open(os.path.join(self.run_dir, "oos-mho-live.lock"), "w") as held:
++            fcntl.flock(held, fcntl.LOCK_EX)
++            r, calls = self.live()
++        self.assertEqual((r.returncode, calls), (2, []))
++        self.assertIn("another oos-mho-live runs", r.stderr)
++
++    def test_at_boot_only_after_rcs_wrote_the_screens_arguments(self):
++        r, calls = self.live("--boot", ui_args_file=False)
++        self.assertEqual((r.returncode, calls), (1, []))
++        self.assertIn("did not write oos-ui's arguments", self.read(self.run_dir, "oos-mho-start.result"))
++        r, calls = self.live("--boot")
++        self.assertEqual((r.returncode, calls), (0, ["mho-start --own --yes"]))
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw --mho-own\n")
++
++    def test_the_snapshot_start_only_with_a_snapshot(self):
++        r, calls = self.live("--snapshot")
++        self.assertEqual((r.returncode, calls), (2, []))
++        self.assertIn("RESULT: no snapshot", self.read(self.run_dir, "oos-mho-start.result"))
++        snap = self.write(self.data, "mho-snapshot.txt", "")
++        r, calls = self.live("--snapshot", result="RESULT: IT MEASURES: the probe compensation signal on CH1")
++        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++        self.assertEqual(calls, ["mho-start --snapshot %s --yes" % snap])
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "--hw\n")
++        r, _ = self.live("--snapshot", result="RESULT: a frame was read, but no variant held the square wave", rc=1)
++        self.assertEqual(r.returncode, 0, "a frame read hands over, as before")
++        r, _ = self.live("--snapshot", result=OWN % 1)
++        self.assertEqual(r.returncode, 1, "a snapshot start is judged by its own tokens")
++
++    def test_off_and_unknown_arguments(self):
++        r, calls = self.live("off", ui_args="--hw")
++        self.assertEqual((r.returncode, calls), (0, []))
++        self.assertEqual(self.read(self.run_dir, "oos-ui.args"), "\n")
++        r, calls = self.live("/oos/mho-snapshot.txt")
++        self.assertEqual((r.returncode, calls), (2, []))
++        self.assertIn("usage", r.stderr)
+ 
+ 
+ if __name__ == "__main__":

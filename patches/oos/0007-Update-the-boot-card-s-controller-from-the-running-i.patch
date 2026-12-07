@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Thu, 3 Dec 2026 20:18:57 +0100
+Subject: [PATCH] Update: the boot card's controller from the running image's
+ board file
+
+oos-update checked the boot card against the family's controller address
+compiled in (Target::card_controller): the identity check of every card
+it opens as a block device, and the search for the stock card at a GEL
+install. oos-oneshot reads OOS_CARD_CONTROLLER from /etc/oos-board. An
+image for another machine of the family, such as a QEMU test machine
+whose card sits on a PCI SD host, had oos-oneshot accept the card and
+oos-update refuse it. Both now read the board file; the compiled-in
+address stays the default when the file has no value.
+
+Behaviour: unchanged on the DHO800/DHO900 and MHO900, whose board files
+name the same controller as the code.
+---
+ fpgad/src/bin/oos-update.rs     |  4 ++--
+ hal/src/update/card.rs          | 41 +++++++++++++++++++++++++--------
+ hal/src/update/card/identity.rs |  2 +-
+ hal/src/update/tests.rs         | 17 ++++++++++++++
+ 4 files changed, 52 insertions(+), 12 deletions(-)
+
+diff --git a/fpgad/src/bin/oos-update.rs b/fpgad/src/bin/oos-update.rs
+index df3d1605..4083eda7 100644
+--- a/fpgad/src/bin/oos-update.rs
++++ b/fpgad/src/bin/oos-update.rs
+@@ -133,7 +133,7 @@ fn try_open_card(a: &Args, write: bool) -> Result<Card, String> {
+ fn stock_card() -> Option<String> {
+     ["mmcblk0", "mmcblk1"].iter().find_map(|n| {
+         let dev = std::fs::canonicalize(format!("/sys/block/{}/device", n)).ok()?;
+-        dev.to_string_lossy().contains(oos_hal::target::ACTIVE.card_controller).then(|| format!("/dev/block/{}", n))
++        dev.to_string_lossy().contains(&card::card_controller()).then(|| format!("/dev/block/{}", n))
+     })
+ }
+ 
+@@ -154,7 +154,7 @@ fn gel_install(a: &Args) {
+         .val("--card")
+         .map(str::to_string)
+         .or_else(stock_card)
+-        .unwrap_or_else(|| die(&format!("no SD card on {}", oos_hal::target::ACTIVE.card_controller)));
++        .unwrap_or_else(|| die(&format!("no SD card on {}", card::card_controller())));
+     out!("card {}", path);
+     let vendor = std::fs::read(a.val("--vendor").unwrap_or("/rigol/data/vendor.bin")).ok();
+     let mut c = Card::open(Path::new(&path), opt.execute).unwrap_or_else(|e| die(&format!("{}: {}", path, e)));
+diff --git a/hal/src/update/card.rs b/hal/src/update/card.rs
+index 66651cbd..722c43b7 100644
+--- a/hal/src/update/card.rs
++++ b/hal/src/update/card.rs
+@@ -68,22 +68,45 @@ pub enum Backend {
+     Uboot,
+ }
+ 
++/// The board file of the running image ($OOS_BOARD_FILE or /etc/oos-board), empty when there is none.
++fn board_file() -> String {
++    let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
++    std::fs::read_to_string(path).unwrap_or_default()
++}
++
++/// The last value of `key` in a board file (`KEY=value`, quotes taken off).
++fn board_value<'a>(board_file: &'a str, key: &str) -> Option<&'a str> {
++    let prefix = format!("{}=", key);
++    board_file
++        .lines()
++        .filter_map(|l| l.trim().strip_prefix(prefix.as_str()))
++        .next_back()
++        .map(|v| v.trim().trim_matches('"'))
++}
++
++/// Part of the sysfs path of the boot card's controller: the running image's board file (`OOS_CARD_CONTROLLER`, as
++/// `oos-oneshot` reads it), else the family's (`Target::card_controller`). An image for another machine of the family
++/// (a test machine) names its own controller there.
++pub fn card_controller() -> String {
++    card_controller_of(&board_file())
++}
++
++pub fn card_controller_of(board_file: &str) -> String {
++    board_value(board_file, "OOS_CARD_CONTROLLER")
++        .filter(|v| !v.is_empty())
++        .unwrap_or(ACTIVE.card_controller)
++        .to_string()
++}
++
+ impl Backend {
+     /// From the board file of the running image (`OOS_BOOT_BACKEND`; $OOS_BOARD_FILE or /etc/oos-board); the stock
+     /// loader when the file or the key is missing.
+     pub fn of_board_file() -> Backend {
+-        let path = std::env::var("OOS_BOARD_FILE").unwrap_or_else(|_| "/etc/oos-board".into());
+-        let text = std::fs::read_to_string(path).unwrap_or_default();
+-        Backend::parse(&text)
++        Backend::parse(&board_file())
+     }
+ 
+     pub fn parse(board_file: &str) -> Backend {
+-        let v = board_file
+-            .lines()
+-            .filter_map(|l| l.trim().strip_prefix("OOS_BOOT_BACKEND="))
+-            .next_back()
+-            .map(|v| v.trim().trim_matches('"'));
+-        if v == Some("uboot") {
++        if board_value(board_file, "OOS_BOOT_BACKEND") == Some("uboot") {
+             Backend::Uboot
+         } else {
+             Backend::StockRecovery
+diff --git a/hal/src/update/card/identity.rs b/hal/src/update/card/identity.rs
+index d5b6e351..6bc960e0 100644
+--- a/hal/src/update/card/identity.rs
++++ b/hal/src/update/card/identity.rs
+@@ -24,7 +24,7 @@ fn check_with_images(file: &fs::File, images: bool) -> io::Result<()> {
+             let number = meta.rdev();
+             return controller(
+                 Path::new(&format!("/sys/dev/block/{}:{}", libc::major(number), libc::minor(number))),
+-                crate::target::ACTIVE.card_controller,
++                &super::card_controller(),
+             );
+         }
+     }
+diff --git a/hal/src/update/tests.rs b/hal/src/update/tests.rs
+index dd8ce98a..1b3eed6a 100644
+--- a/hal/src/update/tests.rs
++++ b/hal/src/update/tests.rs
+@@ -1139,6 +1139,23 @@ fn a_refused_kexec_start_is_recorded_with_the_lock_held() {
+     other.try_lock().expect("the save finished and the caller released the lock");
+ }
+ 
++#[test]
++fn the_board_file_names_the_boot_backend() {
++    assert_eq!(Backend::parse(""), Backend::StockRecovery);
++    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=stock-recovery\n"), Backend::StockRecovery);
++    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=\"uboot\"\n"), Backend::Uboot);
++    // the last line wins: a generated setting appended to the family's file
++    assert_eq!(Backend::parse("OOS_BOOT_BACKEND=stock-recovery\nOOS_BOOT_BACKEND=uboot\n"), Backend::Uboot);
++}
++
++#[test]
++fn the_board_file_may_name_another_card_controller() {
++    let family = crate::target::ACTIVE.card_controller;
++    assert_eq!(card_controller_of(""), family);
++    assert_eq!(card_controller_of("OOS_CARD_CONTROLLER=\n"), family);
++    assert_eq!(card_controller_of(&format!("OOS_CARD_CONTROLLER={}\nOOS_CARD_CONTROLLER=pci\n", family)), "pci");
++}
++
+ /// A GPT as `sgdisk` writes it for a card of our own (header at LBA 1, 128 entries of 128 bytes from LBA 2, usable
+ /// from LBA 34 to 34 sectors before the end of the test card) with these partitions (name, start, size), CRCs set.
+ struct Gpt {

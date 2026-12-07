@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 28 Nov 2026 06:33:13 +0100
+Subject: [PATCH] Display: open the first DRM card that drives a display
+
+oos-ui opened /dev/dri/card0. With Panfrost in the kernel the GPU has a
+card node of its own, and whether the display or the GPU is card0 depends
+on the order the drivers probe in. Take the first card node whose display
+opens; the GPU's has no connectors and fails to open as a display.
+
+Behaviour: unchanged where the display is card0.
+---
+ ui/src/main.rs | 27 +++++++++++++++++++++------
+ 1 file changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/ui/src/main.rs b/ui/src/main.rs
+index a6e30c83..2d400606 100644
+--- a/ui/src/main.rs
++++ b/ui/src/main.rs
+@@ -677,15 +677,30 @@ fn device_main(mut ui: Ui, args: &[String]) -> i32 {
+     code
+ }
+ 
+-/// The panel, /dev/dri/card0; the layout follows its size. Without it oos-ui ends.
++/// The panel: the first DRM card node that drives a display (the GPU's card node has no display and is skipped,
++/// and which of the two the kernel numbers first depends on the order the drivers probe in); the layout follows its
++/// size. Without one oos-ui ends.
+ #[cfg(target_os = "linux")]
+ fn open_display(ui: &mut Ui) -> drm::Display {
+-    let disp = match drm::Display::open("/dev/dri/card0") {
+-        Ok(d) => d,
+-        Err(e) => {
+-            eprintln!("oos-ui: display: {}", e);
+-            std::process::exit(1);
++    let mut errors = Vec::new();
++    let mut found = None;
++    for n in 0..8 {
++        let path = format!("/dev/dri/card{}", n);
++        if !std::path::Path::new(&path).exists() {
++            continue;
++        }
++        match drm::Display::open(&path) {
++            Ok(d) => {
++                eprintln!("oos-ui: display on {}", path);
++                found = Some(d);
++                break;
++            }
++            Err(e) => errors.push(format!("{}: {}", path, e)),
+         }
++    }
++    let Some(disp) = found else {
++        eprintln!("oos-ui: display: no DRM card drives a display ({})", errors.join("; "));
++        std::process::exit(1);
+     };
+     eprintln!("oos-ui: display {}x{}", disp.width, disp.height);
+     // the layout follows the panel of the unit (the DHO800/DHO900: 1024 x 600); a smaller one keeps the panel layout

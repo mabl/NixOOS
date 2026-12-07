@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NixOOS contributors <nixoos@example.invalid>
+Date: Sat, 5 Dec 2026 11:47:50 +0100
+Subject: [PATCH] clk: rockchip: rk3399: show the PLLs and the bus clocks in
+ clk dump
+
+The RK3399's CRU and PMU CRU drivers register no clocks with the common
+clock framework, so "clk dump" lists nothing for them, and finding out
+how an earlier boot stage left the PLLs and bus clocks takes register
+reads at the prompt and the TRM.
+
+Implement the dump operation for both. For each PLL (lpll, bpll, dpll,
+cpll, gpll, npll, vpll; ppll on the PMU CRU) it prints the rate its
+consumers get, the mode, whether it is locked and powered down, and the
+parameters: the VCO rate, REFDIV, FBDIV, the two post dividers and, in
+fractional mode, FRAC. Then the core and bus clocks that the boot
+stages set or that display and DRAM depend on: clk_core_l, clk_core_b,
+aclk_center, pclk_ddr, aclk/hclk/pclk_perihp, aclk/hclk/pclk_perilp0,
+hclk/pclk_perilp1, aclk/hclk/dclk_vop0 and _vop1 (with the fractional
+divider when dclk takes it), and pclk_pmu, each with its source and
+divider. The rates are read back from the registers through the mux and
+divider fields as Linux's clk-rk3399.c describes them, from the PLL
+rates rkclk_pll_get_rate() reads: they are the rates the muxes and
+dividers are configured for; the clock gates are not read, so a gated
+clock shows the rate it would run at. get_rate keeps its answers for
+these clock IDs.
+
+For example, with rkclk_init() run and VPLL set for a 68 MHz panel:
+
+  cpll          384000000 Hz  normal, locked; VCO 1536000000 Hz: refdiv 1 fbdiv 64 postdiv 2/2
+  vpll           68000000 Hz  normal, locked; VCO 816000000 Hz: refdiv 1 fbdiv 34 postdiv 6/2
+  aclk_vop1     384000000 Hz  cpll / 1
+  dclk_vop1      68000000 Hz  vpll / 1
+
+Rockchip's U-Boot has a soc_clk_dump() for the RK3399 (branch next-dev
+of https://github.com/rockchip-linux/u-boot), which prints the PLLs and
+the peri bus clocks in whole kHz through get_rate; this one reads the
+registers directly and adds the PLL state, the VOP clocks and the
+sources. It is built only with CONFIG_CMD_CLK.
+
+Signed-off-by: NixOOS contributors <nixoos@example.invalid>
+---
+ drivers/clk/rockchip/clk_rk3399.c | 215 ++++++++++++++++++++++++++++++
+ 1 file changed, 215 insertions(+)
+
+diff --git a/drivers/clk/rockchip/clk_rk3399.c b/drivers/clk/rockchip/clk_rk3399.c
+index 54cd9da6..aa920c62 100644
+--- a/drivers/clk/rockchip/clk_rk3399.c
++++ b/drivers/clk/rockchip/clk_rk3399.c
+@@ -1506,6 +1506,198 @@ static int rk3399_clk_disable(struct clk *clk)
+ 	return 0;
+ }
+ 
++#if CONFIG_IS_ENABLED(CMD_CLK)
++static void rkclk_pll_dump(const char *name, u32 *pll_con)
++{
++	static const char *const modes[] = {
++		"slow", "normal", "deep slow", "reserved"
++	};
++	u32 con0 = readl(&pll_con[0]), con1 = readl(&pll_con[1]);
++	u32 con2 = readl(&pll_con[2]), con3 = readl(&pll_con[3]);
++	u32 fbdiv = (con0 & PLL_FBDIV_MASK) >> PLL_FBDIV_SHIFT;
++	u32 refdiv = (con1 & PLL_REFDIV_MASK) >> PLL_REFDIV_SHIFT;
++	u32 postdiv1 = (con1 & PLL_POSTDIV1_MASK) >> PLL_POSTDIV1_SHIFT;
++	u32 postdiv2 = (con1 & PLL_POSTDIV2_MASK) >> PLL_POSTDIV2_SHIFT;
++	u32 frac = (con2 & PLL_FRACDIV_MASK) >> PLL_FRACDIV_SHIFT;
++	bool integer = con3 & PLL_DSMPD_MASK;
++	ulong rate = rkclk_pll_get_rate(pll_con);
++	u64 vco = 0;
++
++	if (refdiv)
++		vco = div_u64((u64)OSC_HZ * (((u64)fbdiv << 24) |
++					     (integer ? 0 : frac)),
++			      refdiv) >> 24;
++
++	if (IS_ERR_VALUE(rate))
++		printf("  %-12s %10s Hz", name, "-");
++	else
++		printf("  %-12s %10lu Hz", name, rate);
++	printf("  %s, %s%s; VCO %llu Hz: refdiv %u fbdiv %u postdiv %u/%u",
++	       modes[(con3 & PLL_MODE_MASK) >> PLL_MODE_SHIFT],
++	       con2 & PLL_LOCK_STATUS_MASK ? "locked" : "not locked",
++	       con3 & PLL_POWER_DOWN_MASK ? ", powered down" : "",
++	       vco, refdiv, fbdiv, postdiv1, postdiv2);
++	if (!integer)
++		printf(" frac 0x%06x", frac);
++	printf("\n");
++}
++
++/*
++ * The core and bus clocks the dump shows, as composite clocks of Linux's
++ * clk-rk3399.c: a mux selecting a PLL, or another entry of the table (from),
++ * then a divider; dclk_vop0/1 can take a fractional divider after that
++ * (frac_con, selected by frac_sel_shift). The dump shows the rates the muxes
++ * and dividers are configured for; it does not read the clock gates.
++ */
++struct rk3399_clk_dump {
++	const char *name;
++	u8 con;
++	u8 mux_shift;
++	u8 mux_width;
++	u8 div_shift;
++	u8 div_width;
++	s8 from;
++	u8 frac_sel_shift;
++	u8 frac_con;
++	u8 parents[4];
++};
++
++enum {
++	DUMP_CLK_CORE_L, DUMP_CLK_CORE_B, DUMP_ACLK_CENTER, DUMP_PCLK_DDR,
++	DUMP_ACLK_PERIHP, DUMP_HCLK_PERIHP, DUMP_PCLK_PERIHP,
++	DUMP_ACLK_PERILP0, DUMP_HCLK_PERILP0, DUMP_PCLK_PERILP0,
++	DUMP_HCLK_PERILP1, DUMP_PCLK_PERILP1,
++	DUMP_ACLK_VOP0, DUMP_HCLK_VOP0, DUMP_DCLK_VOP0,
++	DUMP_ACLK_VOP1, DUMP_HCLK_VOP1, DUMP_DCLK_VOP1,
++};
++
++#define DUMP_PLL(_id, _name, _con, _ms, _mw, _ds, _dw, ...)		\
++	[_id] = { .name = _name, .con = _con, .mux_shift = _ms,		\
++		  .mux_width = _mw, .div_shift = _ds, .div_width = _dw,	\
++		  .from = -1, .parents = { __VA_ARGS__ } }
++#define DUMP_DIV(_id, _name, _con, _ds, _dw, _from)			\
++	[_id] = { .name = _name, .con = _con, .div_shift = _ds,		\
++		  .div_width = _dw, .from = _from }
++#define DUMP_DCLK(_id, _name, _con, _frac_con)				\
++	[_id] = { .name = _name, .con = _con, .mux_shift = 8,		\
++		  .mux_width = 2, .div_shift = 0, .div_width = 8,	\
++		  .from = -1, .frac_sel_shift = 11, .frac_con = _frac_con, \
++		  .parents = { PLL_VPLL, PLL_CPLL, PLL_GPLL } }
++
++static const struct rk3399_clk_dump rk3399_clk_dump_list[] = {
++	DUMP_PLL(DUMP_CLK_CORE_L, "clk_core_l", 0, 6, 2, 0, 5,
++		 PLL_APLLL, PLL_APLLB, PLL_DPLL, PLL_GPLL),
++	DUMP_PLL(DUMP_CLK_CORE_B, "clk_core_b", 2, 6, 2, 0, 5,
++		 PLL_APLLL, PLL_APLLB, PLL_DPLL, PLL_GPLL),
++	DUMP_PLL(DUMP_ACLK_CENTER, "aclk_center", 12, 14, 2, 8, 5,
++		 PLL_CPLL, PLL_GPLL, PLL_NPLL),
++	DUMP_PLL(DUMP_PCLK_DDR, "pclk_ddr", 6, 15, 1, 8, 5,
++		 PLL_CPLL, PLL_GPLL),
++	DUMP_PLL(DUMP_ACLK_PERIHP, "aclk_perihp", 14, 7, 1, 0, 5,
++		 PLL_CPLL, PLL_GPLL),
++	DUMP_DIV(DUMP_HCLK_PERIHP, "hclk_perihp", 14, 8, 2, DUMP_ACLK_PERIHP),
++	DUMP_DIV(DUMP_PCLK_PERIHP, "pclk_perihp", 14, 12, 2, DUMP_ACLK_PERIHP),
++	DUMP_PLL(DUMP_ACLK_PERILP0, "aclk_perilp0", 23, 7, 1, 0, 5,
++		 PLL_CPLL, PLL_GPLL),
++	DUMP_DIV(DUMP_HCLK_PERILP0, "hclk_perilp0", 23, 8, 2,
++		 DUMP_ACLK_PERILP0),
++	DUMP_DIV(DUMP_PCLK_PERILP0, "pclk_perilp0", 23, 12, 3,
++		 DUMP_ACLK_PERILP0),
++	DUMP_PLL(DUMP_HCLK_PERILP1, "hclk_perilp1", 25, 7, 1, 0, 5,
++		 PLL_CPLL, PLL_GPLL),
++	DUMP_DIV(DUMP_PCLK_PERILP1, "pclk_perilp1", 25, 8, 3,
++		 DUMP_HCLK_PERILP1),
++	DUMP_PLL(DUMP_ACLK_VOP0, "aclk_vop0", 47, 6, 2, 0, 5,
++		 PLL_VPLL, PLL_CPLL, PLL_GPLL, PLL_NPLL),
++	DUMP_DIV(DUMP_HCLK_VOP0, "hclk_vop0", 47, 8, 5, DUMP_ACLK_VOP0),
++	DUMP_DCLK(DUMP_DCLK_VOP0, "dclk_vop0", 49, 106),
++	DUMP_PLL(DUMP_ACLK_VOP1, "aclk_vop1", 48, 6, 2, 0, 5,
++		 PLL_VPLL, PLL_CPLL, PLL_GPLL, PLL_NPLL),
++	DUMP_DIV(DUMP_HCLK_VOP1, "hclk_vop1", 48, 8, 5, DUMP_ACLK_VOP1),
++	DUMP_DCLK(DUMP_DCLK_VOP1, "dclk_vop1", 50, 107),
++};
++
++static const char *const rk3399_pll_names[] = {
++	[PLL_APLLL] = "lpll", [PLL_APLLB] = "bpll", [PLL_DPLL] = "dpll",
++	[PLL_CPLL] = "cpll", [PLL_GPLL] = "gpll", [PLL_NPLL] = "npll",
++	[PLL_VPLL] = "vpll",
++};
++
++static ulong rk3399_clk_dump_rate(struct rockchip_cru *cru, int i,
++				  const char **src)
++{
++	const struct rk3399_clk_dump *c = &rk3399_clk_dump_list[i];
++	u32 con = readl(&cru->clksel_con[c->con]);
++	u32 frac, num, den;
++	ulong rate;
++	u8 pll;
++
++	if (c->from >= 0) {
++		rate = rk3399_clk_dump_rate(cru, c->from, src);
++		*src = rk3399_clk_dump_list[c->from].name;
++	} else {
++		pll = c->parents[bitfield_extract(con, c->mux_shift,
++						  c->mux_width)];
++		if (!pll) {
++			*src = "reserved";
++			return -EINVAL;
++		}
++		*src = rk3399_pll_names[pll];
++		rate = rk3399_pll_get_rate(cru, pll);
++	}
++	if (IS_ERR_VALUE(rate))
++		return rate;
++
++	rate /= bitfield_extract(con, c->div_shift, c->div_width) + 1;
++
++	if (c->frac_con && (con & BIT(c->frac_sel_shift))) {
++		frac = readl(&cru->clksel_con[c->frac_con]);
++		num = frac >> 16;
++		den = frac & 0xffff;
++		if (!den)
++			return -EINVAL;
++		rate = div_u64((u64)rate * num, den);
++	}
++
++	return rate;
++}
++
++static void rk3399_clk_dump(struct udevice *dev)
++{
++	struct rk3399_clk_priv *priv = dev_get_priv(dev);
++	struct rockchip_cru *cru = priv->cru;
++	const struct rk3399_clk_dump *c;
++	const char *src;
++	ulong rate;
++	u32 con;
++	int i;
++
++	rkclk_pll_dump("lpll", cru->apll_l_con);
++	rkclk_pll_dump("bpll", cru->apll_b_con);
++	rkclk_pll_dump("dpll", cru->dpll_con);
++	rkclk_pll_dump("cpll", cru->cpll_con);
++	rkclk_pll_dump("gpll", cru->gpll_con);
++	rkclk_pll_dump("npll", cru->npll_con);
++	rkclk_pll_dump("vpll", cru->vpll_con);
++
++	for (i = 0; i < ARRAY_SIZE(rk3399_clk_dump_list); i++) {
++		c = &rk3399_clk_dump_list[i];
++		con = readl(&cru->clksel_con[c->con]);
++		rate = rk3399_clk_dump_rate(cru, i, &src);
++		if (IS_ERR_VALUE(rate))
++			printf("  %-12s %10s Hz", c->name, "-");
++		else
++			printf("  %-12s %10lu Hz", c->name, rate);
++		printf("  %s / %u", src,
++		       bitfield_extract(con, c->div_shift, c->div_width) + 1);
++		if (c->frac_con && (con & BIT(c->frac_sel_shift)))
++			printf(" * frac 0x%08x",
++			       readl(&cru->clksel_con[c->frac_con]));
++		printf("\n");
++	}
++}
++#endif
++
+ static struct clk_ops rk3399_clk_ops = {
+ 	.get_rate = rk3399_clk_get_rate,
+ 	.set_rate = rk3399_clk_set_rate,
+@@ -1514,6 +1706,9 @@ static struct clk_ops rk3399_clk_ops = {
+ #endif
+ 	.enable = rk3399_clk_enable,
+ 	.disable = rk3399_clk_disable,
++#if CONFIG_IS_ENABLED(CMD_CLK)
++	.dump = rk3399_clk_dump,
++#endif
+ };
+ 
+ static int rkclk_init(struct rockchip_cru *cru)
+@@ -1805,9 +2000,29 @@ static ulong rk3399_pmuclk_set_rate(struct clk *clk, ulong rate)
+ 	return ret;
+ }
+ 
++#if CONFIG_IS_ENABLED(CMD_CLK)
++static void rk3399_pmuclk_dump(struct udevice *dev)
++{
++	struct rk3399_pmuclk_priv *priv = dev_get_priv(dev);
++	u32 div = readl(&priv->pmucru->pmucru_clksel[0]) &
++		  PMU_PCLK_DIV_CON_MASK;
++	ulong rate = rkclk_pll_get_rate(priv->pmucru->ppll_con);
++
++	rkclk_pll_dump("ppll", priv->pmucru->ppll_con);
++	if (IS_ERR_VALUE(rate))
++		printf("  %-12s %10s Hz", "pclk_pmu", "-");
++	else
++		printf("  %-12s %10lu Hz", "pclk_pmu", rate / (div + 1));
++	printf("  ppll / %u\n", div + 1);
++}
++#endif
++
+ static struct clk_ops rk3399_pmuclk_ops = {
+ 	.get_rate = rk3399_pmuclk_get_rate,
+ 	.set_rate = rk3399_pmuclk_set_rate,
++#if CONFIG_IS_ENABLED(CMD_CLK)
++	.dump = rk3399_pmuclk_dump,
++#endif
+ };
+ 
+ #ifndef CONFIG_XPL_BUILD

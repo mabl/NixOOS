@@ -342,6 +342,10 @@
 
         ram-boot-mock = import ../tests/ram-boot-mock.nix { hostPkgs = pkgs; };
 
+        # the tools `nix run .#ram-boot` runs, built: xrock with its patch, whose context lines keep the CRLF of
+        # upstream's rock.h (a patch rewritten with LF line ends no longer applies)
+        xrock = pkgs.callPackage ../pkgs/xrock { };
+
         pcie-gen2 = import ../tests/pcie-gen2.nix {
           hostPkgs = pkgs;
           system = systems.mho98-card;
